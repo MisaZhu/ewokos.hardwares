@@ -637,13 +637,24 @@ void wcn_wmi_poll(void) {
         return;
     }
     if (!f.idle_ps_sent) {
-        /* Do not send WMI_PDEV_PARAM_IDLE_PS_CONFIG=1 (cmd 0x4003, TLV tag
-         * 82, ath11k's idle_ps=true path): on this firmware it drives a deep
+        /* The radio must never park on its own: sleep is a command-only
+         * state (powerd's wl0 sleep/wake toggles the STA PS mode). The
+         * firmware's default idle power save still parks the radio after a
+         * few idle seconds even with STA PS mode=0, and the AP then drops
+         * the station (AP-disconnected/rx-dead after idle gaps). Explicitly
+         * disable it with WMI_PDEV_PARAM_IDLE_PS_CONFIG=0 (pdev set-param
+         * cmd 0x4003, TLV tag 82, param 0x2c) on both DBS pdevs. Never send
+         * =1 (ath11k's idle_ps=true path): on this firmware it drives a deep
          * coordinated park that strands in-flight TX completions for 30-58s
-         * and forces link restarts even with the wake policy set. Without it
-         * the idle keepalive in wcn_sta_poll keeps the radio out of the deep
-         * park and downlink after idle gaps stays alive. */
-        f.idle_ps_sent=1;
+         * and forces link restarts even with the wake policy set. A send
+         * lost to WMI credit exhaustion is retried on the next poll; the
+         * idle keepalive in wcn_sta_poll stays as a second guard. WCN6855
+         * is single_pdev_only: both bands share host pdev 0. */
+        const uint32_t p[]={0x4003,(82u<<16)|12,0,0x2c,0};
+        if (!wcn_htc_wmi_send(p,sizeof(p))) {
+            f.idle_ps_sent=1;
+            wcn_diag("idle-ps disabled pdev=0\n");
+        }
         return;
     }
     if (f.country_state==1) {

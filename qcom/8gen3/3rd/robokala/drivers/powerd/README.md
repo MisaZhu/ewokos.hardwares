@@ -37,8 +37,16 @@ the tick and the polled wake sources while the screen is dark.
 
 Sleep parks each subsystem best-effort, in order: `/dev/x` (compositor
 pause), `/dev/disp0` (DSI sleep-in), `/dev/g2d` (GPU), `/dev/wl0` (Wi-Fi
-STA power-save, link kept), `/dev/touch0` (rails off), and LAST the
+STA power-save, link kept), `/dev/touch0` (rails off), `/` (NVMe disk
+into its sleep power state), and LAST the
 kernel secondary-core gate — it opens once the fan-out has gone quiet.
+
+- **Disk**: the NVMe driver keeps APST off, so the disk sits in PS0 and
+  never changes power state by itself.  `sleep` to `/` (the rootfs sdfsd)
+  is the only thing that moves it to its deepest state inside a 100 ms
+  round-trip budget; `wake`, or the first disk access while asleep,
+  returns it to PS0, where it stays until the next `sleep`.
+  `dev.cmd / apst` shows the policy and whether the disk is asleep.
 
 - **CPU**: on by default.  While the board is asleep, cores 1..7 power
   down via PSCI CPU_SUSPEND (core-level state `0x40000004`, the one

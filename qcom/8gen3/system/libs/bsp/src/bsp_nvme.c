@@ -10,6 +10,8 @@
 #include <bsp/nvme.h>
 #include <ewoksys/klog.h>
 #include <pthread.h>
+#include <stdbool.h>
+#include <stdio.h>
 #include <string.h>
 
 /* The underlying driver keeps ONE shared DMA arena and queue state for
@@ -112,4 +114,36 @@ int32_t bsp_nvme_flush(void) {
 	rc = nvme_flush() == 0 ? 0 : -1;
 	pthread_mutex_unlock(&_nvme_lock);
 	return rc;
+}
+
+/* sdfsd dev.cmd hook (weak extern in the shared sdfsd).  `apst` reports
+ * the disk power policy; `sleep` / `wake` are the only way the disk
+ * changes power state (powerd sends them with the board sleep fan-out).
+ * The commands share the admin queue and scratch with the block path, so
+ * they take the same lock.  malloc'd reply, NULL for unknown commands -
+ * the vdevice cmd contract. */
+char* bsp_sdfsd_cmd(int argc, char** argv) {
+	char buf[192];
+	int rc;
+
+	if (argc <= 0 || argv == NULL || argv[0] == NULL)
+		return NULL;
+	if (strcmp(argv[0], "help") == 0)
+		return strdup("sdfsd bsp commands: apst sleep wake\n");
+	if (strcmp(argv[0], "apst") == 0) {
+		pthread_mutex_lock(&_nvme_lock);
+		nvme_power_report(buf, sizeof(buf));
+		pthread_mutex_unlock(&_nvme_lock);
+		return strdup(buf);
+	}
+	if (strcmp(argv[0], "sleep") == 0 || strcmp(argv[0], "wake") == 0) {
+		bool sleep = argv[0][0] == 's';
+		pthread_mutex_lock(&_nvme_lock);
+		rc = sleep ? nvme_sleep() : nvme_wake();
+		pthread_mutex_unlock(&_nvme_lock);
+		snprintf(buf, sizeof(buf), "%s: %s\n", argv[0],
+				rc == 0 ? "ok" : "failed");
+		return strdup(buf);
+	}
+	return NULL;
 }

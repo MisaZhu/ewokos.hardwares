@@ -18,6 +18,7 @@
 
 #include <stdint.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <ewoksys/ewokdef.h>
 
 #ifdef __cplusplus
@@ -107,10 +108,25 @@ int nvme_last_init_stage(void);
 uint32_t nvme_last_cc(void);
 uint32_t nvme_last_csts(void);
 
-/* Machine dev.cmd hook for the shared sdfsd (weak there): `devcmd / apst`
- * reports the autonomous power state transition configuration, which is
- * programmed before vfsd/logd exist and otherwise unobservable on boards
- * without a kernel console.  malloc'd reply, NULL for unknown commands. */
+/* Disk power state.  The controller never changes power state on its own
+ * (APST is switched off in nvme_open): nvme_sleep() moves it to the
+ * deepest non-operational state inside the latency budget, nvme_wake()
+ * returns it to PS0, and every I/O entry point wakes it first, so it
+ * stays awake until the next nvme_sleep().  Both return 0 on success and
+ * need the same serialization as the block I/O calls. */
+int nvme_sleep(void);
+int nvme_wake(void);
+
+/* One-line power policy report: the boot-time APST disable outcome with
+ * its Get Features readback, the commanded sleep state and whether the
+ * disk is currently asleep. */
+void nvme_power_report(char* buf, size_t n);
+
+/* Machine dev.cmd hook for the shared sdfsd (weak there).  `devcmd / apst`
+ * reports the power policy, which is programmed before vfsd/logd exist
+ * and otherwise unobservable on boards without a kernel console;
+ * `devcmd / sleep` and `devcmd / wake` drive nvme_sleep()/nvme_wake().
+ * malloc'd reply, NULL for unknown commands. */
 char* bsp_sdfsd_cmd(int argc, char** argv);
 
 #ifdef __cplusplus

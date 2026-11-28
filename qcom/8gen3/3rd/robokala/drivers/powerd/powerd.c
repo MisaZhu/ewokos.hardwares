@@ -24,7 +24,8 @@
  * second on the same tick.  Sleep fans out best-effort to the whole board:
  * xserverd pauses compositing/input, the AMOLED panel enters DSI sleep-in,
  * the GPU drops into GMU IFPC, Wi-Fi enables STA power-save (link kept),
- * the touch IC is powered off, and (unless disarmed, see _cpu_sleep_armed)
+ * the touch IC is powered off, the NVMe disk is commanded into its sleep
+ * state, and (unless disarmed, see _cpu_sleep_armed)
  * the secondary CPU cores power down via PSCI CPU_SUSPEND.  There is no
  * suspend-to-RAM door on this WoA firmware, so
  * core 0 keeps running the tick and the polled wake sources while the
@@ -188,6 +189,10 @@ static void power_set_sleep(bool sleep, const char* why) {
         power_send_cmd("/dev/bt0", cmd, why);
         power_send_cmd("/dev/usb0", cmd, why);
         power_send_cmd("/dev/touch0", cmd, why);
+        /* The NVMe disk has no power management of its own: this command
+         * is the only thing that takes it out of PS0.  Sent after every
+         * other leg so their sleep handlers cannot wake it again. */
+        power_send_cmd("/", cmd, why);
         /* Open the CPU gate LAST, once the fan-out above has gone quiet,
          * so the cores are not bounced in and out of power-down by it.
          * Disarmed (`cpusleep off`) leaves them in plain WFI idle. */
@@ -207,6 +212,7 @@ static void power_set_sleep(bool sleep, const char* why) {
             power_cpu_sleep(false, why);
         power_send_cmd_wake("/dev/disp0", why);
         power_send_cmd_wake("/dev/x", why);
+        power_send_cmd_wake("/", why);
         power_send_cmd_wake("/dev/g2d", why);
         power_send_cmd_wake("/dev/touch0", why);
         power_send_cmd_wake("/dev/wl0", why);
