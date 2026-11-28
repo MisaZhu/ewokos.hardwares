@@ -6,7 +6,7 @@
 #include <ewoksys/syscall.h>
 #include <unistd.h>
 static int gpi_map(uintptr_t va, uintptr_t pa, unsigned size) {
-    return syscall3(SYS_MEM_MAP_NOCACHE, va, pa, size) == va ? 0 : -1;
+    return syscall3(SYS_MEM_MAP, va, pa, size) == va ? 0 : -1;
 }
 static uint32_t gpi_rd(uintptr_t base, unsigned off) {
     uint32_t value = *(volatile uint32_t*)(base + off);

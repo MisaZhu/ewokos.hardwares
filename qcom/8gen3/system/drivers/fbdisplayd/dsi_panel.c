@@ -81,9 +81,9 @@ static int dsi_init(void) {
     if (_dsi_failed)
         return -1;
 
-    if (syscall3(SYS_MEM_MAP_NOCACHE, (ewokos_addr_t)DSI_VA,
+    if (syscall3(SYS_MEM_MAP, (ewokos_addr_t)DSI_VA,
                 (ewokos_addr_t)DSI_PHY, (ewokos_addr_t)DSI_SIZE) != DSI_VA) {
-        slog("qcom8gen3 dsi: SYS_MEM_MAP_NOCACHE failed pa=0x%llx va=0x%llx\n",
+        slog("qcom8gen3 dsi: SYS_MEM_MAP failed pa=0x%llx va=0x%llx\n",
                 (unsigned long long)DSI_PHY, (unsigned long long)DSI_VA);
         _dsi_failed = true;
         return -1;

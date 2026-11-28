@@ -3,7 +3,7 @@
  *
  * This is the board's user-space SD backend: bsp_sd registers it with libsd and
  * every process that needs the card drives the controller directly through the
- * MMIO windows mapped by SYS_MEM_MAP_NOCACHE.  The kernel keeps its own read-only copy
+ * MMIO windows mapped by SYS_MEM_MAP.  The kernel keeps its own read-only copy
  * solely to load init from the physical SD before user space starts.
  *
  * Keep the register programming in sync with machines/qcom/8gen3/kernel/bsp/sd.c.
@@ -1609,7 +1609,7 @@ first_block_ok:
 }
 
 static int32_t sdcc2_map_window(uint64_t va, uint64_t pa, uint32_t size) {
-    ewokos_addr_t ret = syscall3(SYS_MEM_MAP_NOCACHE, (ewokos_addr_t)va,
+    ewokos_addr_t ret = syscall3(SYS_MEM_MAP, (ewokos_addr_t)va,
             (ewokos_addr_t)pa, (ewokos_addr_t)size);
     return ret == (ewokos_addr_t)va ? 0 : -1;
 }
@@ -1637,7 +1637,7 @@ static int32_t sdcc2_map_windows(void) {
 }
 
 /* Re-establish the MMIO mappings in a forked child.  Device mappings made
- * with SYS_MEM_MAP_NOCACHE are not inherited across fork, but the SD controller and
+ * with SYS_MEM_MAP are not inherited across fork, but the SD controller and
  * libsd state are already initialized in the parent; the child only needs the
  * same virtual windows before it can read the rootfs. */
 int32_t sdcc2_remap(void) {

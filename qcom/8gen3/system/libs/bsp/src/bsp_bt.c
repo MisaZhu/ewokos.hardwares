@@ -36,7 +36,7 @@ static void hw_wr(uintptr_t base, unsigned offset, uint32_t value) {
     __asm__ volatile("dsb sy" ::: "memory");
 }
 static int hw_map(uintptr_t va, uintptr_t pa, unsigned size) {
-    return syscall3(SYS_MEM_MAP_NOCACHE, va, pa, size) == va ? 0 : -1;
+    return syscall3(SYS_MEM_MAP, va, pa, size) == va ? 0 : -1;
 }
 static void hw_delay(unsigned us) { usleep(us); }
 static uint64_t hw_time(void) {
@@ -95,7 +95,7 @@ static int bt_fw_read(const char* name, uint8_t* buf, unsigned cap) {
 }
 #endif
 
-/* Dedicated MMIO slots.  GCC/TLMM use the same VA/PA as spi.c (SYS_MEM_MAP_NOCACHE
+/* Dedicated MMIO slots.  GCC/TLMM use the same VA/PA as spi.c (SYS_MEM_MAP
  * is idempotent for identical windows); the SE windows get their own slots
  * because they map different physical engines than the SPI ones. */
 #define GCC_VA      0x5b000000U

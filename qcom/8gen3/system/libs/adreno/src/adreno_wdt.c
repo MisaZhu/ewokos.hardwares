@@ -37,7 +37,7 @@ static int wdt_map(void)
 {
 	if (_wdt_mapped)
 		return 0;
-	if (syscall3(SYS_MEM_MAP_NOCACHE, WDT_VA, WDT_PHY, (ewokos_addr_t)WDT_SIZE) != WDT_VA)
+	if (syscall3(SYS_MEM_MAP, WDT_VA, WDT_PHY, (ewokos_addr_t)WDT_SIZE) != WDT_VA)
 		return -1;
 	_wdt_mapped = 1;
 	return 0;

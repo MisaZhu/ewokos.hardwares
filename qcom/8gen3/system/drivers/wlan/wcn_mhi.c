@@ -627,9 +627,20 @@ static int download_amss(void) {
 
 void wcn_stop(void) {
     if (!w.attached) return;
-    /* Stop the endpoint engine before memory can be reused.  PCI command and
-     * link state remain owned by pcied for the lifetime of the bus. */
+    /* Halt the MAC BEFORE any DMA buffer is freed. The dynamic DMA allocator
+     * returns freed pages to general RAM (kernel page tables, page cache, user
+     * heap), so a still-running WCN6855 REO/RXDMA/CE engine would DMA into
+     * recycled kernel memory and corrupt it -> EL1 abort -> watchdog reboot.
+     * An MHI reset (0x38 bit1) alone does NOT stop the Q6 MAC or its
+     * host-programmed SOC DMA engines; assert the SOC reset (0x3008 bit0) and
+     * hold it. wcn_start()'s software_reset() deasserts it on the next
+     * bring-up, which already does a full reset + firmware reload, so this
+     * only moves the halt ahead of the free. PCI command and link state remain
+     * owned by pcied for the lifetime of the bus. */
     if (w.running) {
+        put(0x3008, reg(0x3008) | 1);
+        (void)reg(0x3008);
+        usleep(1000);
         put(0x38, reg(0x38) | 2);
         (void)wait_reg(0x38, 2, 0, 2000);
     }

@@ -346,7 +346,7 @@ int main(int argc, char** argv) {
     sys_info_t sysinfo;
     sys_get_sys_info(&sysinfo);
     _mmio = sysinfo.mmio.v_base;
-    ewokos_addr_t mapped = syscall3(SYS_MEM_MAP_NOCACHE,
+    ewokos_addr_t mapped = syscall3(SYS_MEM_MAP,
             (ewokos_addr_t)sysinfo.mmio.v_base,
             (ewokos_addr_t)sysinfo.mmio.phy_base,
             (ewokos_addr_t)sysinfo.mmio.size);

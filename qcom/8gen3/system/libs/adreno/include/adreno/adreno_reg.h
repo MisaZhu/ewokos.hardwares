@@ -3,7 +3,7 @@
  *
  * The GPU core, GMU, GPUCC, Adreno-SMMU and GMU-RSCC register blocks all live
  * inside one 1 MB physical span (0x03d0_0000 .. 0x03df_ffff), so a single
- * SYS_MEM_MAP_NOCACHE of that span gives user space every block at its natural offset.
+ * SYS_MEM_MAP of that span gives user space every block at its natural offset.
  * The GMU PDC/RSCC sequencer window lives far away at 0x0b29_0000 and gets its
  * own 64 KB mapping.  Physical addresses and sizes come from qcom8gen3_adreno.h
  * (upstream Linux sc8280xp.dtsi).

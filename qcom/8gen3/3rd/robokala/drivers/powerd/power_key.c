@@ -35,7 +35,7 @@
 #include "power_key.h"
 
 /* SPMI arbiter windows (addresses proven by goodixd on the TW220).
- * Shared with power_pmu.c in this process: SYS_MEM_MAP_NOCACHE on an already
+ * Shared with power_pmu.c in this process: SYS_MEM_MAP on an already
  * mapped VA/PA pair just rewrites the same PTEs, so whichever module
  * initializes first owns the mapping and the second is a no-op. */
 #define SPMI_CORE_PHY      0x0c440000U
@@ -115,7 +115,7 @@ static inline void wr(volatile uint8_t* base, uint32_t off, uint32_t value) {
 }
 
 static int map_at(uint64_t va, uint64_t pa, uint32_t size) {
-    return syscall3(SYS_MEM_MAP_NOCACHE, (ewokos_addr_t)va,
+    return syscall3(SYS_MEM_MAP, (ewokos_addr_t)va,
             (ewokos_addr_t)pa, (ewokos_addr_t)size) == (ewokos_addr_t)va
             ? 0 : -1;
 }

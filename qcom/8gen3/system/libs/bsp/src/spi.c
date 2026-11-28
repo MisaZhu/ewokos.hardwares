@@ -18,7 +18,7 @@ static void hw_wr(uintptr_t base, unsigned offset, uint32_t value) {
     __asm__ volatile("dsb sy" ::: "memory");
 }
 static int hw_map(uintptr_t va, uintptr_t pa, unsigned size) {
-    return syscall3(SYS_MEM_MAP_NOCACHE, va, pa, size) == va ? 0 : -1;
+    return syscall3(SYS_MEM_MAP, va, pa, size) == va ? 0 : -1;
 }
 static void hw_delay(unsigned us) { usleep(us); }
 static uint64_t hw_time(void) {

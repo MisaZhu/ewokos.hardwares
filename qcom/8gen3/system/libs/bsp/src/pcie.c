@@ -88,7 +88,7 @@ static int pcie_seq_verbose;
 #define PARF_VA                 0x58000000ULL
 #define DBI_VA                  0x58004000ULL
 /* The QMP resource starts 0x6000 bytes into a 16 KiB page.  PHY_VA is chosen
- * so PHY_VA - 0x6000 is itself 16 KiB aligned for SYS_MEM_MAP_NOCACHE.  GPIO_VA is
+ * so PHY_VA - 0x6000 is itself 16 KiB aligned for SYS_MEM_MAP.  GPIO_VA is
  * moved past that 0xc000-byte map so the fixed user virtual windows never
  * overlap. */
 #define PHY_VA                  0x58012000ULL
@@ -346,7 +346,7 @@ static int map_window(uintptr_t va, uint64_t pa, uint32_t size) {
 			(pa & (QCOM8GEN3_PAGE_SIZE - 1u)) ||
 			(size & (QCOM8GEN3_PAGE_SIZE - 1u)))
 		return -1;
-	ret = syscall3(SYS_MEM_MAP_NOCACHE, (ewokos_addr_t)va, (ewokos_addr_t)pa,
+	ret = syscall3(SYS_MEM_MAP, (ewokos_addr_t)va, (ewokos_addr_t)pa,
 			(ewokos_addr_t)size);
 	if (ret != (ewokos_addr_t)va) {
 		slog("qcom8gen3 pcie: map failed va=0x%llx pa=0x%llx size=0x%x ret=0x%llx\n",
@@ -1991,7 +1991,7 @@ static int start_pcie3a(unsigned generation) {
 
 	/* Mainline selects the QPS615 two-lane mode through secure TCSR
 	 * (0x1fc0000 + 0xa044).  That register is not safely accessible from an
-	 * EwokOS user process: SYS_MEM_MAP_NOCACHE accepts the low-MMIO range, but the
+	 * EwokOS user process: SYS_MEM_MAP accepts the low-MMIO range, but the
 	 * first read/write raises an external abort.  Keep the host owner free of
 	 * this path so a lane setup failure cannot enter EL2. */
 

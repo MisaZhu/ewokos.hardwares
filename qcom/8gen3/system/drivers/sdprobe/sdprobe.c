@@ -121,7 +121,7 @@ static uint32_t rd16(uint64_t base, uint32_t off) {
 }
 
 static int map_at(uint64_t va, uint64_t pa, uint32_t size) {
-    return syscall3(SYS_MEM_MAP_NOCACHE, (ewokos_addr_t)va,
+    return syscall3(SYS_MEM_MAP, (ewokos_addr_t)va,
             (ewokos_addr_t)pa, size) == (ewokos_addr_t)va ? 0 : -1;
 }
 
@@ -413,7 +413,7 @@ int main(int argc, char** argv) {
             map_at(SDCC_WIN_VA, SDCC_WIN_PHY, SDCC_WIN_SIZE) != 0 ||
             map_at(TLMM_VA, TLMM_PHY, TLMM_SIZE) != 0 ||
             map_at(RSC_VA, RSC_PHY, RSC_SIZE) != 0) {
-        printf("sdprobe: SYS_MEM_MAP_NOCACHE failed\n");
+        printf("sdprobe: SYS_MEM_MAP failed\n");
         return 1;
     }
 

@@ -306,7 +306,7 @@ static bool valid_mac(const uint8_t mac[6]) {
     return any && !(mac[0] & 1);
 }
 static int tc956x_eeprom_mac(unsigned pf, uint8_t mac[6]) {
-    if (syscall3(SYS_MEM_MAP_NOCACHE, EEPROM_GPIO_VA, 0x0f100000u, 0x4000) != EEPROM_GPIO_VA)
+    if (syscall3(SYS_MEM_MAP, EEPROM_GPIO_VA, 0x0f100000u, 0x4000) != EEPROM_GPIO_VA)
         return -1;
     uint32_t cfg[2], io[2];
     int ret = -1;

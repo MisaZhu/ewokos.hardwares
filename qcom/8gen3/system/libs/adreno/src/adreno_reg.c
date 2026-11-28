@@ -2,9 +2,9 @@
  * adreno_reg.c - Adreno 690 MMIO window mapping + register accessors.
  *
  * Maps the 1 MB core span (GPU/GMU/GPUCC/SMMU/RSCC at phy 0x03d0_0000) and the
- * 64 KB PDC window (phy 0x0b29_0000) into user space with SYS_MEM_MAP_NOCACHE, then
+ * 64 KB PDC window (phy 0x0b29_0000) into user space with SYS_MEM_MAP, then
  * exposes word-indexed accessors that mirror Linux gpu_read/gpu_write and
- * gmu_read/gmu_write.  SYS_MEM_MAP_NOCACHE only checks the caller's CAP_FRAME
+ * gmu_read/gmu_write.  SYS_MEM_MAP only checks the caller's CAP_FRAME
  * capability, so both windows map without a kernel change.
  *
  * Barriers use aarch64 dmb; the volatile get32/put32 accessors (ewoksys/mmio.h)
@@ -28,7 +28,7 @@ void adreno_wmb(void) {
 }
 
 static int adreno_map_window(ewokos_addr_t va, ewokos_addr_t pa, uint32_t size) {
-	ewokos_addr_t ret = syscall3(SYS_MEM_MAP_NOCACHE, va, pa, (ewokos_addr_t)size);
+	ewokos_addr_t ret = syscall3(SYS_MEM_MAP, va, pa, (ewokos_addr_t)size);
 	return ret == va ? 0 : -1;
 }
 
