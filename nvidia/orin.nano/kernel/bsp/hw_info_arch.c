@@ -78,7 +78,7 @@ static void bootinfo_load(void) {
     orin_ramdisk_flags = _bi.rd_flags;
     orin_fb_base = _bi.fb_addr;
     orin_fb_size = (uint64_t)_bi.fb_pitch * _bi.fb_height;
-    /* SYS_MEM_MAP maps whole pages; round up so the final partial page is
+    /* SYS_MEM_MAP_NOCACHE maps whole pages; round up so the final partial page is
      * inside the whitelisted range. */
     orin_fb_size = (orin_fb_size + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1);
     if (orin_fb_size > ORIN_FB_MAX_SIZE)

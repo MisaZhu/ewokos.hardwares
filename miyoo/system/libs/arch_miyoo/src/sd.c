@@ -227,7 +227,7 @@ int32_t miyoo_sd_init(void) {
         return -1;
     _sector_buf = (uint8_t*)MIYOO_SD_BOUNCE_VIRT;
     _adma_desc = (AdmaDescStruct*)(MIYOO_SD_BOUNCE_VIRT + MIYOO_SD_ADMA_DESC_OFFSET);
-    if(syscall3(SYS_MEM_MAP, (ewokos_addr_t)_sector_buf, MIYOO_SD_BOUNCE_PHY, MIYOO_SD_BOUNCE_SIZE) == 0)
+    if(syscall3(SYS_MEM_MAP_NOCACHE, (ewokos_addr_t)_sector_buf, MIYOO_SD_BOUNCE_PHY, MIYOO_SD_BOUNCE_SIZE) == 0)
         return -1;
 
     /*

@@ -85,7 +85,7 @@ extern const uint32_t hdmi_audio_native_rate_count;
 
 /* error codes returned by hdmi_audio_init()/config()/start() */
 #define HDMI_AUDIO_ERR_NONE         0
-#define HDMI_AUDIO_ERR_MAP         -1   /* SYS_MEM_MAP refused a window */
+#define HDMI_AUDIO_ERR_MAP         -1   /* SYS_MEM_MAP_NOCACHE refused a window */
 #define HDMI_AUDIO_ERR_CLOCK       -2   /* firmware pixel clock unavailable */
 #define HDMI_AUDIO_ERR_DMA_RST     -3   /* dma32 channel would not reset */
 #define HDMI_AUDIO_ERR_DMA_MEM     -4   /* dma_alloc()/dma_phy_addr() failed */

@@ -9,7 +9,7 @@
  * Differences from the raspi5 driver:
  *   - registers are in the Pi3/4 identity-mapped peripheral windows (V3D at
  *     0x3fc00000 on Pi3, 0xfec00000 on Pi4; PM at the SoC PM base), so the
- *     windows are reached directly instead of SYS_MEM_MAP;
+ *     windows are reached directly instead of SYS_MEM_MAP_NOCACHE;
  *   - no SMS power-up / hub AXI kick: those blocks only exist on V3D
  *     7.x (raspi5); V3D 4.x is brought up by probe + clock + staging;
  *   - V3D 4.x CSD register block sits at 0x904..0x91c (the V3D 7.x
@@ -2091,7 +2091,7 @@ int v3d_g2d_init(void)
     _ram_total = si.total_phy_mem_size;
 
     /* the V3D and PM blocks sit INSIDE the 32 MB MMIO window that the
-     * kernel maps into every process - no SYS_MEM_MAP needed */
+     * kernel maps into every process - no SYS_MEM_MAP_NOCACHE needed */
     if (mmio_map() == 0)
         return -1;
     _v3d = (volatile uint32_t *)(uintptr_t)(_mmio_base + V3D_MMIO_OFF);

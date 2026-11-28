@@ -160,7 +160,7 @@ int32_t bsp_fb_init(uint32_t w, uint32_t h, uint32_t dep) {
         _fbinfo.yoffset = 0;
         _fbinfo.dma_id = -1;
         _fbinfo.phy_base = pd->fb.phy_base;
-        if (syscall3(SYS_MEM_MAP,
+        if (syscall3(SYS_MEM_MAP_NOCACHE,
                 (ewokos_addr_t)_fbinfo.pointer,
                 (ewokos_addr_t)_fbinfo.phy_base,
                 (ewokos_addr_t)_fbinfo.size_max) == 0) {
@@ -237,7 +237,7 @@ int32_t bsp_fb_init(uint32_t w, uint32_t h, uint32_t dep) {
     _fbinfo.dma_id = -1;
     _fbinfo.phy_base = phy_base;
 
-    if (syscall3(SYS_MEM_MAP,
+    if (syscall3(SYS_MEM_MAP_NOCACHE,
             (ewokos_addr_t)_fbinfo.pointer,
             (ewokos_addr_t)_fbinfo.phy_base,
             (ewokos_addr_t)_fbinfo.size_max) == 0) {

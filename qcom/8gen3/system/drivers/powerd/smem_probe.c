@@ -206,7 +206,7 @@ static void dump_glink_desc(void) {
 
 int smem_probe_run(void) {
     if (!_mapped) {
-        if (syscall3(SYS_MEM_MAP, (ewokos_addr_t)SMEM_VA,
+        if (syscall3(SYS_MEM_MAP_NOCACHE, (ewokos_addr_t)SMEM_VA,
                 (ewokos_addr_t)SMEM_PHY, (ewokos_addr_t)SMEM_SIZE) !=
                 (ewokos_addr_t)SMEM_VA) {
             printf("smem: map of 0x%llx failed\n",

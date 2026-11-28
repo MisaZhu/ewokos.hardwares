@@ -4,7 +4,7 @@
  *
  * Bring-up maps the V3D register block (0x1002000000, outside the main
  * MMIO window) and the PM power domain into the caller's address space
- * through SYS_MEM_MAP, then power-cycles the GRAFX_V3D domain and enables the
+ * through SYS_MEM_MAP_NOCACHE, then power-cycles the GRAFX_V3D domain and enables the
  * L2 cache.  CSD code/uniform staging lives in physically-contiguous
  * sys_dma buffers (dma_alloc).  A V3D-local page table limits QPU access
  * to the DMA window and allocable RAM (where shm runs live), including

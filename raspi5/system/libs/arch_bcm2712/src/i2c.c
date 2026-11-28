@@ -198,7 +198,7 @@ static int i2c_init_impl(int bus, const uint8_t *pins) {
     sys_info_t sysinfo;
     syscall1(SYS_GET_SYS_INFO, (ewokos_addr_t)&sysinfo);
     _mmio_base = sysinfo.mmio.v_base;
-    ewokos_addr_t main_mapped = syscall3(SYS_MEM_MAP,
+    ewokos_addr_t main_mapped = syscall3(SYS_MEM_MAP_NOCACHE,
             (ewokos_addr_t)sysinfo.mmio.v_base,
             (ewokos_addr_t)sysinfo.mmio.phy_base,
             (ewokos_addr_t)sysinfo.mmio.size);
@@ -208,7 +208,7 @@ static int i2c_init_impl(int bus, const uint8_t *pins) {
         return BCM2712_I2C_ERR_MAIN_MAP;
     }
     ewokos_addr_t rp1_vbase = _mmio_base + PI5_RP1_WIN_OFF;
-    ewokos_addr_t rp1_mapped = syscall3(SYS_MEM_MAP,
+    ewokos_addr_t rp1_mapped = syscall3(SYS_MEM_MAP_NOCACHE,
             _mmio_base + PI5_RP1_WIN_OFF,
             PI5_RP1_PHY,
             PI5_RP1_WIN_SIZE);

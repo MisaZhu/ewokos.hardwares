@@ -194,7 +194,7 @@
  * it through the final UEFI memory map before publishing pages. */
 #define QCOM8GEN3_USABLE_LIMIT    (8ULL*GB)
 
-/* Firmware framebuffer is mapped by user space (SYS_MEM_MAP); cap the
+/* Firmware framebuffer is mapped by user space (SYS_MEM_MAP_NOCACHE); cap the
  * size the boot code accepts from the firmware. */
 #define QCOM8GEN3_FB_MAX_SIZE     (64*MB)
 

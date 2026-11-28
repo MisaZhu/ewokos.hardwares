@@ -81,7 +81,7 @@ static void bootinfo_load(void) {
     qcom8gen3_ramdisk_flags = _bi.rd_flags;
     qcom8gen3_fb_base = _bi.fb_addr;
     qcom8gen3_fb_size = (uint64_t)_bi.fb_pitch * _bi.fb_height;
-    /* SYS_MEM_MAP maps whole pages; round up so the final partial page is
+    /* SYS_MEM_MAP_NOCACHE maps whole pages; round up so the final partial page is
      * inside the whitelisted range. */
     qcom8gen3_fb_size = (qcom8gen3_fb_size + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1);
 
@@ -197,7 +197,7 @@ void arch_vm(page_dir_entry_t* vm) {
     /*
      * Adreno 690 GPU complex (see hw_arch.h for the full physical layout
      * and Linux DT provenance).  Mapped as device memory so user space can
-     * SYS_MEM_MAP the same window and drive GMU / CP / SMMU registers
+     * SYS_MEM_MAP_NOCACHE the same window and drive GMU / CP / SMMU registers
      * without going through the kernel for every poke.  The mapping is
      * installed unconditionally: on a QCOM8GEN3 board the Adreno blocks are
      * always present at these addresses; the driver layer is what

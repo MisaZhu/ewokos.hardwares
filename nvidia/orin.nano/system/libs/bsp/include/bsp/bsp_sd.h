@@ -2,7 +2,7 @@
 #define BSP_SD_H
 
 /* Initialize libsd and (re)establish this process's RAM-disk mapping.
- * fork() does not inherit SYS_MEM_MAP windows, so init calls this again in
+ * fork() does not inherit SYS_MEM_MAP_NOCACHE windows, so init calls this again in
  * every forked child before read_fs(); the mapping work must therefore be
  * repeated per process rather than cached in the parent.  This port has no
  * physical-card backend: the boot RAM disk is the only block device. */

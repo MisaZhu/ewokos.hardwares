@@ -18,7 +18,7 @@
 
 /* VideoCore VII (V3D) block: hub at 0x1002000000, core0 at +0x8000,
    SMS at +0x30800.  Outside the main MMIO window; the g2d driver maps
-   this window through SYS_MEM_MAP to drive CSD dispatch. */
+   this window through SYS_MEM_MAP_NOCACHE to drive CSD dispatch. */
 #define PI5_V3D_PHY        0x1002000000ULL
 #define PI5_V3D_SIZE       (4*MB)
 
@@ -61,7 +61,7 @@
  *   <0x02000000 0x00 0x80000000  0x1b 0x80000000  0x00 0x80000000>
  * CPU physical 0x1b_80000000 .. 0x1b_ffffffff maps to PCIe addr 0x0.
  * An NVMe BAR0 lands here; the driver maps the 2 GB window with
- * SYS_MEM_MAP (capability-checked, no physical whitelist).
+ * SYS_MEM_MAP_NOCACHE (capability-checked, no physical whitelist).
  *
  * Virtual offset 0x04600000 is inside MMIO_MAX_SIZE and clear of EMMC
  * (0x04000000), pcie2 host window (0x04400000) and RP1 (0x06000000).
@@ -94,7 +94,7 @@
  * GL850 hub (keyboard + trackball) to it — its config.txt carries
  * dtoverlay=dwc2,dr_mode=host under [all], which is what activates those
  * ports for pi5 as well as pi4. usbhostd therefore has to drive it too, and
- * maps the window through SYS_MEM_MAP: without this whitelist entry the
+ * maps the window through SYS_MEM_MAP_NOCACHE: without this whitelist entry the
  * mapping is refused and the first register read aborts.
  *
  * Virtual offset 0x04700000 sits inside MMIO_MAX_SIZE and clear of EMMC
@@ -115,7 +115,7 @@
  * DREQ 10 (see drivers/dma/bcm2835-dma.c and sound/soc/bcm/... vc4_hdmi.c).
  *
  * Like PI5_USB_DWC2 above, the kernel maps nothing here: the driver maps the
- * physical range itself with SYS_MEM_MAP. Virtual offset 0x04800000 sits
+ * physical range itself with SYS_MEM_MAP_NOCACHE. Virtual offset 0x04800000 sits
  * inside MMIO_MAX_SIZE and clear of the SoC USB2 window (0x04700000) and
  * RP1 (0x06000000).
  */

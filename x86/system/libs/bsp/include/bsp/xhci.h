@@ -4,7 +4,7 @@
  * Ported from the raspi5 RP1 xHCI driver (arch_bcm2712): same register/
  * TRB state machine, only the platform glue differs. On x86 the controller
  * is found on PCI (class 0106/30), its 64-bit BAR0 is mapped with
- * SYS_MEM_MAP and the cap register base handed to xhci_init().
+ * SYS_MEM_MAP_NOCACHE and the cap register base handed to xhci_init().
  *
  * The driver is fully polled: no MSI/INTx are enabled, the caller drains
  * the event ring from its main loop. Interrupt-IN endpoints do not need

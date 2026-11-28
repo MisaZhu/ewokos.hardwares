@@ -599,14 +599,14 @@ static int audio_map_windows(void) {
     syscall1(SYS_GET_SYS_INFO, (ewokos_addr_t)&sysinfo);
     _mmio_base = sysinfo.mmio.v_base;
 
-    if (syscall3(SYS_MEM_MAP, (ewokos_addr_t)sysinfo.mmio.v_base,
+    if (syscall3(SYS_MEM_MAP_NOCACHE, (ewokos_addr_t)sysinfo.mmio.v_base,
             (ewokos_addr_t)sysinfo.mmio.phy_base,
             (ewokos_addr_t)sysinfo.mmio.size) != sysinfo.mmio.v_base) {
         slog("rp1-audio: main MMIO map failed\n");
         return RP1_AUDIO_ERR_MAP;
     }
     ewokos_addr_t rp1_vbase = _mmio_base + PI5_RP1_WIN_OFF;
-    if (syscall3(SYS_MEM_MAP, rp1_vbase, PI5_RP1_PHY, PI5_RP1_WIN_SIZE)
+    if (syscall3(SYS_MEM_MAP_NOCACHE, rp1_vbase, PI5_RP1_PHY, PI5_RP1_WIN_SIZE)
             != rp1_vbase) {
         slog("rp1-audio: RP1 window map failed\n");
         return RP1_AUDIO_ERR_MAP;

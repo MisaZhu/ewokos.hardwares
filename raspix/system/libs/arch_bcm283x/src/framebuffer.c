@@ -459,7 +459,7 @@ static int fb_try_mode(const sys_info_t* sysinfo, const fb_mode_t* mode, disp_in
     info->size_max = align_up(resp_size + resp_phy_page_off, page_size);
     info->dma_id = -1;
 
-    if (syscall3(SYS_MEM_MAP,
+    if (syscall3(SYS_MEM_MAP_NOCACHE,
             (ewokos_addr_t)(info->pointer - resp_phy_page_off),
             (ewokos_addr_t)resp_phy_page,
             (ewokos_addr_t)info->size_max) == 0) {

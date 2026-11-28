@@ -77,7 +77,7 @@
  * through the final UEFI memory map before pages are published. */
 #define ORIN_USABLE_LIMIT    (8ULL*GB)
 
-/* Firmware framebuffer is mapped by user space (SYS_MEM_MAP). */
+/* Firmware framebuffer is mapped by user space (SYS_MEM_MAP_NOCACHE). */
 #define ORIN_FB_MAX_SIZE     (64*MB)
 
 /*

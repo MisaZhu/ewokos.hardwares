@@ -13,7 +13,7 @@
  *     tag 0x30012 enables QPU access first).
  *
  * Unlike raspi5 the whole V3D + PM window already sits inside the
- * shared 32 MB MMIO window (_mmio_base), so no SYS_MEM_MAP call is
+ * shared 32 MB MMIO window (_mmio_base), so no SYS_MEM_MAP_NOCACHE call is
  * needed.  CSD code/uniform staging lives in physically-contiguous
  * sys_dma buffers (dma_alloc), so the QPU fetches them by physical
  * address without a V3D MMU page table.

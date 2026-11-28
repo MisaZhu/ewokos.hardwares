@@ -342,7 +342,7 @@ static int xhci_bring_up(void) {
         ewokos_addr_t va = XHCI_BAR_VA_BASE +
                 (ewokos_addr_t)i * XHCI_BAR_MAP_SIZE;
 
-        if (syscall3(SYS_MEM_MAP, va, QCOM8GEN3_XHCI_PHY_BASE[i],
+        if (syscall3(SYS_MEM_MAP_NOCACHE, va, QCOM8GEN3_XHCI_PHY_BASE[i],
                 XHCI_BAR_MAP_SIZE) != va) {
             slog("bsp_usb: qcom8gen3 xhci%d map failed phy=%llx\n", i,
                     (unsigned long long)QCOM8GEN3_XHCI_PHY_BASE[i]);

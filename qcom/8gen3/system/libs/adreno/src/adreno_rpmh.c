@@ -22,7 +22,7 @@
  * (system/libs/bsp/src/sdcc2.c), plus the rpmpd corner selection:
  *
  *   - cmd-db lives at 0x80860000 (DT cmd-db-region, mapped by user space
- *     via SYS_MEM_MAP -> "user-space SDCC2 resolves the rails").
+ *     via SYS_MEM_MAP_NOCACHE -> "user-space SDCC2 resolves the rails").
  *   - RPMh commands go through the apps RSC drv-2 TCS at 0x18220000
  *     (low MMIO, already used by the kernel's SD rail code).
  *   - rpmpd writes the *corner index* (not the ARC level value) as the
@@ -101,10 +101,10 @@ static int rpmh_map(void)
 
 	if (_mapped)
 		return 0;
-	ret = syscall3(SYS_MEM_MAP, CMDDB_VA, CMDDB_PHY, CMDDB_SIZE);
+	ret = syscall3(SYS_MEM_MAP_NOCACHE, CMDDB_VA, CMDDB_PHY, CMDDB_SIZE);
 	if (ret != CMDDB_VA)
 		return -1;
-	ret = syscall3(SYS_MEM_MAP, RSC_VA, RSC_PHY, RSC_SIZE);
+	ret = syscall3(SYS_MEM_MAP_NOCACHE, RSC_VA, RSC_PHY, RSC_SIZE);
 	if (ret != RSC_VA)
 		return -2;
 	_mapped = 1;

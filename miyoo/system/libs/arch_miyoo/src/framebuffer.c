@@ -54,7 +54,7 @@ int32_t miyoo_fb_init(uint32_t w, uint32_t h, uint32_t dep) {
     _fb_info.xoffset = 0;
     _fb_info.yoffset = 0;
 
-    if(syscall3(SYS_MEM_MAP, (ewokos_addr_t)_fb_info.pointer, phy_base, (ewokos_addr_t)_fb_info.size_max) == 0)
+    if(syscall3(SYS_MEM_MAP_NOCACHE, (ewokos_addr_t)_fb_info.pointer, phy_base, (ewokos_addr_t)_fb_info.size_max) == 0)
         return -1;
     return 0;
 }

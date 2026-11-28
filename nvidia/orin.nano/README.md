@@ -97,7 +97,7 @@ so the rescue shell is useful on hardware without a persistent disk:
 - `ps` / `top` / `dump` / `elfinfo` — process and memory inspection.
 - `cat ls echo grep find head more wc df mount vi ...` — file/fs editing.
 
-`SYS_MEM_MAP` is gated only by the caller's `CAP_FRAME` capability (plus a
+`SYS_MEM_MAP_NOCACHE` is gated only by the caller's `CAP_FRAME` capability (plus a
 guard against mapping over the kernel core); root drivers use it for the AON
 window, the GIC window, the ramdisk and the framebuffer.
 

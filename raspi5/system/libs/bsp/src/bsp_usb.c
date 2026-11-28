@@ -196,7 +196,7 @@ static int speed_from_xhci(int speed) {
 static int xhci_bring_up(void) {
     int found = 0;
 
-    if (syscall3(SYS_MEM_MAP,
+    if (syscall3(SYS_MEM_MAP_NOCACHE,
             _mmio_base + PI5_RP1_WIN_OFF,
             PI5_RP1_PHY,
             PI5_RP1_WIN_SIZE) == 0) {
@@ -238,7 +238,7 @@ int bsp_usb_init(void) {
        both controllers need it (the VPU mailbox lives in it too) */
     syscall1(SYS_GET_SYS_INFO, (ewokos_addr_t)&sysinfo);
     _mmio_base = sysinfo.mmio.v_base;
-    if (syscall3(SYS_MEM_MAP,
+    if (syscall3(SYS_MEM_MAP_NOCACHE,
             (ewokos_addr_t)sysinfo.mmio.v_base,
             (ewokos_addr_t)sysinfo.mmio.phy_base,
             (ewokos_addr_t)sysinfo.mmio.size) != sysinfo.mmio.v_base) {

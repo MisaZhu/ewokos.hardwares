@@ -248,7 +248,7 @@ static uint32_t xhci_pick_page_size(ewokos_addr_t op_base) {
     return 4096;
 }
 
-/* xHCI DMA pool CPU window: mapped explicitly via SYS_MEM_MAP into the
+/* xHCI DMA pool CPU window: mapped explicitly via SYS_MEM_MAP_NOCACHE into the
  * per-process private PDPT[1] range, next to the BAR windows (ahci
  * 0x50000000, nvme 0x51000000, xHCI BAR 0x51400000). The dma_alloc()
  * v_base window hangs off the SHARED kernel PDPT[2] tables, where a
@@ -273,7 +273,7 @@ int xhci_dma_init(void) {
     uint32_t pad = (uint32_t)((XHCI_RING_BOUNDARY - (phy & (XHCI_RING_BOUNDARY - 1u)))
             & (XHCI_RING_BOUNDARY - 1u));
     ewokos_addr_t pool_phy = phy + pad;
-    if (syscall3(SYS_MEM_MAP, XHCI_POOL_VA, pool_phy,
+    if (syscall3(SYS_MEM_MAP_NOCACHE, XHCI_POOL_VA, pool_phy,
             XHCI_DMA_POOL_SIZE) != XHCI_POOL_VA) {
         slog("xhci: pool map va=%lx failed\n", (unsigned long)XHCI_POOL_VA);
         return -1;

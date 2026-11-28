@@ -20,7 +20,7 @@ static uint8_t* _rd_va = NULL;
 static uint32_t _rd_size = 0;
 
 /* libsd init callback.  May be called once per process (init calls it again
- * in each forked child): SYS_MEM_MAP windows belong to one address space and
+ * in each forked child): SYS_MEM_MAP_NOCACHE windows belong to one address space and
  * are not inherited across fork, so the mapping is rebuilt every time. */
 static int32_t storage_init(void) {
     sys_info_t sysinfo;
@@ -32,7 +32,7 @@ static int32_t storage_init(void) {
     if (pd->rd.phy_base == 0 || pd->rd.size == 0)
         return -1;
 
-    ewokos_addr_t ret = syscall3(SYS_MEM_MAP, (ewokos_addr_t)ORIN_RD_VA,
+    ewokos_addr_t ret = syscall3(SYS_MEM_MAP_NOCACHE, (ewokos_addr_t)ORIN_RD_VA,
             (ewokos_addr_t)pd->rd.phy_base, (ewokos_addr_t)pd->rd.size);
     if (ret != (ewokos_addr_t)ORIN_RD_VA)
         return -1;

@@ -12,7 +12,7 @@
  * scan-out when a display is attached.  We only map it into this process and
  * report its geometry; the caller (fbdisplayd) does pixel writes.
  *
- * The kernel reserves the GOP range out of its heap and lets SYS_MEM_MAP map
+ * The kernel reserves the GOP range out of its heap and lets SYS_MEM_MAP_NOCACHE map
  * it (Normal Non-Cacheable), so writes reach DRAM without cache aliasing.
  * Headless boots hand off fb.phy_base=0 and bsp_fb_init fails cleanly.
  */
@@ -67,11 +67,11 @@ int32_t bsp_fb_init(uint32_t w, uint32_t h, uint32_t dep) {
     _fbinfo.phy_base = pd->fb.phy_base;
     _fbinfo.bus_base = pd->fb.phy_base;
 
-    ewokos_addr_t mapped = syscall3(SYS_MEM_MAP, (ewokos_addr_t)ORIN_FB_VA,
+    ewokos_addr_t mapped = syscall3(SYS_MEM_MAP_NOCACHE, (ewokos_addr_t)ORIN_FB_VA,
                 (ewokos_addr_t)pd->fb.phy_base,
                 (ewokos_addr_t)bytes_max);
     if (mapped != (ewokos_addr_t)ORIN_FB_VA) {
-        klog("orin fb: SYS_MEM_MAP failed pa=0x%llx va=0x%llx size=%u ret=0x%llx\n",
+        klog("orin fb: SYS_MEM_MAP_NOCACHE failed pa=0x%llx va=0x%llx size=%u ret=0x%llx\n",
                 (unsigned long long)pd->fb.phy_base,
                 (unsigned long long)ORIN_FB_VA, bytes_max,
                 (unsigned long long)mapped);

@@ -259,7 +259,7 @@ buffers **in place** (zero copy). Three VideoCore generations are supported:
 
 | SoC | Machine | VideoCore | V3D | QPUs | Launch path | Bring-up specifics |
 |-----|---------|-----------|-----|------|-------------|--------------------|
-| BCM2712 | `raspi5` (Pi 5) | **VII** | 7.1 | 12 (fixed) | CSD | `hub "VHUB"` + `core0` + SMS power-up; registers mapped via `SYS_MEM_MAP` (V3D sits outside the main MMIO window; the root daemon's CAP_FRAME capability covers it) |
+| BCM2712 | `raspi5` (Pi 5) | **VII** | 7.1 | 12 (fixed) | CSD | `hub "VHUB"` + `core0` + SMS power-up; registers mapped via `SYS_MEM_MAP_NOCACHE` (V3D sits outside the main MMIO window; the root daemon's CAP_FRAME capability covers it) |
 | BCM2711 | `raspix` (Pi 4 / CM4) | **VI** | 4.2 | probed | CSD | identity-mapped peripheral window; V3D sits behind a stopped AXI async bridge that only the PM/ASB register sequence opens |
 | BCM2837 | `raspix` (Pi 3) | **IV** | 2.1 | ≤ 16 (1 thread/QPU) | SRQ | no usable CSD — kernels run through the SRQ user-program launcher (GPU_FFT protocol); powered via the firmware GRAFX domain call |
 
@@ -376,7 +376,7 @@ regenerated in place; the raspi5 kernels are checked in pre-generated.
 | Aspect | `raspi5` (BCM2712 / VC7) | `raspix` (BCM283x / VC4+VC6) |
 |--------|--------------------------|------------------------------|
 | V3D versions | 7.1 only | 2.1 (Pi 3) **and** 4.2 (Pi 4), chosen at init |
-| Register access | `SYS_MEM_MAP` window (outside main MMIO) | identity-mapped peripheral window |
+| Register access | `SYS_MEM_MAP_NOCACHE` window (outside main MMIO) | identity-mapped peripheral window |
 | Power/launch | SMS power-up + hub AXI kick, CSD | AXI async bridge (PM/ASB) for Pi 4 CSD; firmware GRAFX + SRQ for Pi 3 |
 | Dispatch API | `gpu_*_op()` wrappers own banding/tiling + kernel choice; `gpu_*_surface()` = one rect | version dispatch inside `gpu_fill` / `gpu_rot90_surface` via `v3d_g2d_ver()` |
 | Result model | non-zero = success | three-state `GPU_DONE` / `GPU_UNSUPPORTED` / `GPU_FAILED` |

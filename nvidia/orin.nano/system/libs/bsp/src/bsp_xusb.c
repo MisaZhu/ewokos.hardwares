@@ -67,7 +67,7 @@ static inline void wr(volatile uint8_t* b, uint32_t off, uint32_t v) {
     *(volatile uint32_t*)(b + off) = v;
 }
 static int map(uint64_t va, uint64_t phy, uint32_t size) {
-    return syscall3(SYS_MEM_MAP, (ewokos_addr_t)va, (ewokos_addr_t)phy,
+    return syscall3(SYS_MEM_MAP_NOCACHE, (ewokos_addr_t)va, (ewokos_addr_t)phy,
             (ewokos_addr_t)size) == (ewokos_addr_t)va ? 0 : -1;
 }
 

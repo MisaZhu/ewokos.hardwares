@@ -97,7 +97,7 @@ int iwlm_pcie_probe(struct iwlm_dev *d)
         if (!bar)
             return -2;
         d->mmio_size = IWL_BAR_SIZE;
-        d->mmio = (volatile u8 *)syscall3(SYS_MEM_MAP, IWL_BAR_VA, bar,
+        d->mmio = (volatile u8 *)syscall3(SYS_MEM_MAP_NOCACHE, IWL_BAR_VA, bar,
                                           IWL_BAR_SIZE);
         if (!d->mmio)
             return -3;

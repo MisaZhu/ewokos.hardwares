@@ -59,11 +59,11 @@ int ev3_pru_init(void) {
 
     /* The ARM<->PRU shared SRAM at 0x8000_0000 is OUTSIDE the 32 MB MMIO window,
      * so map it just past the window end (still inside the kernel's 128 MB MMIO
-     * reservation, above the kmalloc arena). SYS_MEM_MAP maps this physical
+     * reservation, above the kmalloc arena). SYS_MEM_MAP_NOCACHE maps this physical
      * range Device/uncached, which is what ARM<->PRU0 coherency needs. */
     sys_get_sys_info(&sysinfo);
     target = _mmio_base + sysinfo.mmio.size;
-    if (syscall3(SYS_MEM_MAP, target,
+    if (syscall3(SYS_MEM_MAP_NOCACHE, target,
                  (ewokos_addr_t)EV3_SHARED_RAM_PHYS,
                  (ewokos_addr_t)EV3_SHARED_RAM_SIZE) != target)
         return -1;

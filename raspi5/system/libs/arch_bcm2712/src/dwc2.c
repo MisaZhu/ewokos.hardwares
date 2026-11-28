@@ -9,7 +9,7 @@
  *
  * What does differ on BCM2712:
  *   - the register file is its own 64 KB window at 0x10_00480000, mapped here
- *     through SYS_MEM_MAP instead of being an offset inside the main
+ *     through SYS_MEM_MAP_NOCACHE instead of being an offset inside the main
  *     peripheral window;
  *   - DMA is identity. The dtsi node hangs off the root, which has no
  *     dma-ranges, so HCDMA takes the plain CPU physical address — no
@@ -286,7 +286,7 @@ static int dwc2_map_windows(void) {
         return -1;
     }
     base = _mmio_base + PI5_USB_DWC2_WIN_OFF;
-    if (syscall3(SYS_MEM_MAP, base, PI5_USB_DWC2_PHY,
+    if (syscall3(SYS_MEM_MAP_NOCACHE, base, PI5_USB_DWC2_PHY,
             PI5_USB_DWC2_WIN_SIZE) != base) {
         slog("dwc2: usb2 window map failed\n");
         return -1;

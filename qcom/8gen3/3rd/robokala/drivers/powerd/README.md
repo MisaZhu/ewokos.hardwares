@@ -246,7 +246,7 @@ Expected battery status on the TW220: plugged -> `capacity=100%
 - The APID map is reprogrammed by boot firmware per boot; always enumerate
   at runtime, never hardcode apids.
 - `power_pmu.c` and `power_key.c` map the same SPMI VA slots in this one
-  process; `SYS_MEM_MAP` on an already-mapped VA/PA pair just rewrites the
+  process; `SYS_MEM_MAP_NOCACHE` on an already-mapped VA/PA pair just rewrites the
   same PTEs, so the second init is a no-op.
 - Battery sampling period is 1 s; `status` re-samples synchronously.
 - The TW220 battery is a 2S pack; the FG VOLTAGE_NOW plausibility window

@@ -234,7 +234,7 @@ OS 状态机: 空闲态收到 SetApplicationID(0x200) 进入 app 态; app 态里
 - `vicprobe`: `regs|host1x|syncpt|channel|boot|method|2d|fb|bench`; `mmio` 模式与 TRANSCFG 调试口已删。
   **g2dd 运行时不要跑 boot/method/2d/fb/bench (会复位 falcon)。**
 - `etc/xwin/init.rd`: displaymand 之前 `@export VIC2D_ENABLE=1` + 启动 g2dd。
-- `efi/`: kernel.bin = `kernel/kernel.bin` (含 VIC MMIO 白名单; `rollback-4k-20261123/kernel.bin` **不含**, 用它 vicprobe 会 `SYS_MEM_MAP failed`);
+- `efi/`: kernel.bin = `kernel/kernel.bin` (含 VIC MMIO 白名单; `rollback-4k-20261123/kernel.bin` **不含**, 用它 vicprobe 会 `SYS_MEM_MAP_NOCACHE failed`);
   initramfs.img = X=1 桌面镜像 (g2dd + VIC)。
 
 ### 8.5a 桌面只显示左上角 (2026-11-23 15:40, 已测已修)

@@ -177,7 +177,7 @@ bool himax_gpio_open(void) {
     const char* mode = getenv("HIMAX_SPI_YIELD");
 
     _yield_mode = mode ? (unsigned)atoi(mode) : 0U;
-    if (syscall3(SYS_MEM_MAP, (ewokos_addr_t)TLMM_VA,
+    if (syscall3(SYS_MEM_MAP_NOCACHE, (ewokos_addr_t)TLMM_VA,
             (ewokos_addr_t)TLMM_PHY, (ewokos_addr_t)TLMM_SIZE) != TLMM_VA) {
         slog("gaokun3 himax: TLMM mapping failed\n");
         return false;
@@ -220,7 +220,7 @@ himax_dev_t* himax_gpio_dev(void) {
  * after; reset/delay callbacks are the same as the bit-bang daemon. */
 bool himax_gpio_open_native_pins(void) {
     _yield_mode = 0U;
-    if (syscall3(SYS_MEM_MAP, (ewokos_addr_t)TLMM_VA,
+    if (syscall3(SYS_MEM_MAP_NOCACHE, (ewokos_addr_t)TLMM_VA,
             (ewokos_addr_t)TLMM_PHY, (ewokos_addr_t)TLMM_SIZE) != TLMM_VA) {
         slog("gaokun3 himax: TLMM mapping failed\n");
         return false;

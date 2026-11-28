@@ -11,7 +11,7 @@
  *   4. USB2 window: 64 KB at 0x10_00480000  (SoC DWC2 host, CM5's USB 2.0)
  *
  * ewokos_addr_t is uint64_t on aarch64, so full 64-bit physical
- * addresses are passed to syscall3(SYS_MEM_MAP, ...).
+ * addresses are passed to syscall3(SYS_MEM_MAP_NOCACHE, ...).
  *
  * Virtual offsets are relative to _mmio_base (i.e. MMIO_BASE on the
  * kernel side, or the value returned by syscall3).
@@ -64,7 +64,7 @@
  *   <0x02000000 0x00 0x80000000  0x1b 0x80000000  0x00 0x80000000>
  * i.e. CPU physical 0x1b_80000000 .. 0x1b_ffffffff maps to PCIe addr 0x0.
  * An NVMe BAR0 lands somewhere in this 2 GB window; nvme.c maps it via
- * SYS_MEM_MAP.
+ * SYS_MEM_MAP_NOCACHE.
  *
  * Virtual offset 0x04600000 is chosen inside MMIO_MAX_SIZE and clear of the
  * EMMC window (0x04000000), pcie2 host window (0x04400000), the RP1 ctrl
@@ -114,7 +114,7 @@
  *
  * Must match PI5_USB_DWC2_WIN_OFF/PI5_USB_DWC2_PHY/PI5_USB_DWC2_SIZE in
  * machines/raspi5/kernel/bsp/hw_arch.h: the kernel maps nothing here, the
- * driver maps the physical range itself with the SYS_MEM_MAP below.
+ * driver maps the physical range itself with the SYS_MEM_MAP_NOCACHE below.
  */
 #define PI5_USB_DWC2_PHY      0x1000480000ULL
 #define PI5_USB_DWC2_WIN_OFF  0x04700000
@@ -129,7 +129,7 @@
  *
  * Must match PI5_DMA32_WIN_OFF/PI5_DMA32_PHY/PI5_DMA32_SIZE in
  * machines/raspi5/kernel/bsp/hw_arch.h: the kernel maps nothing here, the
- * driver maps the physical range itself with the SYS_MEM_MAP below.
+ * driver maps the physical range itself with the SYS_MEM_MAP_NOCACHE below.
  */
 #define PI5_DMA32_PHY       0x1000010000ULL
 #define PI5_DMA32_WIN_OFF   0x04800000

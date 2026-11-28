@@ -90,7 +90,7 @@ int sys_get_sys_info(sys_info_t* info) {
 }
 ewokos_addr_t syscall3_raw(int code, ewokos_addr_t va, ewokos_addr_t pa,
         ewokos_addr_t size) {
-    assert(code == SYS_MEM_MAP && size == XHCI_BAR_MAP_SIZE);
+    assert(code == SYS_MEM_MAP_NOCACHE && size == XHCI_BAR_MAP_SIZE);
     int id = (va - XHCI_BAR_VA_BASE) / XHCI_BAR_MAP_SIZE;
     assert(id >= 0 && id < 3 && pa == QCOM8GEN3_XHCI_PHY_BASE[id]);
     return id == fail_mapping ? 0 : va;

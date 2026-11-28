@@ -42,7 +42,7 @@
 #define BSP_USB_MAX_PORTS (UHCI_MAX_CONTROLLERS * UHCI_PORTS_PER_CTRL + \
         BSP_USB_NUM_XHC * XHCI_MAX_PORTS)
 
-/* PCI probing (same pattern as ahci.c/nvme.c: raw cfg access + SYS_MEM_MAP) */
+/* PCI probing (same pattern as ahci.c/nvme.c: raw cfg access + SYS_MEM_MAP_NOCACHE) */
 #define PCI_CFG_ADDR_PORT 0xCF8
 #define PCI_CFG_DATA_PORT 0xCFC
 #define PCI_CLASS_SERIAL_BUS 0x0C
@@ -258,7 +258,7 @@ static int speed_from_xhci(int speed) {
  * path; every entry point below is gated on hc->present.
  *
  * Probe: class 0C/03/30 (xHCI), BAR0 (64-bit MMIO) mapped with
- * SYS_MEM_MAP at a fixed user VA, then the plain xHCI register bring-up.
+ * SYS_MEM_MAP_NOCACHE at a fixed user VA, then the plain xHCI register bring-up.
  */
 static int xhci_bring_up(void) {
     int found = 0;
@@ -313,7 +313,7 @@ static int xhci_bring_up(void) {
                 xhci_pci_cfg_write16((uint8_t)bus, dev, func, 0x04, cmd);
 
                 va = XHCI_BAR_VA_BASE + (uint32_t)found * XHCI_BAR_MAP_SIZE;
-                if (syscall3(SYS_MEM_MAP, va, (ewokos_addr_t)bar,
+                if (syscall3(SYS_MEM_MAP_NOCACHE, va, (ewokos_addr_t)bar,
                         XHCI_BAR_MAP_SIZE) != va) {
                     slog("bsp_usb: xhci %02x:%02x.%x map bar %llx failed\n",
                             bus, dev, func, (unsigned long long)bar);

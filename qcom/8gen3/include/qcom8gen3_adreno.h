@@ -21,7 +21,7 @@
  *
  * The kernel installs a device-memory mapping of QCOM8GEN3_GPU_WIN_* and
  * QCOM8GEN3_GPU_PDC_WIN_* in arch_vm() (see machines/qcom/8gen3/kernel/bsp/hw_arch.h
- * and hw_info_arch.c).  User space uses SYS_MEM_MAP with the physical
+ * and hw_info_arch.c).  User space uses SYS_MEM_MAP_NOCACHE with the physical
  * addresses below to get its own mapping (the syscall only checks the
  * caller's CAP_FRAME capability and that the target misses the kernel core).
  */

@@ -81,7 +81,7 @@
 
 /* error codes returned by rp1_audio_init()/rp1_audio_start() */
 #define RP1_AUDIO_ERR_NONE      0
-#define RP1_AUDIO_ERR_MAP      -1   /* SYS_MEM_MAP refused a window */
+#define RP1_AUDIO_ERR_MAP      -1   /* SYS_MEM_MAP_NOCACHE refused a window */
 #define RP1_AUDIO_ERR_RP1      -2   /* bcm2712_rp1_init() failed */
 #define RP1_AUDIO_ERR_CLOCK    -3   /* PLL_AUDIO_CORE never locked */
 #define RP1_AUDIO_ERR_DMA_RST  -4   /* DMAC_RESET stuck */

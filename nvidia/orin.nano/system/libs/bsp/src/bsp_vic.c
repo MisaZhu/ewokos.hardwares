@@ -201,7 +201,7 @@ static inline void wr(volatile uint8_t* base, uint32_t off, uint32_t v) {
 }
 
 static int map_window(uint64_t va, uint64_t phy, uint32_t size) {
-    ewokos_addr_t ret = syscall3(SYS_MEM_MAP, (ewokos_addr_t)va,
+    ewokos_addr_t ret = syscall3(SYS_MEM_MAP_NOCACHE, (ewokos_addr_t)va,
             (ewokos_addr_t)phy, (ewokos_addr_t)size);
     return ret == (ewokos_addr_t)va ? 0 : -1;
 }
@@ -215,7 +215,7 @@ static int ensure_mapped(void) {
             map_window(H1X_VM_VA, ORIN_HOST1X_VM_PHY, ORIN_HOST1X_APERTURE) != 0 ||
             map_window(SMMU_A_VA, ORIN_SMMU_NISO1_A_PHY, ORIN_SMMU_GRO_SIZE) != 0 ||
             map_window(SMMU_B_VA, ORIN_SMMU_NISO1_B_PHY, ORIN_SMMU_GRO_SIZE) != 0) {
-        klog("vic: SYS_MEM_MAP failed\n");
+        klog("vic: SYS_MEM_MAP_NOCACHE failed\n");
         return -1;
     }
     _vic = (volatile uint8_t*)VIC_VA;

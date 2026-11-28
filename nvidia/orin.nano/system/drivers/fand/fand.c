@@ -58,7 +58,7 @@ static bool _stop;
 static int _trip_idx = -1;
 
 static int map_at(uint64_t va, uint64_t pa, uint32_t size) {
-    return syscall3(SYS_MEM_MAP, (ewokos_addr_t)va,
+    return syscall3(SYS_MEM_MAP_NOCACHE, (ewokos_addr_t)va,
             (ewokos_addr_t)pa, size) == (ewokos_addr_t)va ? 0 : -1;
 }
 

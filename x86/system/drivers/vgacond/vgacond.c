@@ -235,7 +235,7 @@ static int fb_init(void) {
     }
     void *va = (void *)0x40000000UL;
     uint32_t size = _fb_pitch * _fb_h;
-    if (syscall3(SYS_MEM_MAP, (ewokos_addr_t)va,
+    if (syscall3(SYS_MEM_MAP_NOCACHE, (ewokos_addr_t)va,
             (ewokos_addr_t)pd->fb.phy_base, (ewokos_addr_t)size) != 0) {
         return -1;
     }

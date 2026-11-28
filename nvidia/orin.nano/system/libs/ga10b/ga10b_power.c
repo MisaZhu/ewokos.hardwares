@@ -63,10 +63,10 @@ int ga10b_map(void) {
              GA10B_BAR0_PHY, GA10B_BAR0_VA, GA10B_BAR0_SIZE >> 20);
         return 0;
     }
-    ewokos_addr_t ret = syscall3(SYS_MEM_MAP, (ewokos_addr_t)GA10B_BAR0_VA,
+    ewokos_addr_t ret = syscall3(SYS_MEM_MAP_NOCACHE, (ewokos_addr_t)GA10B_BAR0_VA,
             (ewokos_addr_t)GA10B_BAR0_PHY, (ewokos_addr_t)GA10B_BAR0_SIZE);
     if (ret != (ewokos_addr_t)GA10B_BAR0_VA) {
-        klog("ga10b: SYS_MEM_MAP BAR0 failed (%llx)\n", (uint64_t)ret);
+        klog("ga10b: SYS_MEM_MAP_NOCACHE BAR0 failed (%llx)\n", (uint64_t)ret);
         return -1;
     }
     ga10b.bar0 = (volatile uint32_t*)(uintptr_t)GA10B_BAR0_VA;

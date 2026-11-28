@@ -136,7 +136,7 @@ static inline void dma_barrier(void) {
 }
 
 static int mac_map(uint64_t phys, uint32_t size) {
-    ewokos_addr_t ret = syscall3(SYS_MEM_MAP, (ewokos_addr_t)MAC_VA,
+    ewokos_addr_t ret = syscall3(SYS_MEM_MAP_NOCACHE, (ewokos_addr_t)MAC_VA,
             (ewokos_addr_t)phys, (ewokos_addr_t)size);
     if (ret != (ewokos_addr_t)MAC_VA) {
         klog("orin eth: BAR0 map failed phys=%llx\n",

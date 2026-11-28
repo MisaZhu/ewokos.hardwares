@@ -89,7 +89,7 @@ static int32_t physical_init_probe(void) {
 
 /*
  * libsd init callback.  bsp_sd_init() may be called once per process (init
- * calls it again in each forked child): SYS_MEM_MAP windows belong to one
+ * calls it again in each forked child): SYS_MEM_MAP_NOCACHE windows belong to one
  * address space and are not inherited across fork, so both branches below
  * must build the mapping again rather than assume the parent already did.
  * The physical branch adopts the kernel's published SDCC2 state
@@ -109,7 +109,7 @@ static int32_t storage_init(void) {
             (pd->rd.flags & QCOM8GEN3_RD_FLAG_BOOT_ONLY) != 0)
         return physical_init_from_kernel();
 
-    ewokos_addr_t ret = syscall3(SYS_MEM_MAP, (ewokos_addr_t)QCOM8GEN3_RD_VA,
+    ewokos_addr_t ret = syscall3(SYS_MEM_MAP_NOCACHE, (ewokos_addr_t)QCOM8GEN3_RD_VA,
             (ewokos_addr_t)pd->rd.phy_base, (ewokos_addr_t)pd->rd.size);
     if (ret != (ewokos_addr_t)QCOM8GEN3_RD_VA)
         return -1;

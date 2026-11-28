@@ -137,7 +137,7 @@ static int get_runtime_page_size(uint32_t* page_size) {
 }
 
 static int map_page_window(ewokos_addr_t virt, ewokos_addr_t phys, uint32_t size) {
-    return syscall3(SYS_MEM_MAP, virt, phys, size) == virt ? 0 : -1;
+    return syscall3(SYS_MEM_MAP_NOCACHE, virt, phys, size) == virt ? 0 : -1;
 }
 
 static int map_subpage_window(ewokos_addr_t virt_addr, uint64_t phys,

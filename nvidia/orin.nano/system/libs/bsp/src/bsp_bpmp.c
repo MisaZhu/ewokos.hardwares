@@ -19,7 +19,7 @@
  *  - CPU->BPMP doorbell: HSP_TOP0 DB_BPMP TRIGGER.  Responses are polled via
  *    cpu_rx tx.count, so the BPMP->CPU doorbell interrupt is not needed.
  *
- * Shared SRAM is mapped non-cacheable (SYS_MEM_MAP device memory) so the
+ * Shared SRAM is mapped non-cacheable (SYS_MEM_MAP_NOCACHE device memory) so the
  * count/frame writes are visible to BPMP without explicit cache maintenance.
  */
 
@@ -120,7 +120,7 @@ static void xlock_leave(void) {
 }
 
 static int map_window(uint64_t va, uint64_t phy, uint32_t size) {
-    ewokos_addr_t ret = syscall3(SYS_MEM_MAP, (ewokos_addr_t)va,
+    ewokos_addr_t ret = syscall3(SYS_MEM_MAP_NOCACHE, (ewokos_addr_t)va,
             (ewokos_addr_t)phy, (ewokos_addr_t)size);
     return ret == (ewokos_addr_t)va ? 0 : -1;
 }

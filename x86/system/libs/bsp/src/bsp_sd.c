@@ -131,7 +131,7 @@ static int32_t rd_init(void) {
     }
     /* VA 选在用户地址空间空闲位置 (与 ahci.c map_bar 的 0x50000000 错开) */
     ewokos_addr_t va = 0x60000000;
-    ret = syscall3(SYS_MEM_MAP, va, pd->rd.phy_base,
+    ret = syscall3(SYS_MEM_MAP_NOCACHE, va, pd->rd.phy_base,
             pd->rd.size);
     if (ret != va) {
         return -1;

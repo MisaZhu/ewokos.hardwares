@@ -264,7 +264,7 @@ static int fb_adopt(const sys_info_t *sysinfo,
     info->size_max = align_up(size + phy_page_off, page_size);
     info->dma_id = -1;
 
-    if (syscall3(SYS_MEM_MAP,
+    if (syscall3(SYS_MEM_MAP_NOCACHE,
             (ewokos_addr_t)(info->pointer - phy_page_off),
             (ewokos_addr_t)phy_page,
             (ewokos_addr_t)info->size_max) == 0) {

@@ -36,7 +36,7 @@
 #define DISP_VA   0x6a800000ULL
 
 static volatile uint8_t* map(uint64_t va, uint64_t phy, uint32_t size) {
-    ewokos_addr_t ret = syscall3(SYS_MEM_MAP, (ewokos_addr_t)va,
+    ewokos_addr_t ret = syscall3(SYS_MEM_MAP_NOCACHE, (ewokos_addr_t)va,
             (ewokos_addr_t)phy, (ewokos_addr_t)size);
     if (ret != (ewokos_addr_t)va)
         return 0;

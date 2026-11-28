@@ -2,7 +2,7 @@
 #define BSP_SD_H
 
 /* Initialize libsd and (re)establish this process's SD/RAM-disk mappings.
- * fork() does not inherit SYS_MEM_MAP windows, so init calls this again in
+ * fork() does not inherit SYS_MEM_MAP_NOCACHE windows, so init calls this again in
  * every forked child before read_fs(); the mapping work must therefore be
  * repeated per process rather than cached in the parent. */
 int bsp_sd_init(void);

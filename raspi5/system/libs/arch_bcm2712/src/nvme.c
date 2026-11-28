@@ -1090,7 +1090,7 @@ int nvme_probe_and_init(nvme_ctrl_t *ctrl)
      *         we must map them here too.  We replicate rp1.c's exact
      *         map_subpage_window logic: compute sub-page offsets so the
      *         two pages land on DIFFERENT kernel pages (otherwise the
-     *         second SYS_MEM_MAP silently overwrites the first), then
+     *         second SYS_MEM_MAP_NOCACHE silently overwrites the first), then
      *         align VA and phys to page boundaries before handing them
      *         to the kernel. --- */
     sys_info_t sysinfo;
@@ -1106,9 +1106,9 @@ int nvme_probe_and_init(nvme_ctrl_t *ctrl)
     ewokos_addr_t rctl_va_base  = rctl_va  & ~(pgsz - 1);
 
     ewokos_addr_t mapped;
-    mapped = syscall3(SYS_MEM_MAP, rctl_va_base, rctl_phy_base, pgsz);
+    mapped = syscall3(SYS_MEM_MAP_NOCACHE, rctl_va_base, rctl_phy_base, pgsz);
     if (mapped != rctl_va_base) {
-        slog("nvme: SYS_MEM_MAP reset page failed "
+        slog("nvme: SYS_MEM_MAP_NOCACHE reset page failed "
              "(va=0x%llx got 0x%llx)\n",
              (unsigned long long)rctl_va_base,
              (unsigned long long)mapped);
@@ -1131,9 +1131,9 @@ int nvme_probe_and_init(nvme_ctrl_t *ctrl)
         return -NVME_ENODEV;
     }
 
-    mapped = syscall3(SYS_MEM_MAP, rscal_va_base, rscal_phy_base, pgsz);
+    mapped = syscall3(SYS_MEM_MAP_NOCACHE, rscal_va_base, rscal_phy_base, pgsz);
     if (mapped != rscal_va_base) {
-        slog("nvme: SYS_MEM_MAP rescal page failed "
+        slog("nvme: SYS_MEM_MAP_NOCACHE rescal page failed "
              "(va=0x%llx got 0x%llx)\n",
              (unsigned long long)rscal_va_base,
              (unsigned long long)mapped);
@@ -1144,10 +1144,10 @@ int nvme_probe_and_init(nvme_ctrl_t *ctrl)
      *         This is the register block with PCIE_MISC_*, EXT_CFG,
      *         MDIO, etc. --- */
     ewokos_addr_t host_va = _mmio_base + PI5_PCIE1_WIN_OFF;
-    mapped = syscall3(SYS_MEM_MAP, host_va, PI5_PCIE1_PHY,
+    mapped = syscall3(SYS_MEM_MAP_NOCACHE, host_va, PI5_PCIE1_PHY,
               PI5_PCIE1_WIN_SIZE);
     if (mapped != host_va) {
-        slog("nvme: SYS_MEM_MAP pcie1 host window failed "
+        slog("nvme: SYS_MEM_MAP_NOCACHE pcie1 host window failed "
              "(va=0x%llx got 0x%llx)\n",
              (unsigned long long)host_va,
              (unsigned long long)mapped);
@@ -1196,12 +1196,12 @@ int nvme_probe_and_init(nvme_ctrl_t *ctrl)
     uint64_t bar0_win_off = PI5_PCIE1_WIN_OFF + 0x00010000;
     uint64_t bar0_win_va  = _mmio_base + bar0_win_off;
 
-    mapped = syscall3(SYS_MEM_MAP,
+    mapped = syscall3(SYS_MEM_MAP_NOCACHE,
               bar0_win_va,
               PI5_PCIE1_MEM_WIN_PHY,
               64 * 1024);
     if (mapped != bar0_win_va) {
-        slog("nvme: SYS_MEM_MAP BAR0 failed "
+        slog("nvme: SYS_MEM_MAP_NOCACHE BAR0 failed "
              "(va=0x%llx got 0x%llx)\n",
              (unsigned long long)bar0_win_va,
              (unsigned long long)mapped);

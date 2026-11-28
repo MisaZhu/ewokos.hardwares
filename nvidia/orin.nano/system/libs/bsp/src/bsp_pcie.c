@@ -30,7 +30,7 @@ static inline void barrier(void) {
 }
 
 static int map_window(uint64_t va, uint64_t phy, uint32_t size) {
-    ewokos_addr_t ret = syscall3(SYS_MEM_MAP, (ewokos_addr_t)va,
+    ewokos_addr_t ret = syscall3(SYS_MEM_MAP_NOCACHE, (ewokos_addr_t)va,
             (ewokos_addr_t)phy, (ewokos_addr_t)size);
     return ret == (ewokos_addr_t)va ? 0 : -1;
 }

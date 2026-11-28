@@ -30,7 +30,7 @@ int bsp_bootfs_map(void) {
     if (pd == NULL || pd->rd.phy_base == 0 || pd->rd.size == 0 ||
             (pd->rd.flags & QCOM8GEN3_RD_FLAG_BOOT_ONLY) == 0)
         return -1;
-    ewokos_addr_t ret = syscall3(SYS_MEM_MAP, (ewokos_addr_t)QCOM8GEN3_BOOTFS_VA,
+    ewokos_addr_t ret = syscall3(SYS_MEM_MAP_NOCACHE, (ewokos_addr_t)QCOM8GEN3_BOOTFS_VA,
             (ewokos_addr_t)pd->rd.phy_base, (ewokos_addr_t)pd->rd.size);
     if (ret != (ewokos_addr_t)QCOM8GEN3_BOOTFS_VA)
         return -1;

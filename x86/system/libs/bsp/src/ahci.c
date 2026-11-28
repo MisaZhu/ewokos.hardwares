@@ -1,7 +1,7 @@
 /*
  * x86 用户态 AHCI (SATA) HCD。
  *
- * PCI(class 0106) -> BAR5(ABAR) 经 SYS_MEM_MAP 映射 -> 轮询 DMA 块 I/O。
+ * PCI(class 0106) -> BAR5(ABAR) 经 SYS_MEM_MAP_NOCACHE 映射 -> 轮询 DMA 块 I/O。
  * 移植自 kernel-testsuite 已在 QEMU 验证的内核 AHCI 实现, 保留其怪癖处理:
  *   - device 寄存器必须置 LBA 位, 否则 QEMU 按 CHS 解释;
  *   - QEMU 对 LBA0 的 LBA48 命令可能回 ERR=ABRT, 单扇区 LBA0 走 LBA28;
@@ -119,7 +119,7 @@ static volatile uint8_t *map_bar(ewokos_addr_t phy, uint32_t size) {
     /* VA 选在用户地址空间(< 0x80000000)内的空闲位置,
      * 避开内核设备窗口(0xA0000000+)/sys_dma(0xA8000000+)/fb(0xB8000000) */
     ewokos_addr_t va = 0x50000000;
-    ewokos_addr_t ret = syscall3(SYS_MEM_MAP, va, phy, size);
+    ewokos_addr_t ret = syscall3(SYS_MEM_MAP_NOCACHE, va, phy, size);
     slog("ahci: map bar phy=%llx va=%llx ret=%llx\n",
          (unsigned long long)phy, (unsigned long long)va, (unsigned long long)ret);
     if (ret != va) {

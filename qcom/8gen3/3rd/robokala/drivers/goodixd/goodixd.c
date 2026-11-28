@@ -159,7 +159,7 @@ static int enable_vcc3b(void) {
     const unsigned offsets[] = { 0x04, 0x05, 0x40, 0x41, 0x44, 0x45, 0x46 };
     int values[sizeof(offsets) / sizeof(offsets[0])];
     for (unsigned i = 0; i < 3; i++) {
-        if (syscall3(SYS_MEM_MAP, virtual[i], physical[i], sizes[i]) != virtual[i])
+        if (syscall3(SYS_MEM_MAP_NOCACHE, virtual[i], physical[i], sizes[i]) != virtual[i])
             return -1;
     }
     volatile uint8_t* core = (volatile uint8_t*)core_va;
@@ -196,7 +196,7 @@ static int enable_vcc3b(void) {
     if (values[2] == 1 && values[4] == 0x80)
         return 0;
     const uintptr_t rw_va = 0x5a140000U;
-    if (syscall3(SYS_MEM_MAP, rw_va,
+    if (syscall3(SYS_MEM_MAP_NOCACHE, rw_va,
             0x0c600000U + (unsigned)selected * 0x10000U, 0x4000U) != rw_va)
         return -1;
     volatile uint8_t* rw_base = (volatile uint8_t*)rw_va;
@@ -761,7 +761,7 @@ int main(int argc, char** argv) {
         fprintf(stderr, "usage: goodixd [/dev/touch0]\n");
         return -1;
     }
-    if (syscall3(SYS_MEM_MAP, (ewokos_addr_t)TLMM_VA,
+    if (syscall3(SYS_MEM_MAP_NOCACHE, (ewokos_addr_t)TLMM_VA,
             (ewokos_addr_t)TLMM_PHY, (ewokos_addr_t)TLMM_SIZE) != TLMM_VA) {
         slog("qcom8gen3 goodixd: TLMM mapping failed\n");
         return -1;

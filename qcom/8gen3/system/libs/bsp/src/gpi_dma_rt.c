@@ -72,7 +72,7 @@ int qcom8gen3_gpi_rt_open(qcom8gen3_gpi_rt_t* rt, unsigned instance, unsigned en
 #else
     uintptr_t pa = 0x00900000u + instance * QCOM8GEN3_GPI_REG_STRIDE; /* qup0 gpi */
     uintptr_t va = 0x5b108000u;
-    if (syscall3(SYS_MEM_MAP, va, pa, QCOM8GEN3_GPI_REG_STRIDE) != va)
+    if (syscall3(SYS_MEM_MAP_NOCACHE, va, pa, QCOM8GEN3_GPI_REG_STRIDE) != va)
         return -1;
     rt->dma.base = va;
     rt->dma.io = &rt_io;

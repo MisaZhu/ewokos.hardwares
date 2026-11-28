@@ -514,7 +514,7 @@ static int32_t map_scanout_buffer(uint32_t w, uint32_t h, uint32_t dep) {
 	syscall1(SYS_GET_SYS_INFO, (ewokos_addr_t)&sysinfo);
 	_fb_info.pointer = sysinfo.sys_dma.v_base + sysinfo.sys_dma.size;
 
-	if (syscall3(SYS_MEM_MAP,
+	if (syscall3(SYS_MEM_MAP_NOCACHE,
 			(ewokos_addr_t)_fb_info.pointer,
 			(ewokos_addr_t)_fb_info.phy_base,
 			(ewokos_addr_t)_fb_info.size_max) == 0) {
@@ -1179,7 +1179,7 @@ static int32_t init(uint32_t w, uint32_t h, uint32_t dep) {
 	/*
 	 * fbdisplay6d maps the scan-out window BEFORE the panel init (its
 	 * stage 5 precedes stage 6).  Keep that order for the uc families so
-	 * the SYS_MEM_MAP syscall is not interleaved between the DCS table
+	 * the SYS_MEM_MAP_NOCACHE syscall is not interleaved between the DCS table
 	 * and the pipeline start.
 	 */
 	if (PANEL_IS_UC(_panel_kind) && map_scanout_buffer(w, h, dep) != 0)

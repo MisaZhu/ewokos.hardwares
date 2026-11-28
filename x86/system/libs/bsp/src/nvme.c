@@ -1,7 +1,7 @@
 /*
  * x86 用户态 NVMe HCD。
  *
- * PCI(class 0108) -> BAR0 经 SYS_MEM_MAP 映射 -> admin/IO 队列对(dma 池)
+ * PCI(class 0108) -> BAR0 经 SYS_MEM_MAP_NOCACHE 映射 -> admin/IO 队列对(dma 池)
  * -> 轮询完成队列。实现: 控制器使能、IDENTIFY(控制器/namespace)、
  * CREATE_IO_SQ/CQ、READ/WRITE(PRP 单页, 每命令最多 8 扇区)。
  */
@@ -368,7 +368,7 @@ static int32_t bsp_nvme_controller_init(void) {
     }
     _nv.regs = (volatile uint8_t *)NVME_BAR_VA;
     {
-        ewokos_addr_t ret = syscall3(SYS_MEM_MAP, NVME_BAR_VA, bar, 0x4000);
+        ewokos_addr_t ret = syscall3(SYS_MEM_MAP_NOCACHE, NVME_BAR_VA, bar, 0x4000);
         slog("nvmefsd: map bar0 phy=%llx va=%llx ret=%llx\n",
              (unsigned long long)bar, (unsigned long long)NVME_BAR_VA,
              (unsigned long long)ret);
