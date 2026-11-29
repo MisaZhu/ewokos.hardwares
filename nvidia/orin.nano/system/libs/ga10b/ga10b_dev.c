@@ -12,6 +12,7 @@
 #include <ewoksys/klog.h>
 
 #include "ga10b.h"
+#include "ga10b_client_mem.h"
 #include "ga10b_regs.h"
 #include "ga10b_fifo.h"
 #include "ga10b_devd.h"
@@ -330,7 +331,16 @@ uint64_t ga10b_dev_map(uint64_t phy, uint32_t size) {
 int ga10b_dev_alloc(uint32_t size, void** va, uint64_t* gpu_va) {
     if (dev.state != 1)
         return -1;
-    return ga10b_buf_alloc(&dev.mm, size, va, gpu_va, 1);
+    size = (size + 4095u) & ~4095u;
+    uint64_t phy = 0;
+    if (ga10b_client_mem_alloc(size, va, &phy) != 0)
+        return -1;
+    *gpu_va = ga10b_gmmu_map_attr(&dev.mm, phy, size, 1);
+    if (*gpu_va == 0) {
+        ga10b_client_mem_free(*va, size);
+        return -1;
+    }
+    return 0;
 }
 
 void ga10b_dev_free(void* va, uint64_t gpu_va, uint32_t size) {
@@ -338,7 +348,7 @@ void ga10b_dev_free(void* va, uint64_t gpu_va, uint32_t size) {
         return;
     if (gpu_va != 0)
         ga10b_gmmu_unmap_free(&dev.mm, gpu_va, (size + 4095u) & ~4095u);
-    ga10b_dma_free(va);
+    ga10b_client_mem_free(va, (size + 4095u) & ~4095u);
 }
 
 static ga10b_chan_t ce_ch;

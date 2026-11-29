@@ -208,10 +208,9 @@ int32_t arch_clone_proc_vm(page_dir_entry_t* vm, page_dir_entry_t* kernel_vm) {
     return 0;
 }
 
-/* Pools and the page allocator share every firmware/device exclusion.
-   for_pool_search additionally keeps already-reserved pools occupied so a
-   new pool search never lands inside one. */
-static uint32_t memory_exclusions(orin_mem_range_t* ex, int32_t for_pool_search) {
+/* The page allocator excludes every firmware/device reservation. DMA and SHM
+   pages remain in the general heap and are claimed on demand. */
+static uint32_t memory_exclusions(orin_mem_range_t* ex) {
     uint32_t n = 0;
 #define ADD_EXCL(b, s) do { \
         ewokos_addr_t _b = (b); \
@@ -225,12 +224,7 @@ static uint32_t memory_exclusions(orin_mem_range_t* ex, int32_t for_pool_search)
 
     /* sys_dma is a DMA-reachable range over general RAM, not a carve-out:
        its pages stay in the heap (see arch_dma_range), so they are NOT
-       excluded from the allocator. Only the reserved GPU pool and
-       firmware regions are punched out. */
-    /* phy_base is 0 until reserved: excluding [0, size) would swallow the
-       low DMA32 pools during their own search. */
-    if (_sys_info.sys_dma_gpu.phy_base != 0)
-        ADD_EXCL(_sys_info.sys_dma_gpu.phy_base, _sys_info.sys_dma_gpu.size);
+       excluded from the allocator. */
     if (orin_ramdisk_size)
         ADD_EXCL(orin_ramdisk_base, orin_ramdisk_size);
     if (orin_fb_size)
@@ -268,41 +262,13 @@ static int32_t usable_descriptor(uint32_t m, uint64_t* base, uint64_t* top) {
     return 1;
 }
 
-static uint64_t find_memory_pool(uint32_t size, uint64_t floor, uint64_t limit) {
-    orin_mem_range_t ex[ORIN_MAX_RESV + 4];
-    uint32_t n = memory_exclusions(ex, 1);
-    uint64_t best = 0;
-    if (limit > _sys_info.allocable_phy_mem_top)
-        limit = _sys_info.allocable_phy_mem_top;
-    for (uint32_t m = 0; m < _bi.memmap_count; m++) {
-        uint64_t base, top;
-        if (!usable_descriptor(m, &base, &top))
-            continue;
-        /* UEFI splits physically continuous RAM by allocation/type. Join
-         * touching reclaimable descriptors before looking for a large pool;
-         * descriptor order is not guaranteed. Never bridge a physical gap. */
-        top = orin_pool_extend(top, _bi.memmap_count, usable_descriptor);
-        if (base < _sys_info.allocable_phy_mem_base)
-            base = _sys_info.allocable_phy_mem_base;
-        if (base < floor)
-            base = floor;
-        if (top > limit)
-            top = limit;
-        uint64_t found = orin_pool_candidate(base, top, size, PAGE_SIZE, ex, n);
-        if (found && (!best || found < best))
-            best = found;
-    }
-    return best;
-}
-
 /*
  * DMA-reachable physical range. Board devices (xHCI, DCE) do 32-bit DMA, so
  * dynamic DMA buffers must land below 4GB. The floor stays at
  * allocable_phy_mem_base (a constraint over the general heap, never the
  * kernel core); firmware regions inside that window are already kept out of
- * the heap by kalloc_arch(). The GA10B GPU
- * reaches DRAM through its own 64-bit GMMU and uses the separate high
- * sys_dma_gpu pool, unaffected by this range.
+ * the heap by kalloc_arch(). GA10B client allocations instead claim high
+ * physically-contiguous runs with SYS_ALLOC_PHY_CONTIG.
  */
 void arch_dma_range(ewokos_addr_t* base, ewokos_addr_t* top) {
     *base = _sys_info.allocable_phy_mem_base;
@@ -313,35 +279,18 @@ void arch_dma_range(ewokos_addr_t* base, ewokos_addr_t* top) {
 
 int32_t arch_reserve_memory_pools(void) {
     if (!memory_map_valid()) {
-        kout_str("orin: invalid UEFI memory map; refusing unsafe memory pools\n");
+        kout_str("orin: invalid UEFI memory map; refusing unsafe memory layout\n");
         halt();
     }
-    /* sys_dma and shm are DMA-reachable ranges over general RAM that
-       dma_alloc / shm draw from dynamically - their pages stay in the
-       heap (firmware regions are already excluded by kalloc_arch, so
-       dynamic runs are firmware-safe). Only the high GPU pool is a
-       reserved carve-out. Board devices do 32-bit DMA, so arch_dma_range
-       keeps both below 4GB. */
-    /* GA10B reaches DRAM through its own GMMU (64-bit GPU VAs), so its pool
-       may live above the DMA32 reach — the only place a multi-GB LLM weight
-       arena fits on this 8GB board. */
-    if (_sys_info.sys_dma_gpu.size) {
-        _sys_info.sys_dma_gpu.phy_base = find_memory_pool(_sys_info.sys_dma_gpu.size,
-                1ULL << 32, _sys_info.allocable_phy_mem_top);
-        if (!_sys_info.sys_dma_gpu.phy_base) {
-            kout_str("orin: no high GPU DMA pool\n");
-            halt();
-        }
-    }
-    kout_str("orin: GPU pool reserved; shm runs drawn from general RAM\n");
+    /* DMA, SHM and GA10B client storage all claim contiguous runs from the
+       general heap on demand; no fixed GPU carve-out is reserved at boot. */
     return 1;
 }
 
-/* Only reclaim UEFI-approved RAM, excluding the reserved GPU pool and
-   firmware regions (sys_dma/shm pages stay in the heap). */
+/* Reclaim UEFI-approved RAM, excluding firmware regions. */
 void kalloc_arch(void) {
     orin_mem_range_t ex[ORIN_MAX_RESV + 4];
-    uint32_t n = memory_exclusions(ex, 0);
+    uint32_t n = memory_exclusions(ex);
     ewokos_addr_t base = _sys_info.allocable_phy_mem_base;
     ewokos_addr_t top = _sys_info.allocable_phy_mem_top;
     if (top <= base)

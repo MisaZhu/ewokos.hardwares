@@ -1,0 +1,46 @@
+#include "ga10b_client_mem.h"
+
+#include <string.h>
+#include <ewoksys/sys.h>
+#include <ewoksys/syscall.h>
+
+#define GA10B_CLIENT_PHY_FLOOR 0x100000000ULL
+
+static ewokos_addr_t client_mem_vbase(void) {
+    static ewokos_addr_t base;
+    if (base == 0) {
+        sys_info_t info;
+        if (sys_get_sys_info(&info) != 0)
+            return 0;
+        base = info.sys_dma.v_base + info.sys_dma.size;
+    }
+    return base;
+}
+
+int ga10b_client_mem_alloc(uint32_t size, void** va, uint64_t* phy) {
+    ewokos_addr_t base = client_mem_vbase();
+    if (base == 0)
+        return -1;
+    ewokos_addr_t p = syscall3(SYS_ALLOC_PHY_CONTIG, size,
+            GA10B_CLIENT_PHY_FLOOR, 0);
+    if (p == 0)
+        return -1;
+    ewokos_addr_t v = base + (p - GA10B_CLIENT_PHY_FLOOR);
+    if (syscall3(SYS_MEM_MAP_NOCACHE, v, p, size) != v) {
+        syscall1(SYS_FREE_PHY_CONTIG, p);
+        return -1;
+    }
+    memset((void*)v, 0, size);
+    *va = (void*)v;
+    *phy = p;
+    return 0;
+}
+
+void ga10b_client_mem_free(void* va, uint32_t size) {
+    if (va == NULL)
+        return;
+    ewokos_addr_t v = (ewokos_addr_t)va;
+    ewokos_addr_t p = GA10B_CLIENT_PHY_FLOOR + (v - client_mem_vbase());
+    syscall2(SYS_MEM_UNMAP, v, size);
+    syscall1(SYS_FREE_PHY_CONTIG, p);
+}

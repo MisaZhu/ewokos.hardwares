@@ -23,7 +23,6 @@
 #include <pthread.h>
 #include <sys/shm.h>
 
-#include <ewoksys/dma.h>
 #include <ewoksys/klog.h>
 #include <ewoksys/proc.h>
 #include <ewoksys/proto.h>
@@ -31,6 +30,7 @@
 
 #include <ga10b/ga10b_dev.h>
 #include <ga10b/ga10b_rpc.h>
+#include "ga10b_client_mem.h"
 
 typedef struct st_kmeta {
     char name[GA10B_RPC_NAME_MAX];
@@ -280,22 +280,17 @@ int ga10b_dev_alloc(uint32_t size, void** va, uint64_t* gpu_va) {
     if (r.state != 1 || size == 0)
         goto out;
     size = (size + 4095u) & ~4095u;
-    ewokos_addr_t v = dma_alloc(size);
-    if (v == 0)
+    void* v = NULL;
+    uint64_t phy = 0;
+    if (ga10b_client_mem_alloc(size, &v, &phy) != 0)
         goto out;
-    ewokos_addr_t phy = dma_phy_addr(v);
-    if (phy == 0) {
-        dma_free(v);
-        goto out;
-    }
-    memset((void*)v, 0, size);
-    ga10b_rpc_alloc_t req = { .phy = (uint64_t)phy, .size = size };
+    ga10b_rpc_alloc_t req = { .phy = phy, .size = size };
     ga10b_rpc_alloc_rep_t rep;
     if (rpc(GA10B_RPC_ALLOC, &req, sizeof(req), &rep, sizeof(rep)) != 0) {
-        dma_free(v);
+        ga10b_client_mem_free(v, size);
         goto out;
     }
-    *va = (void*)v;
+    *va = v;
     *gpu_va = rep.gpu_va;
     rc = 0;
 out:
@@ -311,7 +306,7 @@ void ga10b_dev_free(void* va, uint64_t gpu_va, uint32_t size) {
             ga10b_rpc_free_t req = { .gpu_va = gpu_va, .size = size };
             rpc(GA10B_RPC_FREE, &req, sizeof(req), NULL, 0);
         }
-        dma_free((ewokos_addr_t)va);
+        ga10b_client_mem_free(va, (size + 4095u) & ~4095u);
     }
     pthread_mutex_unlock(&r.lock);
 }

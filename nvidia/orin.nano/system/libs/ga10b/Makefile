@@ -16,6 +16,7 @@ CFLAGS += -I $(SYS_DIR)/basic/libc/libewoksys/ewoksys/include \
 	-I $(KUDA_SRC)
 
 OBJS = $(ARCH)/ga10b_dev.o \
+       $(ARCH)/ga10b_client_mem.o \
        $(ARCH)/ga10b_power.o \
        $(ARCH)/ga10b_fw.o \
        $(ARCH)/ga10b_fw_parse.o \
@@ -38,7 +39,7 @@ LIB = $(TARGET_DIR)/lib/libga10b.a
 # Remote client archive: same ga10b_dev.h surface backed by /dev/gpu RPC
 # (gpud), plus the pgl daemon half.  g2dd (via BSP_LFLAGS) and kuda apps link
 # this instead of the in-process driver; gpud/ga10bd keep libga10b.a.
-REMOTE_OBJS = $(ARCH)/ga10b_dev_remote.o $(ARCH)/ga10b_pgl.o
+REMOTE_OBJS = $(ARCH)/ga10b_dev_remote.o $(ARCH)/ga10b_client_mem.o $(ARCH)/ga10b_pgl.o
 RLIB = $(TARGET_DIR)/lib/libga10br.a
 
 all: $(LIB) $(RLIB)
