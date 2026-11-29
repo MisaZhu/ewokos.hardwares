@@ -23,12 +23,13 @@ void sys_info_init_arch(void) {
     _sys_info.mmio.phy_base = 0x10000000;
     
     _sys_info.mmio.size = 32*KB;
-    _sys_info.sys_dma.size = 256*1024;
 
+    /* sys_dma is a DMA-reachable range constraint published by
+       sys_info_config() over general RAM, not a reserved pool: keep the
+       whole top of RAM allocable (the old 256KB carve-out was dead weight,
+       publish_sys_dma_range() overwrote phy_base/size anyway). */
     _sys_info.allocable_phy_mem_top = _sys_info.phy_offset +
-            _sys_info.total_usable_mem_size -
-            _sys_info.sys_dma.size;
-    _sys_info.sys_dma.phy_base = allocable_phy_mem_top;
+            _sys_info.total_usable_mem_size;
 
 #ifdef KERNEL_SMP
     _sys_info.cores = get_cpu_cores();

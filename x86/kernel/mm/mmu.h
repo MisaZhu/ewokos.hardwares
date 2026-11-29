@@ -16,9 +16,6 @@
  * (96MB, 纯 VA 上限, 按需页填充)。KMALLOC_VA_LIMIT 须在 include_next 之前
  * 定义, 共享 mmu.h 的 #ifndef 才会采纳。 */
 #define KMALLOC_VA_LIMIT              0xA8000000
-/* 窗口钉在固定空洞, 不随直映射顶端收缩; 0 使共享的 win_cap 落在任何
- * 可能的 allocable top 之上 (x86 usable 上限 512MB < 640MB)。 */
-#define KMALLOC_WINDOW_MIN            0
 
 #include_next <mm/mmu.h>
 
