@@ -74,7 +74,7 @@ int bsp_i2c_init(int bus) {
     if (_inited[bus])
         return 0;
     uint64_t va = I2C_VA_BASE + (uint64_t)bus * 0x1000;
-    if (syscall3(SYS_MEM_MAP_NOCACHE, (ewokos_addr_t)va, (ewokos_addr_t)bus_phy(bus),
+    if (syscall3(SYS_MEM_MAP, (ewokos_addr_t)va, (ewokos_addr_t)bus_phy(bus),
                 (ewokos_addr_t)ORIN_I2C_REG_SIZE) != (ewokos_addr_t)va) {
         slog("orin i2c: bus%d map failed\n", bus);
         return -1;

@@ -272,7 +272,7 @@ uint64_t bsp_sdmmc_capacity(void) {
 int bsp_sdmmc_init(void) {
     if (_ready)
         return 0;
-    if (syscall3(SYS_MEM_MAP_NOCACHE, (ewokos_addr_t)SDMMC_VA,
+    if (syscall3(SYS_MEM_MAP, (ewokos_addr_t)SDMMC_VA,
                 (ewokos_addr_t)ORIN_SDMMC1_PHY,
                 (ewokos_addr_t)ORIN_SDMMC1_SIZE) != (ewokos_addr_t)SDMMC_VA) {
         klog("orin sdmmc: register map failed\n");

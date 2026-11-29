@@ -6,6 +6,7 @@
 #include <bsp/bsp_eth.h>
 #include <ewoksys/ipc.h>
 #include <ewoksys/klog.h>
+#include <ewoksys/netdev.h>
 #include <ewoksys/proc.h>
 #include <ewoksys/proto.h>
 #include <ewoksys/vdevice.h>
@@ -27,8 +28,11 @@ static char *net_cmd(vdevice_t *dev, int from_pid, int argc, char **argv, void *
 static int net_read(vdevice_t *dev, int fd, int from_pid, fsinfo_t *info,
         void *buf, int size, off_t offset, void *p) {
     int ret;
-    (void)dev; (void)fd; (void)from_pid; (void)info; (void)offset; (void)p;
-    ret = bsp_eth_read(buf, (uint32_t)size);
+    (void)dev; (void)fd; (void)from_pid; (void)info; (void)p;
+    if (offset == NETDEV_RX_BATCH_OFFSET)
+        ret = bsp_eth_read_batch(buf, (uint32_t)size);
+    else
+        ret = bsp_eth_read(buf, (uint32_t)size);
     return ret == 0 && size > 0 ? VFS_ERR_RETRY : ret;
 }
 
@@ -59,6 +63,8 @@ static int net_dcntl(vdevice_t *dev, int from_pid, int cmd, proto_t *in,
     } else if (cmd == 1) {
         bsp_eth_poll();
         PF->addi(ret, bsp_eth_pending_rx());
+    } else if (cmd == NETDEV_RX_BATCH_QUERY) {
+        PF->addi(ret, NETDEV_RX_BATCH_V1);
     }
     return 0;
 }
@@ -101,7 +107,10 @@ static int net_loop_step(vdevice_t *dev, void *p) {
     /* Wakeup calls into VFS: allow its callbacks before making that IPC. */
     if (events != 0)
         vfs_wakeup(_net_dev->mnt_info.node, events);
-    usleep(10000);
+    if (rx_ready)
+        sched_yield();
+    else
+        usleep(1000);
     return 0;
 }
 

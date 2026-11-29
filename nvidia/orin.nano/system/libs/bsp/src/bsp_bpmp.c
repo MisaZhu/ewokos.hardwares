@@ -19,8 +19,8 @@
  *  - CPU->BPMP doorbell: HSP_TOP0 DB_BPMP TRIGGER.  Responses are polled via
  *    cpu_rx tx.count, so the BPMP->CPU doorbell interrupt is not needed.
  *
- * Shared SRAM is mapped non-cacheable (SYS_MEM_MAP_NOCACHE device memory) so the
- * count/frame writes are visible to BPMP without explicit cache maintenance.
+ * Shared SRAM is mapped Normal Non-Cacheable so the count/frame writes are
+ * visible to BPMP without explicit cache maintenance; HSP registers use Device.
  */
 
 #define HSP_VA      0x63000000ULL
@@ -125,6 +125,12 @@ static int map_window(uint64_t va, uint64_t phy, uint32_t size) {
     return ret == (ewokos_addr_t)va ? 0 : -1;
 }
 
+static int map_mmio(uint64_t va, uint64_t phy, uint32_t size) {
+    ewokos_addr_t ret = syscall3(SYS_MEM_MAP, (ewokos_addr_t)va,
+            (ewokos_addr_t)phy, (ewokos_addr_t)size);
+    return ret == (ewokos_addr_t)va ? 0 : -1;
+}
+
 /* IVC reset handshake, polled implementation of the ivc.c state transition
  * table (local=our tx.state, remote=BPMP tx.state read from cpu_rx).  A small
  * delay between polls gives BPMP time to service the doorbell. */
@@ -186,7 +192,7 @@ static int ivc_establish(void) {
 int bsp_bpmp_init(void) {
     if (_ready)
         return 0;
-    if (map_window(HSP_VA, ORIN_HSP_TOP0_PHY, ORIN_HSP_TOP0_SIZE) != 0 ||
+    if (map_mmio(HSP_VA, ORIN_HSP_TOP0_PHY, ORIN_HSP_TOP0_SIZE) != 0 ||
             map_window(TX_SRAM_VA, ORIN_BPMP_TX_PHY, ORIN_BPMP_SRAM_SIZE) != 0 ||
             map_window(RX_SRAM_VA, ORIN_BPMP_RX_PHY, ORIN_BPMP_SRAM_SIZE) != 0) {
         klog("orin bpmp: HSP/SRAM map failed\n");
@@ -219,7 +225,7 @@ int bsp_bpmp_init(void) {
  * doorbell write, which RAS-faults if the base/clock is wrong).  Returns the
  * dimensioning value, or -1 on map failure. */
 int bsp_bpmp_probe(void) {
-    if (map_window(HSP_VA, ORIN_HSP_TOP0_PHY, ORIN_HSP_TOP0_SIZE) != 0) {
+    if (map_mmio(HSP_VA, ORIN_HSP_TOP0_PHY, ORIN_HSP_TOP0_SIZE) != 0) {
         klog("orin bpmp: probe HSP map failed\n");
         return -1;
     }
@@ -232,7 +238,7 @@ int bsp_bpmp_probe(void) {
 /* Isolated doorbell ring test: ring the BPMP trigger once and read back the
  * RAW/PENDING status, without the IVC handshake or CCPLEX enable writes. */
 int bsp_bpmp_ring_test(void) {
-    if (map_window(HSP_VA, ORIN_HSP_TOP0_PHY, ORIN_HSP_TOP0_SIZE) != 0) {
+    if (map_mmio(HSP_VA, ORIN_HSP_TOP0_PHY, ORIN_HSP_TOP0_SIZE) != 0) {
         klog("orin bpmp: ring HSP map failed\n");
         return -1;
     }

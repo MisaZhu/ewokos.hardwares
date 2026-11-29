@@ -6,6 +6,7 @@
 #include <ewoksys/syscall.h>
 #include <ewoksys/dma.h>
 #include <ewoksys/klog.h>
+#include <ewoksys/netdev.h>
 #include <orin_net.h>
 
 /*
@@ -21,9 +22,9 @@
  * operation.  DMA buffers come from the kernel DMA32 pool (physical < 4GB).
  */
 
-#define ETH_RING_SIZE   64u
+#define ETH_RING_SIZE   256u
 #define ETH_BUF_SIZE    2048u
-#define ETH_RXQ_SIZE    64u
+#define ETH_RXQ_SIZE    256u
 #define ETH_DESC_SIZE   16u
 
 #define MAC_VA          0x62000000ULL
@@ -89,7 +90,7 @@ typedef struct {
 typedef struct {
     uint8_t  data[ETH_BUF_SIZE];
     uint16_t len;
-} rxq_slot_t;
+} __attribute__((aligned(8))) rxq_slot_t;
 
 static ewokos_addr_t _mac;
 static int _present;
@@ -136,7 +137,7 @@ static inline void dma_barrier(void) {
 }
 
 static int mac_map(uint64_t phys, uint32_t size) {
-    ewokos_addr_t ret = syscall3(SYS_MEM_MAP_NOCACHE, (ewokos_addr_t)MAC_VA,
+    ewokos_addr_t ret = syscall3(SYS_MEM_MAP, (ewokos_addr_t)MAC_VA,
             (ewokos_addr_t)phys, (ewokos_addr_t)size);
     if (ret != (ewokos_addr_t)MAC_VA) {
         klog("orin eth: BAR0 map failed phys=%llx\n",
@@ -352,6 +353,27 @@ int bsp_eth_read(void* buf, uint32_t size) {
     _rxq_head = (_rxq_head + 1u) % ETH_RXQ_SIZE;
     _rxq_count--;
     return (int)len;
+}
+
+int bsp_eth_read_batch(void* buf, uint32_t size) {
+    if (!_present || buf == NULL || _rxq_count == 0 || size == 0)
+        return 0;
+    uint8_t* out = (uint8_t*)buf;
+    uint32_t pos = 0;
+    uint32_t frames = 0;
+    while (_rxq_count > 0 && frames < NETDEV_RX_BATCH_FRAMES) {
+        uint32_t len = _rxq[_rxq_head].len;
+        if (len + 2u > size - pos)
+            break;
+        out[pos] = (uint8_t)len;
+        out[pos + 1u] = (uint8_t)(len >> 8);
+        memcpy(out + pos + 2u, _rxq[_rxq_head].data, len);
+        pos += len + 2u;
+        _rxq_head = (_rxq_head + 1u) % ETH_RXQ_SIZE;
+        _rxq_count--;
+        frames++;
+    }
+    return pos > 0 ? (int)pos : -1;
 }
 
 int bsp_eth_write(const void* buf, uint32_t size) {
