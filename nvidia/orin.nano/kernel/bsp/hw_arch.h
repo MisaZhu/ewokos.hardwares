@@ -82,7 +82,7 @@
 
 /*
  * PCIe C8 (RTL8168 ethernet) hardware map lives in the shared machine header
- * include/orin_net.h so the kernel whitelist and the user-space PCIe/MAC
+ * include/orin_net.h so the kernel BSP and the user-space PCIe/MAC
  * drivers use identical addresses.
  */
 #include "orin_net.h"

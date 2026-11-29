@@ -41,7 +41,8 @@
  * Offsets inside the main MMIO window (relative to _mmio_base). Every HDMI0
  * bank sits below 0x04000000, so all of them are reached through the window
  * the kernel already maps; only the legacy dma32 engine needs its own
- * SYS_MEM_MAP_NOCACHE (see PI5_DMA32_* in mmio.h and the kernel whitelist).
+ * SYS_MEM_MAP_NOCACHE (see PI5_DMA32_* in mmio.h; capability-checked, no
+ * kernel whitelist).
  */
 #define PI5_HVS_OFF         0x00580000U
 #define PI5_HDMI0_HDMI_OFF  0x00701400U   /* "hdmi" bank: packets, clock regen */
@@ -166,7 +167,7 @@
  * because the MAI DREQ is only reachable from the 40-bit slice.
  *
  * dma40 channel 6 lives at 0x10_00010600 = PI5_DMA32_PHY + 0x600, inside the
- * same 64 KB window this driver already maps and the kernel already whitelists,
+ * same 64 KB window this driver already maps,
  * so only the channel index, register layout and control-block format change.
  *
  * Both DMA nodes hang off the "axi" bus whose dma-ranges are IDENTITY over the
@@ -842,8 +843,8 @@ static int audio_map_windows(void) {
     /*
      * One 64 KB window covers the whole DMA register file (dma32 @ +0x000 and
      * dma40 @ +0x600 are contiguous slices of it), so dma40 channel 6 at
-     * 0x10_00010600 is reached at dma_vbase + 6*0x100 with no extra mapping and
-     * no kernel-whitelist change.
+     * 0x10_00010600 is reached at dma_vbase + 6*0x100 with no extra mapping
+     * and no kernel-side change.
      */
     ewokos_addr_t dma_vbase = _mmio_base + PI5_DMA32_WIN_OFF;
     if (syscall3(SYS_MEM_MAP_NOCACHE, dma_vbase, PI5_DMA32_PHY, PI5_DMA32_WIN_SIZE)

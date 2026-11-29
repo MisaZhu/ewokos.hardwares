@@ -82,8 +82,8 @@ static void bootinfo_load(void) {
     qcom8gen3_ramdisk_flags = _bi.rd_flags;
     qcom8gen3_fb_base = _bi.fb_addr;
     qcom8gen3_fb_size = (uint64_t)_bi.fb_pitch * _bi.fb_height;
-    /* SYS_MEM_MAP_NOCACHE maps whole pages; round up so the final partial page is
-     * inside the whitelisted range. */
+    /* SYS_MEM_MAP_NOCACHE maps whole pages; round up so the heap exclusion
+     * covers the final partial page too. */
     qcom8gen3_fb_size = (qcom8gen3_fb_size + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1);
 
     if (qcom8gen3_fb_size > QCOM8GEN3_FB_MAX_SIZE)
@@ -200,12 +200,18 @@ void arch_vm(page_dir_entry_t* vm) {
 
     /*
      * Adreno 690 GPU complex (see hw_arch.h for the full physical layout
-     * and Linux DT provenance).  Mapped as device memory so user space can
-     * SYS_MEM_MAP_NOCACHE the same window and drive GMU / CP / SMMU registers
-     * without going through the kernel for every poke.  The mapping is
-     * installed unconditionally: on a QCOM8GEN3 board the Adreno blocks are
-     * always present at these addresses; the driver layer is what
-     * decides whether to actually bring the GPU up.
+     * and Linux DT provenance).  Mapped as device memory; user space maps the
+     * same windows with SYS_MEM_MAP (which yields PTE_ATTR_DEV, see
+     * adreno_reg.c) and drives GMU / CP / SMMU registers without going
+     * through the kernel for every poke.  SYS_MEM_MAP_NOCACHE is NOT used
+     * here: it gives Normal-NC, which permits store merging / speculative
+     * reads and is reserved for real-DRAM regions (framebuffer, ramdisk).
+     * The mapping is installed unconditionally: on a QCOM8GEN3 board the
+     * Adreno blocks are always present at these addresses; the driver layer
+     * is what decides whether to actually bring the GPU up.
+     *
+     * The zap page is the exception: it is DRAM-backed firmware content
+     * staged for the GPU, not registers, so it gets Normal-NC.
      */
     map_pages_size(vm, MMIO_BASE + QCOM8GEN3_GPU_WIN_OFF, QCOM8GEN3_GPU_WIN_PHY,
             (uint32_t)QCOM8GEN3_GPU_WIN_SIZE, AP_RW_D, PTE_ATTR_DEV);

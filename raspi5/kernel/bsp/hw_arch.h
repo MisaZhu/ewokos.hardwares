@@ -94,8 +94,9 @@
  * GL850 hub (keyboard + trackball) to it — its config.txt carries
  * dtoverlay=dwc2,dr_mode=host under [all], which is what activates those
  * ports for pi5 as well as pi4. usbhostd therefore has to drive it too, and
- * maps the window through SYS_MEM_MAP_NOCACHE: without this whitelist entry the
- * mapping is refused and the first register read aborts.
+ * maps the window through SYS_MEM_MAP_NOCACHE (capability-checked; there is
+ * no physical whitelist, so the window definition must keep the virtual
+ * offset inside MMIO_MAX_SIZE and clear of the other windows).
  *
  * Virtual offset 0x04700000 sits inside MMIO_MAX_SIZE and clear of EMMC
  * (0x04000000), pcie2 (0x04400000), rp1 ctrl (0x04500000), pcie1 plus its

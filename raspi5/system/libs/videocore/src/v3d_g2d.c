@@ -6,8 +6,8 @@
  *
  * Differences from the bare-metal version:
  *   - registers are accessed through SYS_MEM_MAP_NOCACHE-mapped windows instead
- *     of physical addresses (V3D is outside the EwokOS MMIO window, so
- *     machines/raspi5/kernel/bsp/hw_info_arch.c whitelists it);
+ *     of physical addresses (V3D is outside the EwokOS MMIO window, so the
+ *     driver maps it itself; the syscall is capability-checked, no whitelist);
  *   - CSD code/uniform/scratch staging is dma_alloc'ed (physically
  *     contiguous sys_dma memory), and a V3D-local page table maps only
  *     the RAM ranges which the QPU is allowed to access;

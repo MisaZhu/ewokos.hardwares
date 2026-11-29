@@ -2,7 +2,7 @@
 #define ORIN_NET_H
 
 /*
- * Orin Nano networking hardware map (shared by the kernel BSP whitelist and
+ * Orin Nano networking hardware map (shared by the kernel BSP and
  * the user-space PCIe/Ethernet drivers).
  *
  * The devkit RJ45 is a Realtek RTL8168 gigabit NIC on PCIe C8
