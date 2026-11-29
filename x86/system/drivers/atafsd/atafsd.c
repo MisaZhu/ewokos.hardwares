@@ -139,6 +139,10 @@ static fsinfo_t *list_directory(ext3_t *ext3, const EXT3_INODE *dir,
             offset += entry->rec_len;
         }
     }
+    /* empty directory: non-NULL buffer with *count == 0 (NULL = failure,
+     * see vdevice.h) */
+    if(infos == NULL)
+        infos = malloc(sizeof(fsinfo_t));
     return infos;
 }
 

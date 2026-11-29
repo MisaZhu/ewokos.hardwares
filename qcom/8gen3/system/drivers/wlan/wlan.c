@@ -70,6 +70,9 @@ static struct {
     unsigned state, attempts, recovered, backoff, scanning;
     uint64_t deadline, wait_until, scan_deadline, stable;
 } ctl;
+/* NETDEV_LINK_QUERY: bumped on every link-ready so netd can re-announce
+ * its address after a reconnect (see netdev.h). */
+static unsigned link_generation;
 
 /* ---- config auto-connect (no saved profile yet) ---- */
 static unsigned auto_scanning;
@@ -283,6 +286,7 @@ static void link_poll(void) {
             ctl.recovered++;
             ctl.stable = now;
             ctl.backoff = 0;
+            link_generation++;
             if (joined_save) {
                 wcn_config_save(joined.ssid, joined.cred);
                 joined_save = 0;
@@ -795,6 +799,7 @@ static int wlan_dcntl(vdevice_t *dev,int pid,int cmd,proto_t *in,proto_t *ret,vo
     if (!cmd) { uint8_t mac[6];wcn_wmi_mac(mac);PF->add(ret,mac,6); }
     else if (cmd==1) PF->addi(ret,wcn_net_pending());
     else if (cmd==NETDEV_RX_BATCH_QUERY) PF->addi(ret,NETDEV_RX_BATCH_V1);
+    else if (cmd==NETDEV_LINK_QUERY) PF->addi(ret,(int)link_generation);
     return 0;
 }
 static uint32_t wlan_events(vdevice_t *dev,int fd,int pid,fsinfo_t *info,void *p) {
