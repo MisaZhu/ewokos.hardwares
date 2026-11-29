@@ -64,8 +64,6 @@ SYSTEM_FILES = \
 	$(SYSTEM_ROOT)/drivers/orin.nano/vicprobe \
 	$(SYSTEM_ROOT)/drivers/orin.nano/ga10bd \
 	$(SYSTEM_ROOT)/drivers/orin.nano/gpud \
-	$(SYSTEM_ROOT)/drivers/orin.nano/g2dd \
-	$(SYSTEM_ROOT)/drivers/orin.nano/g3dtest \
 	$(SYSTEM_ROOT)/drivers/orin.nano/firmware/vic.bin \
 	$(SYSTEM_ROOT)/drivers/orin.nano/firmware/LICENCE.nvidia \
 	$(SYSTEM_ROOT)/drivers/netd \
@@ -251,9 +249,13 @@ $(INITRAMFS_IMAGE): FORCE
 		"$(SYSTEM_ROOT)/drivers/orin.nano/vicprobe" \
 		"$(SYSTEM_ROOT)/drivers/orin.nano/ga10bd" \
 		"$(SYSTEM_ROOT)/drivers/orin.nano/gpud" \
-		"$(SYSTEM_ROOT)/drivers/orin.nano/g2dd" \
-		"$(SYSTEM_ROOT)/drivers/orin.nano/g3dtest" \
 		"$(RAMFS_STAGING)/drivers/orin.nano/"
+	@for t in g2dd g3dtest; do \
+		if [ -f "$(SYSTEM_ROOT)/drivers/orin.nano/$$t" ]; then \
+			cp -p "$(SYSTEM_ROOT)/drivers/orin.nano/$$t" \
+				"$(RAMFS_STAGING)/drivers/orin.nano/"; \
+		fi; \
+	done
 	@cp -p "$(SYSTEM_ROOT)/drivers/orin.nano/ga10bd" "$(RAMFS_STAGING)/bin/ga"
 	@mkdir -p "$(RAMFS_STAGING)/drivers/orin.nano/firmware"
 	@cp -p "$(SYSTEM_ROOT)/drivers/orin.nano/firmware/vic.bin" \

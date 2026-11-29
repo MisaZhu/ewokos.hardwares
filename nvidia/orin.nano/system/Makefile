@@ -41,8 +41,11 @@ basic_sys: kernel_heads ewok_heads platform_headers
 	$(MAKE) -C libs
 	$(MAKE) -C $(SYS_ROOT_DIR)/basic
 	$(MAKE) -C drivers basic
+	# netd/nfsfsd include the socket API headers installed by this library.
+	$(MAKE) -C $(SYS_ROOT_DIR)/network/libs/socket
 	# netd: shared TCP/IP stack (DHCP) on top of the machine /dev/eth0.
 	$(MAKE) -C $(SYS_ROOT_DIR)/network/drivers/netd
+	$(MAKE) -C $(SYS_ROOT_DIR)/network/drivers/nfsfsd
 	# VIC falcon ucode (linux-firmware nvidia/tegra234/vic.bin, redistributable
 	# per LICENCE.nvidia) for the vicprobe M1 bring-up.
 	@mkdir -p $(TARGET_DIR)/drivers/$(HW)/firmware
