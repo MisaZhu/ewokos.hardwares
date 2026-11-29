@@ -101,10 +101,10 @@ int32_t bsp_g2d_blt_cpu(uint32_t* argb_src, int32_t src_w, int32_t src_h,
 		uint32_t* argb_dst, int32_t dst_w, int32_t dst_h,
 		int32_t dx, int32_t dy, uint8_t use_alpha, uint8_t alpha) {
 	if(use_alpha != 0)
-		return arch_g2d_blt_alpha(argb_src, 0, 0, src_w, src_h, sx, sy, sw, sh,
-			argb_dst, 0, 0, dst_w, dst_h, dx, dy, sw, sh, alpha);
-	return arch_g2d_blt(argb_src, 0, 0, src_w, src_h, sx, sy, sw, sh,
-		argb_dst, 0, 0, dst_w, dst_h, dx, dy, sw, sh);
+		return arch_g2d_blt_alpha(argb_src, 0, src_w, src_h, sx, sy, sw, sh,
+			argb_dst, 0, dst_w, dst_h, dx, dy, sw, sh, alpha);
+	return arch_g2d_blt(argb_src, 0, src_w, src_h, sx, sy, sw, sh,
+		argb_dst, 0, dst_w, dst_h, dx, dy, sw, sh);
 }
 
 int32_t bsp_g2d_scale_to(uint32_t* argb_src, ewokos_addr_t src_phy, int32_t src_w, int32_t src_h,
