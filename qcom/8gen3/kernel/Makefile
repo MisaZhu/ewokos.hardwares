@@ -14,7 +14,16 @@ OS_ELF = kernel$(KERNEL_VARIANT).elf
 endif
 
 QEMU_CMD = qemu-system-aarch64
-ARCH_CFLAGS = -Wa,-march=armv8-a
+ifeq ($(TEST_QEMU),1)
+# QEMU smoke test backs 1GB of contiguous DRAM.
+ARCH_CFLAGS = -Wa,-march=armv8-a -DMAX_USABLE_MEM_SIZE='(1ull*GB)'
+else
+# Direct-map VA window, NOT a RAM cap: sized to cover the real discontiguous
+# DRAM span (16GB board: two banks + a 16GB hole = 32GB span) with headroom,
+# so the generic kmalloc-window guard never trims real DRAM. The actual
+# allocable top is derived from the UEFI memory map at boot.
+ARCH_CFLAGS = -Wa,-march=armv8-a -DMAX_USABLE_MEM_SIZE='(64ull*GB)'
+endif
 QEMU_FLAGS = -M $(QEMU_MACHINE) -serial null -serial mon:stdio
 
 ifeq ($(ewokos),)

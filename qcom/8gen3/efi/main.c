@@ -37,7 +37,10 @@
 #define QCOM8GEN3_INITRAMFS_MTFTP_MAX (32ULL * 1024 * 1024)
 #define QCOM8GEN3_ROOTFS_MTFTP_MAX (160ULL * 1024 * 1024)
 #define QCOM8GEN3_BOOTINFO_SIZE   0x10000ULL
-#define QCOM8GEN3_USABLE_LIMIT    (8ULL * 1024 * 1024 * 1024)
+/* No RAM-size cap: the 16GB board ships two discontiguous DRAM banks
+ * (0x80000000..0x400000000 and 0x800000000..0x880000000) with a 16GB
+ * physical hole between them. bootinfo.ram_size carries the real DRAM sum
+ * and the kernel derives its direct-map top from the UEFI map itself. */
 
 #define QCOM8GEN3_BOOTINFO_MAGIC   0x42385145u
 #define QCOM8GEN3_BOOTINFO_VERSION 1
@@ -1041,8 +1044,10 @@ static EFI_PHYSICAL_ADDRESS alloc_pages(UINTN pages) {
         high_st = gBS->AllocatePages(AllocateAddress, type, pages, &p);
         if (!EFI_ERROR(high_st))
             return p;
-        p = (QCOM8GEN3_RAM_BASE + QCOM8GEN3_USABLE_LIMIT - EFI_PAGE_SIZE) &
-                ~(EFI_PAGE_SIZE - 1);
+        /* No artificial cap: let UEFI allocate anywhere below the 1TB RAM
+         * window ceiling (it only ever allocates from real conventional
+         * memory, so discontiguous banks are handled by the firmware). */
+        p = ((1ULL << 40) - EFI_PAGE_SIZE) & ~(EFI_PAGE_SIZE - 1);
         mode = AllocateMaxAddress;
     }
     EFI_STATUS st = gBS->AllocatePages(mode, type, pages, &p);
@@ -2412,23 +2417,28 @@ static int mem_usable(uint32_t t) {
            t == EfiConventionalMemory || t == EfiPalCode;
 }
 
+/* Installed DRAM bytes: sum every memory descriptor in the RAM window
+ * except MMIO. The banks are discontiguous (a 16GB hole sits between them),
+ * so max_end - RAM_BASE would report the 32GB address span, not the 16GB
+ * of real RAM. Firmware-reserved carveouts are DRAM too and stay counted;
+ * the kernel allocator filters them out through the same memory map. */
 static uint64_t memory_ram_size(void) {
-    uint64_t max_end = 0;
+    uint64_t total = 0;
     uint32_t count = (uint32_t)(g_memmap_size / g_memmap_dsize);
 
     for (uint32_t i = 0; i < count; i++) {
         EFI_MEMORY_DESCRIPTOR* d =
             (EFI_MEMORY_DESCRIPTOR*)((uint8_t*)g_memmap + i * g_memmap_dsize);
         uint64_t start = d->PhysicalStart;
-        uint64_t end = start + d->NumberOfPages * EFI_PAGE_SIZE;
         if (start < QCOM8GEN3_RAM_BASE || start >= (1ULL << 40))
             continue;
-        if (mem_usable(d->Type) && end > max_end)
-            max_end = end;
+        if (d->Type == EfiMemoryMappedIO || d->Type == EfiMemoryMappedIOPortSpace)
+            continue;
+        total += d->NumberOfPages * EFI_PAGE_SIZE;
     }
-    if (max_end <= QCOM8GEN3_RAM_BASE)
+    if (total < (256ULL * 1024 * 1024))
         return 4ULL * 1024 * 1024 * 1024;
-    return max_end - QCOM8GEN3_RAM_BASE;
+    return total;
 }
 
 
@@ -3084,7 +3094,7 @@ uint64_t efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE* SystemTable) {
     /* Record firmware-reserved ranges that fall inside the usable window so
      * the kernel allocator can punch them out. */
     uint32_t count = (uint32_t)(g_memmap_size / g_memmap_dsize);
-    uint64_t limit = QCOM8GEN3_RAM_BASE + QCOM8GEN3_USABLE_LIMIT;
+    uint64_t limit = 1ULL << 40;
     for (uint32_t i = 0; i < count && bi->resv_count < QCOM8GEN3_MAX_RESV; i++) {
         EFI_MEMORY_DESCRIPTOR* d =
             (EFI_MEMORY_DESCRIPTOR*)((uint8_t*)g_memmap + i * g_memmap_dsize);

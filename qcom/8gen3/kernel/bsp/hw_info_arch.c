@@ -55,6 +55,7 @@ int32_t qcom8gen3_release_ramdisk(void) {
 
 static qcom8gen3_bootinfo_t _bi;
 static int32_t _bi_valid = 0;
+static uint64_t memory_ram_top(void);
 
 void arch_kernel_entry_early(void) {
 }
@@ -114,8 +115,6 @@ void sys_info_init_arch(void) {
 
     _sys_info.total_phy_mem_size = ram;
     _sys_info.total_usable_mem_size = ram;
-    if (_sys_info.total_usable_mem_size > QCOM8GEN3_USABLE_LIMIT)
-        _sys_info.total_usable_mem_size = QCOM8GEN3_USABLE_LIMIT;
     if (_sys_info.total_usable_mem_size > MAX_USABLE_MEM_SIZE)
         _sys_info.total_usable_mem_size = MAX_USABLE_MEM_SIZE;
 
@@ -124,8 +123,13 @@ void sys_info_init_arch(void) {
     if (_sys_info.mmio.size > MMIO_MAX_SIZE)
         _sys_info.mmio.size = MMIO_MAX_SIZE;
 
-    _sys_info.allocable_phy_mem_top = _sys_info.phy_offset +
-            _sys_info.total_usable_mem_size;
+    /* Real DRAM top from the UEFI map, no artificial cap: the banks are
+       discontiguous (a 16GB physical hole sits between them on the 16GB
+       board), so the direct-map span must reach the highest real DRAM
+       address, not phy_offset + RAM size. Only UEFI-approved DRAM inside
+       the span is mapped (arch_map_allocable_pages) and published
+       (kalloc_arch); total_usable_mem_size above carries the real RAM. */
+    _sys_info.allocable_phy_mem_top = memory_ram_top();
     _sys_info.sys_dma.size = 0;      /* generic sizing in sys_info_config() */
 
 #ifdef KERNEL_SMP
@@ -234,7 +238,7 @@ static uint32_t memory_exclusions(qcom8gen3_mem_range_t* ex) {
 #define ADD_EXCL(b, s) do { \
         ewokos_addr_t _b = (b); \
         ewokos_addr_t _s = (s); \
-        if (_s != 0 && n < (QCOM8GEN3_MAX_RESV + 5)) { \
+        if (_s != 0 && n < (QCOM8GEN3_MAX_RESV + 8)) { \
             ex[n].base = _b; \
             ex[n].top = _s > UINT64_MAX - _b ? UINT64_MAX : _b + _s; \
             n++; \
@@ -249,6 +253,13 @@ static uint32_t memory_exclusions(qcom8gen3_mem_range_t* ex) {
         ADD_EXCL(qcom8gen3_ramdisk_base, qcom8gen3_ramdisk_size);
     if (qcom8gen3_fb_size)
         ADD_EXCL(qcom8gen3_fb_base, qcom8gen3_fb_size);
+    /* Kernel core: the bootinfo hand-off page (the UEFI memmap lives there)
+     * plus image + page-table pool + bootstrap carve-out. The heap starts
+     * above it (weak arch_allocable_phy_base), so these sit below
+     * allocable_phy_mem_base; kept as defensive exclusions. */
+    ADD_EXCL(QCOM8GEN3_BOOTINFO_PHYS, QCOM8GEN3_BOOTINFO_SIZE);
+    ADD_EXCL(QCOM8GEN3_KERNEL_PHYS,
+            V2P(KMALLOC_BOOT_END) - QCOM8GEN3_KERNEL_PHYS);
 #ifndef QCOM8GEN3_QEMU_TEST
     /* Reserve the entire CPU page; never allocate its adjacent 8KB. */
     ADD_EXCL(QCOM8GEN3_GPU_ZAP_PHY, ALIGN_UP(QCOM8GEN3_GPU_ZAP_SIZE, PAGE_SIZE));
@@ -286,8 +297,65 @@ static int32_t usable_descriptor(uint32_t m, uint64_t* base, uint64_t* top) {
     return 1;
 }
 
+/* Highest real DRAM address in the UEFI map (every type except MMIO is
+ * backed by DRAM, including firmware-reserved carveouts). Falls back to
+ * the contiguous phy_offset + usable layout when no map was handed over
+ * (QEMU direct-boot test). */
+static uint64_t memory_ram_top(void) {
+    uint64_t top = 0;
+    if (memory_map_valid()) {
+        for (uint32_t m = 0; m < _bi.memmap_count; m++) {
+            const qcom8gen3_efi_memdesc_t* d =
+                    (const qcom8gen3_efi_memdesc_t*)P2V(
+                            _bi.memmap_addr + (uint64_t)m * _bi.memmap_dsize);
+            if (d->type == 11 || d->type == 12) /* EfiMemoryMappedIO* */
+                continue;
+            if (d->phys_start < QCOM8GEN3_RAM_BASE ||
+                    d->phys_start >= (1ULL << 40) || !d->pages ||
+                    d->pages > (UINT64_MAX - d->phys_start) / 4096ULL)
+                continue;
+            uint64_t end = d->phys_start + d->pages * 4096ULL;
+            if (end > top)
+                top = end;
+        }
+    }
+    if (top <= _sys_info.phy_offset)
+        top = _sys_info.phy_offset + _sys_info.total_usable_mem_size;
+    return ALIGN_DOWN(top, PAGE_SIZE);
+}
+
+#ifndef QCOM8GEN3_QEMU_TEST
+/* Direct map over a discontiguous DRAM layout: the allocable span contains
+ * a 16GB physical hole between the two RAM banks. Mapping the hole as
+ * normal cacheable memory would let CPU speculation touch non-existent
+ * DRAM (bus error / SError), so map ONLY the UEFI-approved DRAM runs inside
+ * the span and leave the hole unmapped. kalloc_arch() publishes pages from
+ * the same filtered map, and the all-busy occupancy bitmap keeps contiguous
+ * scans away from the never-added regions. */
+int32_t arch_map_allocable_pages(page_dir_entry_t* vm) {
+    if (!memory_map_valid())
+        return -1;
+    ewokos_addr_t base = _sys_info.allocable_phy_mem_base;
+    ewokos_addr_t top = _sys_info.allocable_phy_mem_top;
+    for (uint32_t m = 0; m < _bi.memmap_count; m++) {
+        uint64_t db, dt;
+        if (!usable_descriptor(m, &db, &dt))
+            continue;
+        if (db < base)
+            db = base;
+        if (dt > top)
+            dt = top;
+        if (dt <= db)
+            continue;
+        if (map_pages(vm, P2V(db), db, dt, AP_RW_D, PTE_ATTR_WRBACK) != 0)
+            return -1;
+    }
+    return 0;
+}
+#endif
+
 static uint64_t find_memory_pool(uint32_t size) {
-    qcom8gen3_mem_range_t ex[QCOM8GEN3_MAX_RESV + 5];
+    qcom8gen3_mem_range_t ex[QCOM8GEN3_MAX_RESV + 8];
     uint32_t n = memory_exclusions(ex);
     uint64_t best = 0;
     uint64_t limit = _sys_info.allocable_phy_mem_top;
@@ -311,6 +379,33 @@ static uint64_t find_memory_pool(uint32_t size) {
             best = found;
     }
     return best;
+}
+
+/*
+ * Kernel-core physical range [bootinfo, bootstrap end): the bootinfo hand-off
+ * page plus image + page-table pool + bootstrap carve-out. The general heap
+ * starts right above it (weak arch_allocable_phy_base = V2P(KMALLOC_BOOT_END)).
+ * This range drives the honest kernel-core footprint reported as
+ * sys_state.kernel_ram and the allocable-RAM counter clip.
+ *
+ * The 256MB firmware hand-off gap below the kernel is deliberately NOT
+ * reclaimed: the live UEFI map shows it holds DSP firmware carveouts
+ * (ADSP/SLPI/CDSP) and reserved regions, not dead RAM - handing it to the
+ * page allocator fails boot. It stays a reserved prefix below the heap.
+ */
+void arch_kernel_core_range(ewokos_addr_t* base, ewokos_addr_t* top) {
+    *base = QCOM8GEN3_BOOTINFO_PHYS;
+    *top = V2P(KMALLOC_BOOT_END);
+}
+
+/*
+ * Page-table pool sizing basis: only UEFI-approved DRAM runs are direct-mapped
+ * (arch_map_allocable_pages), never the 16GB physical hole between the two
+ * banks, so the L3 pool scales with real usable RAM rather than the 32GB
+ * address span (which would waste ~8MB of tables on the never-mapped hole).
+ */
+ewokos_addr_t arch_allocable_pt_span(void) {
+    return _sys_info.total_usable_mem_size;
 }
 
 /*
@@ -345,7 +440,7 @@ int32_t arch_reserve_memory_pools(void) {
 
 /* Only reclaim UEFI-approved RAM, excluding firmware regions. */
 void kalloc_arch(void) {
-    qcom8gen3_mem_range_t ex[QCOM8GEN3_MAX_RESV + 5];
+    qcom8gen3_mem_range_t ex[QCOM8GEN3_MAX_RESV + 8];
     uint32_t n = memory_exclusions(ex);
     ewokos_addr_t base = _sys_info.allocable_phy_mem_base;
     ewokos_addr_t top = _sys_info.allocable_phy_mem_top;

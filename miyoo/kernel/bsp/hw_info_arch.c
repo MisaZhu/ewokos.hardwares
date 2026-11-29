@@ -29,7 +29,6 @@ void sys_info_init_arch(void) {
             _sys_info.total_usable_mem_size - FB_SIZE;
 
     _sys_info.sys_dma.size = 4*MB;
-    _sys_info.kmalloc_size = 4*MB;
 
 #ifdef KERNEL_SMP
     _sys_info.cores = get_cpu_cores();

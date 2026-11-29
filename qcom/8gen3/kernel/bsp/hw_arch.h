@@ -46,7 +46,6 @@
 #define QCOM8GEN3_GIC_IPI_IRQ     0
 #define QCOM8GEN3_CORES           1
 
-#define QCOM8GEN3_USABLE_LIMIT    (1ULL*GB)
 #define QCOM8GEN3_FB_MAX_SIZE     (64*MB)
 #else
 #define QCOM8GEN3_RAM_BASE        0x80000000ULL
@@ -190,9 +189,14 @@
 
 #define QCOM8GEN3_CORES           8
 
-/* The 8GB physical span contains firmware-owned holes. kalloc_arch() filters
- * it through the final UEFI memory map before publishing pages. */
-#define QCOM8GEN3_USABLE_LIMIT    (8ULL*GB)
+/* No RAM-size cap: the 16GB board ships two discontiguous DRAM banks
+ * (0x80000000..0x400000000 and 0x800000000..0x880000000) with a 16GB
+ * physical hole between them. sys_info_init_arch() derives the direct-map
+ * top from the REAL UEFI memory map; arch_map_allocable_pages() maps only
+ * the UEFI-approved DRAM runs (kalloc_arch() filters the same map before
+ * publishing pages). total_usable_mem_size carries the real installed RAM
+ * from bootinfo. The only guard is the architectural direct-map VA window
+ * (MAX_USABLE_MEM_SIZE, set in the Makefile). */
 
 /* Firmware framebuffer is mapped by user space (SYS_MEM_MAP_NOCACHE); cap the
  * size the boot code accepts from the firmware. */
