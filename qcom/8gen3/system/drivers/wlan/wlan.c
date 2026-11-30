@@ -92,22 +92,6 @@ static int log_due(uint64_t *stamp, uint64_t now, uint64_t ms) {
     return 1;
 }
 
-/* Link-state snapshot on the persistent rootfs. The station line already
- * carries the 802.11 side (band, bssid, tx/rx, data_rx, eapol_rx) and the
- * wpa= error= messages= counters, so one line separates "M1 never reached
- * the host" from "M2/M3 lost" after a reboot, without a serial console. */
-static void diag_snapshot(const char *tag) {
-    char sta[640];
-    char dp[1200];
-    char hw[240];
-
-    wcn_sta_status(sta, sizeof(sta));
-    wcn_dp_status(dp, sizeof(dp));
-    wcn_dp_hw_state(hw, sizeof(hw));
-    wcn_diag("%s ssid=%s %s | %s | %s\n",
-            tag, joined.ssid[0] ? joined.ssid : req.ssid[0] ? req.ssid : "-", sta, dp, hw);
-}
-
 static void link_restart(uint64_t delay_ms) {
     ctl.state = LINK_RESTART;
     ctl.scanning = 0;
@@ -147,7 +131,6 @@ static int request_connect(const char *ssid, const char *cred, unsigned save) {
     req_valid = 1;
     req_attempts = 0;
     wcn_log("wcn: connect request ssid=%s save=%u\n", ssid, save);
-    diag_snapshot("connect-request");
 
     /* A different network cannot be joined while the old link/state machine
      * is live: power-cycle the controller first, like the retry path does. */
@@ -193,7 +176,6 @@ static void link_join_failed(void) {
         if (req_attempts >= 3) {
             wcn_log("wcn: connect failed ssid=%s (not found or unsupported security)\n",
                     req.ssid);
-            diag_snapshot("join-failed");
             memset(&req, 0, sizeof(req));
             req_valid = req_attempts = 0;
             if (wcn_sta_busy()) {
@@ -293,13 +275,11 @@ static void link_poll(void) {
             }
             wcn_log("wcn: link ready (attempts=%u recovered=%u)\n",
                     ctl.attempts, ctl.recovered);
-            diag_snapshot("link-ready");
             memset(&joined, 0, sizeof(joined));
             return;
         }
         if (now >= ctl.deadline || wcn_sta_failed() ||
                 !wcn_wmi_ready() || !wcn_dp_ready()) {
-            diag_snapshot("connect-fail");
             /* Every failure here (dead RX, no M1, a rejected handshake) is
              * transient on this module: the same configuration connects on the
              * next bring-up. Never blacklist an ssid, or one bad attempt takes
@@ -331,10 +311,10 @@ static void link_monitor(void) {
     if (!wcn_wpa_profile_ssid()[0] && !req_valid)
         return;
     if (wcn_sta_failed() || !wcn_wmi_ready() || !wcn_dp_ready()) {
-        /* Name the trigger in the persistent diag log: an AP deauth and a
+        /* Name the trigger in the log: an AP deauth and a
          * controller restart look identical to the user but need completely
          * different fixes. */
-        wcn_diag("link-lost reason=%s sta_failed=%u wmi=%u dp=%u\n",
+        wcn_log("link-lost reason=%s sta_failed=%u wmi=%u dp=%u\n",
                  wcn_sta_failed() ? "sta" : !wcn_wmi_ready() ? "wmi" : "dp",
                  wcn_sta_failed(), wcn_wmi_ready(), wcn_dp_ready());
         link_backoff();
@@ -878,7 +858,6 @@ static int wlan_loop(vdevice_t *dev, void *p) {
     link_monitor();
     health_poll();
     auto_connect_poll();
-    wcn_diag_tick();
 
     unsigned rd=wcn_net_pending()>0,wr=wcn_net_writable();
     unsigned events=(rd && !rx_ready ? VFS_EVT_RD:0)|(wr && !tx_ready ? VFS_EVT_WR:0);
@@ -937,10 +916,6 @@ int main(int argc, char **argv) {
     vdevice_t dev;
 
     wcn_log("wcn: main begin node=%s argc=%d\n", node, argc);
-    /* Continue the persistent diagnostic file and fence this boot from the
-     * previous one: /etc/wlan-diag.log is the only trace that survives without
-     * a serial console, and the failing boot is usually read after a reboot. */
-    wcn_diag_session(node, argc);
     /* Warm restart races: the previous owner may still be releasing the node
      * (killall is asynchronous) and pcied's snapshot may lag the endpoint
      * reset. Exiting silently here produced zero-record sessions and a dead
@@ -948,7 +923,7 @@ int main(int argc, char **argv) {
     uint64_t give_up = kernel_tic_ms(0) + 15000;
     while (dev_get_pid(node) >= 0) {
         if (kernel_tic_ms(0) >= give_up) {
-            wcn_diag("bring-up abort: node %s still owned\n", node);
+            wcn_log("bring-up abort: node %s still owned\n", node);
             wcn_log("wcn: node already owned\n");
             return -1;
         }
@@ -956,7 +931,7 @@ int main(int argc, char **argv) {
     }
     while (wcn_attach()) {
         if (kernel_tic_ms(0) >= give_up) {
-            wcn_diag("bring-up abort: attach failed\n");
+            wcn_log("bring-up abort: attach failed\n");
             wcn_log("wcn: attach failed\n");
             return -1;
         }
