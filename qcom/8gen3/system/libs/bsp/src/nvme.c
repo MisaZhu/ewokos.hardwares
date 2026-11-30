@@ -374,7 +374,24 @@ static void nvme_log_state(const char *where) {
 			(unsigned long long)nvme_rd64(NVME_REG_ACQ));
 }
 
+/* Bisect of 98080875 ("8gen3 vfs deadlock bug fixed"), device-verified:
+ *   Part A: stale-CQE cid discard in nvme_submit.  r21 (A only) booted
+ *           SLOW while r20 (neither part) booted FAST => A is the
+ *           boot-slowing half.  Gated off; the legacy fast path is kept
+ *           byte-for-byte (result captured before the head advance).
+ *   Part B: timeout-triggered controller reset (nvme_recover).  Kept on:
+ *           the reset discards all in-flight commands and zeroes both
+ *           queue pairs, so no stale CQE can survive a timeout -- the
+ *           cid discard is redundant on the post-reset path, and the
+ *           reset is what stops a media stall from phase-desyncing every
+ *           later I/O into a minutes-long freeze under the fs lock.
+ * Flip NVME_STALE_CQE_DISCARD to 1 only to re-test part A. */
+#define NVME_STALE_CQE_DISCARD  0
+#define NVME_RECOVER_ON_TIMEOUT 1
+
+#if NVME_RECOVER_ON_TIMEOUT
 static void nvme_recover(const char* why);
+#endif
 
 static int nvme_submit(nvme_sqe_t* sq, uint16_t* tail, nvme_cqe_t* cq,
 		uint16_t* head, uint8_t* phase, uint16_t qid, uint16_t qsize,
@@ -398,6 +415,12 @@ static int nvme_submit(nvme_sqe_t* sq, uint16_t* tail, nvme_cqe_t* cq,
 		nvme_cqe_t* rsp = &cq[*head];
 		if ((rsp->status & NVME_CQE_PHASE) == *phase) {
 			uint16_t status = (rsp->status & NVME_CQE_STATUS_MASK) >> 1;
+#if !NVME_STALE_CQE_DISCARD
+			/* legacy fast path: capture the result before the head
+			 * advance hands the slot back to the controller */
+			if (result != NULL)
+				*result = (uint32_t)rsp->result;
+#endif
 			uint16_t h = (uint16_t)(*head + 1);
 			if (h >= qsize) {
 				h = 0;
@@ -406,6 +429,7 @@ static int nvme_submit(nvme_sqe_t* sq, uint16_t* tail, nvme_cqe_t* cq,
 			*head = h;
 			nvme_dmb();
 			nvme_cq_doorbell(qid, h);
+#if NVME_STALE_CQE_DISCARD
 			/* A CQE for a different cid is a stale completion of an
 			 * earlier (timed-out) command: consume it, but never
 			 * report it as this command's result. */
@@ -416,6 +440,7 @@ static int nvme_submit(nvme_sqe_t* sq, uint16_t* tail, nvme_cqe_t* cq,
 			}
 			if (result != NULL)
 				*result = (uint32_t)rsp->result;
+#endif
 			if (status != 0) {
 				slog("nvme: cmd 0x%02x cid=%u status=0x%04x\n",
 						opcode, cid, status);
@@ -428,7 +453,9 @@ static int nvme_submit(nvme_sqe_t* sq, uint16_t* tail, nvme_cqe_t* cq,
 			slog("nvme: cmd 0x%02x cid=%u timeout CSTS=0x%08x "
 					"sq_tail=%u\n", opcode, cid,
 					nvme_rd32(NVME_REG_CSTS), *tail);
+#if NVME_RECOVER_ON_TIMEOUT
 			nvme_recover("io timeout");
+#endif
 			return -1;
 		}
 	}
@@ -822,6 +849,7 @@ static int nvme_create_io_queues(void) {
  * rebuild both queue pairs from clean memory and re-enable.  Never uses
  * NSSR: on the TW220 SN520 it kills the PCIe BAR window (see
  * nvme_controller_init).  Caller holds the bsp serialization lock. */
+#if NVME_RECOVER_ON_TIMEOUT
 static int nvme_reset(void) {
 	uint32_t cc = nvme_rd32(NVME_REG_CC);
 	if (cc & NVME_CC_EN) {
@@ -890,6 +918,7 @@ static void nvme_recover(const char* why) {
 	if (nvme_reset() != 0)
 		slog("nvme: recovery failed, next I/O will retry\n");
 }
+#endif /* NVME_RECOVER_ON_TIMEOUT */
 
 static int nvme_dma_setup(void) {
 	_c.ctrl = (uint8_t*)dma_alloc(NVME_CTRL_SIZE);
@@ -1495,7 +1524,9 @@ static int nvme_batch_reap(uint32_t slot, uint32_t count) {
 				kernel_tic_ms(0) - start > 5000) {
 			slog("nvme: batch timeout slot=%u seen=%u/%u\n",
 					slot, _c.slot_seen[slot], count);
+#if NVME_RECOVER_ON_TIMEOUT
 			nvme_recover("batch timeout");
+#endif
 			return -1;
 		}
 	}
