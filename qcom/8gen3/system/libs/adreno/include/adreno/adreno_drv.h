@@ -352,16 +352,22 @@ int adreno_3d_cl_dispatch(int32_t prog_handle,
                           const uint64_t *arg_phy, const uint32_t *arg_size,
                           uint32_t num_args,
                           const uint32_t *unif, uint32_t num_uniforms);
-/* Same launch, returning once it is queued on the GPU (see
-   adreno_ring_submit_deferred).  The previous deferred launch is collected
-   first and its failure is returned instead of queueing this one.
-   adreno_3d_cl_finish() collects the last one. */
+/* Same launch, returning once it is queued (see adreno_ring_submit_deferred).
+   With `more` set it waits for the caller's next deferred launch and shares
+   that one's submission; the launch ending the run (more == 0) or
+   adreno_3d_cl_finish() sends them.  Earlier submissions are collected by
+   the time a launch with more == 0 returns; their failure is returned
+   instead of sending the run.  adreno_3d_cl_finish() sends what is held and
+   collects it. */
 int adreno_3d_cl_dispatch_deferred(int32_t prog_handle,
                                    const uint32_t wg_count[3], uint32_t wg_size,
                                    const uint64_t *arg_phy, const uint32_t *arg_size,
                                    uint32_t num_args,
-                                   const uint32_t *unif, uint32_t num_uniforms);
+                                   const uint32_t *unif, uint32_t num_uniforms,
+                                   int more);
 int adreno_3d_cl_finish(void);
+/* A/B switch (devcmd submit chain <0|1|2>); -1 reads it. */
+int adreno_3d_cl_chain(int mode);
 
 /* A2D 2D-blitter back end (adreno_2d.c).  All surfaces are uint32 ARGB
    (FMT6_8_8_8_8_UNORM, linear).  Physical addresses are the GPU-visible base

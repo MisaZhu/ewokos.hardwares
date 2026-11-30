@@ -43,9 +43,13 @@ typedef struct {
 	uint32_t arg_size[BSP_CL_MAX_ARGS];
 	const void* unif;
 	uint32_t num_uniforms;
-	/* queue the launch and return; bsp_cl_finish() or the next launch
+	/* queue the launch and return; bsp_cl_finish() or a later launch
 	   collects it (and reports its failure) */
 	uint32_t defer;
+	/* with defer: another deferred launch follows at once, so the back end
+	   may hold this one and send both in one submission.  When a launch
+	   with more == 0 returns, every earlier submission has been collected. */
+	uint32_t more;
 } bsp_cl_dispatch_t;
 
 /* This back end can queue a launch (bsp_cl_dispatch_t.defer). */

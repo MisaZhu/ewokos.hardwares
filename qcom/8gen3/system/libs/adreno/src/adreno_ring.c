@@ -158,7 +158,7 @@ int adreno_ring_cmd(int argc, char **argv, char *buf, uint32_t len) {
 	pthread_mutex_lock(&g_submit_lock);
 	if (argc == 2 && strcmp(argv[1], "reset") == 0)
 		memset(&g_stats, 0, sizeof(g_stats));
-	else if (argc == 3 &&
+	else if (argc == 3 && strcmp(argv[1], "chain") != 0 &&
 	         (strcmp(argv[2], "0") == 0 || strcmp(argv[2], "1") == 0)) {
 		int value = argv[2][0] == '1';
 		if (strcmp(argv[1], "wait") == 0)
@@ -173,6 +173,9 @@ int adreno_ring_cmd(int argc, char **argv, char *buf, uint32_t len) {
 			adreno_3d_geom_bin(value);
 		else rc = -1;
 	}
+	else if (argc == 3 && strcmp(argv[1], "chain") == 0 &&
+	         argv[2][0] >= '0' && argv[2][0] <= '2' && !argv[2][1])
+		adreno_3d_cl_chain(argv[2][0] - '0');
 	else if (argc == 3 && (strcmp(argv[1], "busy") == 0 ||
 	                       strcmp(argv[1], "clbusy") == 0)) {
 		char *end;
@@ -186,12 +189,12 @@ int adreno_ring_cmd(int argc, char **argv, char *buf, uint32_t len) {
 	else if (argc != 1) rc = -1;
 	if (!rc) {
 		uint64_t n = g_stats.jobs ? g_stats.jobs : 1;
-		snprintf(buf, len, "submit adaptive=%d profile=%d geom=%d bin=%d busy=%u clbusy=%u n=%llu err=%llu "
+		snprintf(buf, len, "submit adaptive=%d profile=%d geom=%d bin=%d chain=%d busy=%u clbusy=%u n=%llu err=%llu "
 		         "avg_us lock=%llu stage=%llu wait=%llu check=%llu max_wait=%llu "
 		         "spins=%llu parks=%llu short=%llu spin_fail=%llu "
 		         "gpu=%d gpu_n=%llu gpu_ns=%llu cp_khz=%llu",
 		         g_wait_adaptive, g_profile_enabled, adreno_3d_geom_batch(-1),
-		         adreno_3d_geom_bin(-1),
+		         adreno_3d_geom_bin(-1), adreno_3d_cl_chain(-1),
 		         (unsigned)__atomic_load_n(&g_wait_busy, __ATOMIC_RELAXED),
 		         (unsigned)__atomic_load_n(&g_wait_busy_cl, __ATOMIC_RELAXED),
 		         (unsigned long long)g_stats.jobs, (unsigned long long)g_stats.errors,

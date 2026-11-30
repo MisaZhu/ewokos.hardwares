@@ -234,7 +234,7 @@ static void ib_pkt7(struct ib *b, uint32_t opcode, uint32_t cnt) {
  * FD690 table in vendored freedreno_devices.h (__info18). On A690 the
  * EOLM and linear-mipmap-in-blocks bits are disabled and absent below.
  * Normal UMD state via PKT4; no privileged MMIO or firmware changes. */
-static void ib_cs_context(struct ib *b) {
+static void ib_cs_context(struct ib *b, int keep_cache) {
 	static const struct { uint32_t reg, value; } state[] = {
 		{REG_A6XX_SP_UNKNOWN_AAF2, 0x00c00000},
 		{REG_A6XX_PC_MODE_CNTL, 0x1f},
@@ -263,8 +263,10 @@ static void ib_cs_context(struct ib *b) {
 		{REG_A6XX_TPL1_MODE_CNTL, 0xa2},
 	};
 	ib_pkt7(b, CP_WAIT_FOR_IDLE, 0);
-	ib_pkt7(b, CP_EVENT_WRITE, 1);
-	ib_w(b, CACHE_INVALIDATE);
+	if (!keep_cache) {
+		ib_pkt7(b, CP_EVENT_WRITE, 1);
+		ib_w(b, CACHE_INVALIDATE);
+	}
 	for (uint32_t i = 0; i < sizeof(state) / sizeof(state[0]); i++) {
 		ib_pkt4(b, state[i].reg, 1);
 		ib_w(b, state[i].value);
@@ -322,6 +324,55 @@ static adreno_bo_t g_binbo;
 /* Diagnostic A/B switch. Atomic only: ring_cmd holds the submit lock, while
  * draws hold g_3d_lock before entering ring_submit (never invert those locks). */
 static int g_geom_batch = 1;
+/* Deferred CL launches of one request batch share a submission: their
+   dispatches are built back to back into g_chain and sent with one doorbell
+   and one fence.  A kernel appears once per chain (its descriptor BO is
+   written at build time), and a chain is built while the previous submission
+   still runs unless that one holds the same kernel.  Guarded by g_3d_lock.
+   Mode 0: one submission per launch, built after the previous one retired.
+   1: chained.  2: chained, and a launch behind another one keeps the cache
+   (nothing but the GPU wrote memory in between). */
+#define CL_CHAIN_MAX 8u
+static uint32_t *g_chain;
+static uint32_t g_chain_n, g_chain_cnt, g_flight_cnt;
+static void *g_chain_ks[CL_CHAIN_MAX], *g_flight_ks[CL_CHAIN_MAX];
+static int g_chain_mode = 1;
+int adreno_3d_cl_chain(int mode) {
+	if (mode >= 0 && mode <= 2)
+		__atomic_store_n(&g_chain_mode, mode, __ATOMIC_RELAXED);
+	return __atomic_load_n(&g_chain_mode, __ATOMIC_RELAXED);
+}
+
+/* Collect the submission in flight: its kernels may be rebuilt afterwards. */
+static int chain_collect(void) {
+	g_flight_cnt = 0;
+	return adreno_ring_finish(adreno_dev());
+}
+
+static int chain_submit(void) {
+	uint32_t n = g_chain_n;
+	if (n == 0)
+		return ADRENO_OK;
+	/* the ring collects the submission in flight before it stages this one */
+	memcpy(g_flight_ks, g_chain_ks, sizeof(g_flight_ks));
+	g_flight_cnt = g_chain_cnt;
+	g_chain_n = 0;
+	g_chain_cnt = 0;
+	int rc = adreno_ring_submit_deferred(adreno_dev(), g_chain, n);
+	if (rc != ADRENO_OK) {
+		klog("adreno_cs: chain submit rc=%d words=%u\n", rc, n);
+		g_flight_cnt = 0;
+	}
+	return rc;
+}
+
+static int chain_holds(void *const *list, uint32_t cnt, const void *ks) {
+	for (uint32_t i = 0; i < cnt; i++)
+		if (list[i] == ks)
+			return 1;
+	return 0;
+}
+
 int adreno_3d_geom_batch(int enabled) {
 	if (enabled == 0 || enabled == 1)
 		__atomic_store_n(&g_geom_batch, enabled, __ATOMIC_RELAXED);
@@ -668,8 +719,9 @@ static int program_free_locked(int32_t handle) {
 	s = &g_progs[handle];
 	if (!s->in_use)
 		return 0;
-	/* a deferred launch of this program may still be running */
-	adreno_ring_finish(adreno_dev());
+	/* a deferred launch of this program may still be queued or running */
+	chain_submit();
+	chain_collect();
 	/* A failed dispatch may still fetch its shader/private storage. */
 	if (adreno_wedged())
 		return ADRENO_E_WEDGED;
@@ -800,7 +852,7 @@ static int build_cs_dispatch(kern_slot_t *ks, const bind_t *binds,
                             uint32_t nbinds, const adreno_3d_tex_t *tex,
                             uint32_t num_tex, const uint32_t *unif,
                             uint32_t num_uniforms, const uint32_t grid[3],
-                            struct ib *prepared) {
+                            int keep_cache, struct ib *prepared) {
 	const adreno_prog_kernel_t *k = &ks->k;
 	struct ib b;
 	adreno_bo_t desc_bo;
@@ -996,7 +1048,7 @@ static int build_cs_dispatch(kern_slot_t *ks, const bind_t *binds,
 
 	/* Previous jobs retired through CACHE_FLUSH_TS. Invalidate before
 	   fetching this shader, descriptors, uniforms or a previous pass's output. */
-	ib_cs_context(&b);
+	ib_cs_context(&b, keep_cache);
 
 	/* === dispatch prologue: enter the COMPUTE render mode === */
 	ib_pkt7(&b, CP_SET_MARKER, 1);
@@ -1287,18 +1339,42 @@ static int emit_cs_dispatch_mode(kern_slot_t *ks, const bind_t *binds,
                                  uint32_t nbinds, const adreno_3d_tex_t *tex,
                                  uint32_t num_tex, const uint32_t *unif,
                                  uint32_t num_uniforms, const uint32_t grid[3],
-                                 int defer) {
+                                 int defer, int more) {
 	struct ib b;
-	int rc;
+	int rc, keep_cache = 0;
 	if (defer) {
-		/* the previous deferred launch may be this very kernel: its
-		   descriptor BO and staging IB are rewritten below */
-		rc = adreno_ring_finish(adreno_dev());
+		int mode = adreno_3d_cl_chain(-1);
+		if (g_chain_cnt == CL_CHAIN_MAX ||
+		    chain_holds(g_chain_ks, g_chain_cnt, ks)) {
+			rc = chain_submit();
+			if (rc != ADRENO_OK)
+				return rc;
+		}
+		/* the descriptor BO and staging IB rewritten below must not belong
+		   to a submission the GPU has not retired */
+		if (mode == 0 || chain_holds(g_flight_ks, g_flight_cnt, ks)) {
+			rc = chain_collect();
+			if (rc != ADRENO_OK)
+				return rc;
+		}
+		keep_cache = mode == 2 && g_chain_cnt > 0;
+	} else {
+		rc = chain_submit();
+		if (rc == ADRENO_OK)
+			rc = chain_collect();
 		if (rc != ADRENO_OK)
 			return rc;
 	}
 	rc = build_cs_dispatch(ks, binds, nbinds, tex, num_tex, unif,
-	                           num_uniforms, grid, &b);
+	                           num_uniforms, grid, keep_cache, &b);
+	if (rc == ADRENO_OK && defer && g_chain_n + b.n > ADRENO_3D_IB_MAX) {
+		/* this kernel is not part of the chain being sent: its descriptors
+		   stay valid, but it now leads a submission */
+		rc = chain_submit();
+		if (rc == ADRENO_OK)
+			rc = build_cs_dispatch(ks, binds, nbinds, tex, num_tex, unif,
+			                       num_uniforms, grid, 0, &b);
+	}
 	if (rc != ADRENO_OK) {
 		klog("adreno_cs: build rc=%d ssbo=%u samp=%u uniforms=%u grid=%u,%u,%u\n",
 		     rc, ks->k.num_ssbo, ks->k.num_samp, num_uniforms,
@@ -1308,8 +1384,17 @@ static int emit_cs_dispatch_mode(kern_slot_t *ks, const bind_t *binds,
 			     (unsigned long long)binds[i].phy, binds[i].bytes);
 		return rc;
 	}
-	rc = defer ? adreno_ring_submit_deferred(adreno_dev(), b.d, b.n)
-	           : adreno_ring_submit(adreno_dev(), b.d, b.n);
+	if (defer) {
+		if (g_chain == 0)
+			g_chain = (uint32_t *)malloc(ADRENO_3D_IB_MAX * 4u);
+		if (g_chain == 0)
+			return ADRENO_E_DECLINED;
+		memcpy(g_chain + g_chain_n, b.d, b.n * 4u);
+		g_chain_n += b.n;
+		g_chain_ks[g_chain_cnt++] = (void *)ks;
+		return more && adreno_3d_cl_chain(-1) ? ADRENO_OK : chain_submit();
+	}
+	rc = adreno_ring_submit(adreno_dev(), b.d, b.n);
 	if (rc != ADRENO_OK)
 		klog("adreno_cs: submit rc=%d words=%u\n", rc, b.n);
 	return rc;
@@ -1320,7 +1405,7 @@ static int emit_cs_dispatch(kern_slot_t *ks, const bind_t *binds,
                             uint32_t num_tex, const uint32_t *unif,
                             uint32_t num_uniforms, const uint32_t grid[3]) {
 	return emit_cs_dispatch_mode(ks, binds, nbinds, tex, num_tex, unif,
-	                             num_uniforms, grid, 0);
+	                             num_uniforms, grid, 0, 0);
 }
 
 /* Preserve the standalone CACHE_FLUSH_TS -> wait -> invalidate ordering
@@ -1694,7 +1779,7 @@ static int draw_geom(prog_slot_t *s, uint64_t fb_phy, uint32_t w,
 		grid[0] = (g->nverts + xwg - 1u) / xwg;   /* one invocation per vertex */
 		grid[1] = 1u;
 		grid[2] = 1u;
-		rc = build_cs_dispatch(xf, binds, gvk ? 2u : 4u, NULL, 0, unif, split, grid, &xform_ib);
+		rc = build_cs_dispatch(xf, binds, gvk ? 2u : 4u, NULL, 0, unif, split, grid, 0, &xform_ib);
 		if (rc != ADRENO_OK) {
 			slog("adreno_3d: geom xform rc=%d nverts %u wg=%u\n", rc, g->nverts, xwg);
 			return rc;
@@ -1720,7 +1805,7 @@ static int draw_geom(prog_slot_t *s, uint64_t fb_phy, uint32_t w,
 		grid[0] = (ntris + 63u) / 64u;
 		grid[1] = 1u;
 		grid[2] = 1u;
-		rc = build_cs_dispatch(bk, binds, 2u, NULL, 0, bparams, 12u, grid, &bin_ib);
+		rc = build_cs_dispatch(bk, binds, 2u, NULL, 0, bparams, 12u, grid, 0, &bin_ib);
 		if (rc != ADRENO_OK) {
 			slog("adreno_3d: geom bin rc=%d ntris %u cells %u\n", rc, ntris, ncells);
 			return rc;
@@ -1774,7 +1859,7 @@ static int draw_geom(prog_slot_t *s, uint64_t fb_phy, uint32_t w,
 	}
 	rc = build_cs_dispatch(rs, binds, gvk ? 3u : (s->binning ? (gtexc ? 5u : 4u) : 4u),
 	                      gvk ? tex : NULL, gvk ? num_tex : 0u,
-	                      unif + split, num_uniforms - split, grid, &raster_ib);
+	                      unif + split, num_uniforms - split, grid, 0, &raster_ib);
 	if (rc != ADRENO_OK) return rc;
 
 	/* Frame clear on the GPU, before either pass: the client drops its
@@ -1909,7 +1994,7 @@ static int cl_dispatch_locked(int32_t prog_handle,
                               const uint64_t *arg_phy, const uint32_t *arg_size,
                               uint32_t num_args,
                               const uint32_t *unif, uint32_t num_uniforms,
-                              int defer) {
+                              int defer, int more) {
 	prog_slot_t *s;
 	const adreno_prog_kernel_t *k;
 	bind_t binds[ADRENO_3D_MAX_BINDINGS];
@@ -1951,7 +2036,7 @@ static int cl_dispatch_locked(int32_t prog_handle,
 	   slot is unbound, undersized or not 64-byte aligned (the MEMOBJ
 	   base alignment); the caller replays that launch on the CPU device. */
 	return emit_cs_dispatch_mode(&s->kern[0], binds, num_args, NULL, 0,
-	                             unif, num_uniforms, wg_count, defer);
+	                             unif, num_uniforms, wg_count, defer, more);
 }
 
 int adreno_3d_cl_dispatch(int32_t prog_handle,
@@ -1962,7 +2047,7 @@ int adreno_3d_cl_dispatch(int32_t prog_handle,
 	pthread_mutex_lock(&g_3d_lock);
 	int rc = cl_dispatch_locked(prog_handle, wg_count, wg_size,
 	                            arg_phy, arg_size, num_args,
-	                            unif, num_uniforms, 0);
+	                            unif, num_uniforms, 0, 0);
 	pthread_mutex_unlock(&g_3d_lock);
 	return rc;
 }
@@ -1971,11 +2056,12 @@ int adreno_3d_cl_dispatch_deferred(int32_t prog_handle,
                                    const uint32_t wg_count[3], uint32_t wg_size,
                                    const uint64_t *arg_phy, const uint32_t *arg_size,
                                    uint32_t num_args,
-                                   const uint32_t *unif, uint32_t num_uniforms) {
+                                   const uint32_t *unif, uint32_t num_uniforms,
+                                   int more) {
 	pthread_mutex_lock(&g_3d_lock);
 	int rc = cl_dispatch_locked(prog_handle, wg_count, wg_size,
 	                            arg_phy, arg_size, num_args,
-	                            unif, num_uniforms, 1);
+	                            unif, num_uniforms, 1, more);
 	pthread_mutex_unlock(&g_3d_lock);
 	return rc;
 }
@@ -1983,7 +2069,11 @@ int adreno_3d_cl_dispatch_deferred(int32_t prog_handle,
 int adreno_3d_cl_finish(void) {
 	if (!adreno_3d_ready())
 		return ADRENO_OK;
-	return adreno_ring_finish(adreno_dev());
+	pthread_mutex_lock(&g_3d_lock);
+	int rc = chain_submit();
+	int frc = chain_collect();
+	pthread_mutex_unlock(&g_3d_lock);
+	return rc != ADRENO_OK ? rc : frc;
 }
 
 int adreno_3d_program_free(int32_t handle) {

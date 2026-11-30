@@ -132,7 +132,8 @@ int32_t bsp_cl_dispatch(int32_t handle, const bsp_cl_dispatch_t* d) {
 		                                                d->wg_size, phy,
 		                                                d->arg_size, d->num_args,
 		                                                (const uint32_t*)d->unif,
-		                                                d->num_uniforms));
+		                                                d->num_uniforms,
+		                                                d->more != 0));
 	return cl_result(adreno_3d_cl_dispatch(handle, d->wg_count, d->wg_size,
 	                                       phy, d->arg_size, d->num_args,
 	                                       (const uint32_t*)d->unif,
