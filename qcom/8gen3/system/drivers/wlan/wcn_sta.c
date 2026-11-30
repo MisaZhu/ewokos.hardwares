@@ -72,14 +72,11 @@ static void state(unsigned value) {
     s.state=value; s.deadline=kernel_tic_ms(0)+8000;
 }
 static void fail(const char *why,unsigned status) {
-    /* Recovery frees the station and DP state; keep the reason and counters
-     * across reboots in the persistent diag - a link drop takes the ssh
-     * session with it, so the ring log alone could never be read afterwards. */
-    wcn_diag("station-fail why=%s status=%u phase=%s mhz=%u aid=%u mgmt=%u/%u err=%u data=%u/%u eapol=%u\n",
+    /* Recovery frees the station and DP state; log the reason and counters
+     * before they are gone. */
+    wcn_log("station-fail why=%s status=%u phase=%s mhz=%u aid=%u mgmt=%u/%u err=%u data=%u/%u eapol=%u\n",
              why,status,names[s.state],s.bss.mhz,s.aid,s.tx,s.tx_done,s.tx_errors,
              s.data_tx,s.data_rx,s.eapol_rx);
-    wcn_diag_sync();
-    wcn_log("wcn: station failure=%s status=%u phase=%s; recovery required\n",why,status,names[s.state]);
     s.error=why; s.status=status; state(FAILED);
 }
 /* Negotiate WPA2-PSK/CCMP only. Reject mandatory PMF and unsupported group ciphers. */
@@ -551,13 +548,13 @@ void wcn_sta_poll(void) {
              * while the stream still advances) - reclaim via restart before
              * all 256 slots are gone and the uplink dies for good. */
             if (now-s.tx_backlog_ms>=30000) {
-                wcn_diag("tx-leak flight=%u comp=%u ms=%llu\n",flight,comp,
+                wcn_log("tx-leak flight=%u comp=%u ms=%llu\n",flight,comp,
                          (unsigned long long)(now-s.tx_backlog_ms));
                 fail("tx-leak",0); return;
             }
         } else s.tx_backlog_ms=0;
         if (flight>=4 && frozen>=10000) {
-            wcn_diag("tx-stall flight=%u comp=%u ms=%llu\n",flight,comp,
+            wcn_log("tx-stall flight=%u comp=%u ms=%llu\n",flight,comp,
                      (unsigned long long)frozen);
             fail("tx-stall",0); return;
         }
@@ -578,7 +575,7 @@ void wcn_sta_poll(void) {
                 sta_ps_mode(0);
                 s.tx_stall_stage=2;
             } else if (frozen>=24000) {
-                wcn_diag("tx-stall flight=%u comp=%u ms=%llu stage=2\n",flight,comp,
+                wcn_log("tx-stall flight=%u comp=%u ms=%llu stage=2\n",flight,comp,
                          (unsigned long long)frozen);
                 fail("tx-stall",0); return;
             }
@@ -682,7 +679,7 @@ void wcn_sta_event(unsigned event,unsigned tag,const uint8_t *p,unsigned bytes) 
          * The VDEV response union is a target pdev ID with use_pdev_id=1;
          * neither that value nor a band-to-radio mapping is a TCL selector. */
         s.lmac=0;
-        wcn_diag("vdev-start status=%u target_mac_pdev=%u tx_streams=%u rx_streams=%u\n",
+        wcn_log("vdev-start status=%u target_mac_pdev=%u tx_streams=%u rx_streams=%u\n",
                 le32(p+12),le32(p+24),le32(p+28),le32(p+32));
         if (le32(p+12)) fail("vdev-start-rejected",le32(p+12));
         else state(AUTH);
@@ -798,7 +795,7 @@ static int sta_ps_mode(int mode) {
     memset(&p,0,sizeof(p)); p.command=0x9001; p.cmd.tlv_header=tlv(108,sizeof(p.cmd)-4);
     p.cmd.vdev_id=0; p.cmd.sta_ps_mode=mode; /* 0=DISABLED 1=ENABLED */
     int ret=wcn_htc_wmi_send(&p,sizeof(p));
-    if (ret) wcn_diag("sta-ps mode=%d failed ret=%d\n",mode,ret);
+    if (ret) wcn_log("sta-ps mode=%d failed ret=%d\n",mode,ret);
     return ret;
 }
 static int sta_ps_param(unsigned param,unsigned value) {
@@ -828,7 +825,7 @@ static void sta_ps_configure(void) {
     if (!r2) s.ps_done|=4;
     int r3=(s.ps_done&8)?0:sta_ps_mode(0); /* PS_MODE_DISABLED */
     if (!r3) s.ps_done|=8;
-    wcn_diag("sta-ps configure done=%x ret=%d/%d/%d/%d credits=%u\n",
+    wcn_log("sta-ps configure done=%x ret=%d/%d/%d/%d credits=%u\n",
              s.ps_done,r0,r1,r2,r3,wcn_htc_wmi_credits());
 }
 /* powerd sleep/wake hook: enable PS on sleep, disable on wake. A no-op success
@@ -837,7 +834,7 @@ static void sta_ps_configure(void) {
 int wcn_sta_ps_set(int enable) {
     if (s.state!=ASSOCIATED) return 0;
     int ret=sta_ps_mode(enable?1:0);
-    wcn_diag("sta-ps mode=%s ret=%d\n",enable?"enabled":"disabled",ret);
+    wcn_log("sta-ps mode=%s ret=%d\n",enable?"enabled":"disabled",ret);
     return ret;
 }
 int wcn_sta_authorize(void) {

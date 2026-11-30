@@ -18,7 +18,7 @@ static const char *const states[]={"off","message1","send2","message3","pairwise
     "pairwise-key-ack","group-key","group-key-ack","send4","message4-ack","authorize","connected","failed"};
 static struct {
     unsigned state,bad,messages,mic_errors,gtk_index,tx4,resend4,rx_keys,replays,established;
-    unsigned gtk_known;
+    unsigned gtk_known,rekeys;
     uint8_t gtk_tag[4][20];
     uint64_t rx_pn[5][17];
     unsigned rx_amsdu[5][17],rx_sequence[5][17],rx_number[5][17];
@@ -167,14 +167,26 @@ void wcn_wpa_receive(const uint8_t *p,unsigned bytes) {
     unsigned info=be16(p+5);
     if ((info&7)!=2 || (info&0x0c00)) { a.bad++;wcn_log("wcn: WPA RX unsupported key-info=%04x\n",info);return; }
     a.messages++;
-    if (info==0x1382 && a.established) {
-        if (be16(p+7)!=16 || memcmp(p+9,a.replay3,8)<0) { a.bad++;return; }
-        if (check_mic(p,bytes)) { a.mic_errors++;return; }
+    /* Group key handshake message 1 (IEEE 802.11 12.7.7.2): Key Type 0, Ack,
+     * MIC, Secure and Encrypted Key Data set. The Install bit is optional
+     * for group messages, so match it either way. Key Length is 0 here -
+     * hostapd writes 0 for every WPA2 group message and the GTK length comes
+     * from the KDE. This path used to demand 16 and silently dropped every
+     * rekey; the AP then deauthenticated with reason 16 (group key handshake
+     * timeout) after four unanswered retries, ~41 minutes into each link. */
+    if ((info&~0x0040u)==0x1382 && a.established) {
+        unsigned key_len=be16(p+7);
+        if ((key_len && key_len!=16) || memcmp(p+9,a.replay3,8)<0) {
+            a.bad++;wcn_log("wcn: WPA group message rejected info=%04x key_len=%u state=%s\n",info,key_len,states[a.state]);return;
+        }
+        if (check_mic(p,bytes)) { a.mic_errors++;wcn_log("wcn: WPA group message MIC mismatch\n");return; }
         if (equal(p+9,a.replay3,8)) {
             if (a.state==CONNECTED && be16(a.response4+5)==0x0302) a.resend4=1;
             return;
         }
-        if (a.state!=CONNECTED || key_data(p+99,be16(p+97),0)) { a.bad++;return; }
+        if (a.state!=CONNECTED || key_data(p+99,be16(p+97),0)) {
+            a.bad++;wcn_log("wcn: WPA group message dropped state=%s\n",states[a.state]);return;
+        }
         uint8_t tag[20];
         if (hmac(a.ptk,16,a.gtk,16,tag)) { failed("group-key-fingerprint");return; }
         unsigned same=0;
@@ -211,7 +223,9 @@ void wcn_wpa_receive(const uint8_t *p,unsigned bytes) {
         if (add_mic(a.response2,sizeof(a.response2))) { failed("message2-MIC");return; }
         a.state=SEND2;return;
     }
-    if (info!=0x13ca || a.state<WAIT3 || be16(p+7)!=16 || !equal(p+17,a.anonce,32)) { a.bad++;return; }
+    if (info!=0x13ca || a.state<WAIT3 || be16(p+7)!=16 || !equal(p+17,a.anonce,32)) {
+        a.bad++;wcn_log("wcn: WPA RX unexpected key-info=%04x key_len=%u state=%s\n",info,be16(p+7),states[a.state]);return;
+    }
     if (memcmp(p+9,a.replay1,8)<=0) { a.bad++;wcn_log("wcn: WPA M3 stale replay\n");return; }
     if (check_mic(p,bytes)) { a.mic_errors++;wcn_log("wcn: WPA M3 MIC mismatch\n");failed("message3-MIC");return; }
     if (a.state!=WAIT3) {
@@ -249,7 +263,17 @@ void wcn_wpa_poll(void) {
         if (ret>=0) { a.tx4=ret;a.state=TX4_WAIT; }
         break;
     case AUTHORIZE:
-        if (!wcn_sta_authorize()) { a.state=CONNECTED;a.established=1;erase(a.gtk,sizeof(a.gtk));erase(a.seed,sizeof(a.seed));erase(a.pmk,sizeof(a.pmk));wcn_log("wcn: WPA2 connected\n"); }
+        if (!wcn_sta_authorize()) {
+            a.state=CONNECTED;erase(a.gtk,sizeof(a.gtk));erase(a.seed,sizeof(a.seed));erase(a.pmk,sizeof(a.pmk));
+            if (a.established) {
+                /* A rekey that completes is the proof that the group-key
+                 * path works, and the next one is 40 minutes away. */
+                a.rekeys++;
+                wcn_log("wcn: WPA2 group rekey done gtk_index=%u rekeys=%u messages=%u\n",a.gtk_index,a.rekeys,a.messages);
+            } else {
+                a.established=1;wcn_log("wcn: WPA2 connected\n");
+            }
+        }
         break;
     default: break;
     }
@@ -319,5 +343,5 @@ int wcn_wpa_restart(const uint8_t mac[6],const uint8_t bssid[6],const uint8_t *r
     erase(next,sizeof(next));erase(hash,sizeof(hash));return 0;
 }
 void wcn_wpa_status(char *out,size_t size) {
-    snprintf(out,size,"wpa=%s error=%s messages=%u bad=%u mic_errors=%u replays=%u",states[a.state],a.error?a.error:"none",a.messages,a.bad,a.mic_errors,a.replays);
+    snprintf(out,size,"wpa=%s error=%s messages=%u bad=%u mic_errors=%u replays=%u rekeys=%u",states[a.state],a.error?a.error:"none",a.messages,a.bad,a.mic_errors,a.replays,a.rekeys);
 }

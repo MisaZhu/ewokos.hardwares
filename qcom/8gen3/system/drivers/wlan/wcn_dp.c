@@ -66,7 +66,7 @@ static struct {
      * 1 WBM); seq_once counts WBM frames whose sequence number was not seen. */
     struct {
         unsigned push[4],done,fc_valid,type[4],subtype[4][16],tid[17],retry,ampdu,encrypted,
-                 from_peer,queue_null,ast_miss,tcp_ack,small,decap[4],seq[2][2],seq_once,seq_unknown,samples;
+                 from_peer,queue_null,ast_miss,tcp_ack,small,decap[4],seq[2][2],seq_once,seq_unknown;
     } wbm;
     uint8_t rx_peer[6];
     uint32_t rx_seen[17][4096];
@@ -249,7 +249,7 @@ static int dp_fault(const char *why) {
     d.bad++; d.failed=1; wcn_log("wcn: DP invalid %s; stop/start required\n",why);
     /* Persist the reason: the restart ladder the fault triggers takes the ssh
      * session down before the ring log can be read. */
-    wcn_diag("dp-fault why=%s stale=%u rx=%u/%u\n",why,d.rx_stale,d.rx_delivered,d.rx_packets);
+    wcn_log("dp-fault why=%s stale=%u rx=%u/%u\n",why,d.rx_stale,d.rx_delivered,d.rx_packets);
     return -1;
 }
 static unsigned dp_space(struct dp_ring *r) {
@@ -306,12 +306,6 @@ static void dp_rx_trace(const uint32_t *p,const uint8_t *b,unsigned wbm,unsigned
         d.wbm.queue_null+=!p[37] && !(p[38]&255);
         d.wbm.ast_miss+=!!(p[49]&(3u<<16)); d.wbm.tcp_ack+=(p[27]>>15)&1;
         d.wbm.small+=len<128; d.wbm.decap[(p[27]>>8)&3]++;
-        if (d.wbm.samples<8) {
-            d.wbm.samples++;
-            wcn_diag("rx-wbm n=%u fc=%04x info1=%08x info2=%08x info3=%08x info5=%08x info6=%08x queue=%02x%08x ast=%08x attn=%08x/%08x len=%u msdu=%08x end=%08x tcp=%08x/%08x/%04x a1=%02x%02x%02x%02x%02x%02x a2=%02x%02x%02x%02x%02x%02x\n",
-                     d.wbm.samples,fc,info,p[43],p[36],p[48],p[49],p[38]&255,p[37],p[46],p[22],p[23],len,p[27],p[11],p[8],p[9],p[10]&0xffff,
-                     b[204],b[205],b[206],b[207],b[208],b[209],b[210],b[211],b[212],b[213],b[214],b[215]);
-        }
     }
     /* Frame control, transmitter and sequence control all valid. */
     if ((info&0x49)!=0x49 || (wbm && !peer)) { d.wbm.seq_unknown+=wbm; return; }
@@ -335,14 +329,6 @@ static void dp_rx_buffer(unsigned id,unsigned why) {
         else if (decap!=2) why=DROP_DECAP;
     }
     if (!why || why==DROP_WBM) dp_rx_trace(p,b,why==DROP_WBM,len);
-    /* Frame-level trace of the first completions of a session: the differ-
-     * ence between an AP that completes a handshake and one that never sends
-     * M1 is visible here (a working AP writes descriptors, a silent one does
-     * not reach this function at all). */
-    if (d.rx_packets<=12)
-        wcn_diag("rx-frame n=%u len=%u pad=%u decap=%u drop=%u err=%08x d23=%08x d11=%08x fc=%04x tid=%u rate=%08x\n",
-                 d.rx_packets,len,pad,decap,why,err,p[23],p[11],
-                 (unsigned)(b[200]|((unsigned)b[201]<<8)),(p[47]&(1u<<7))?(p[43]>>15)&15:16,p[30]);
     if (!why) {
         struct wcn_rx_security sec;
         memset(&sec,0,sizeof(sec));
@@ -538,7 +524,7 @@ static int dp_rx_filter(unsigned ring_id, unsigned pdev) {
     /* rc != 0 keeps rx_filter_sent cleared and the message is retried; make
      * that visible, because without this filter MAC2 delivers no data frame
      * and every 4-way handshake ends in handshake-timeout. */
-    wcn_diag("dp-rx-filter ring=%u pdev=%u tlv=%08x rc=%d rings=%u/%u\n",
+    wcn_log("dp-rx-filter ring=%u pdev=%u tlv=%08x rc=%d rings=%u/%u\n",
             ring_id,pdev,p[6],rc,d.configured,d.count);
     return rc;
 }
@@ -593,7 +579,7 @@ void wcn_dp_poll(void) {
          * first so MAC2 stays the last-installed one if firmware keeps a
          * single selection slot. ath11k-exact station FP set; the TLV list
          * must stay rich (0x7BF) or 5G RX breaks. */
-        wcn_diag("dp-filter-set mask=%u\n", mask);
+        wcn_log("dp-filter-set mask=%u\n", mask);
         if ((mask & 1) && dp_rx_filter(0,1)) d.rx_filter_sent=0;
         if (d.rx_filter_sent && (mask & 2) && dp_rx_filter(0,2)) d.rx_filter_sent=0;
         return;
