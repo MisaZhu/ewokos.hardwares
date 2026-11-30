@@ -1,0 +1,93 @@
+#version 310 es
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer X { float x[]; };
+layout(std430, binding = 1) writeonly buffer O { int o[]; };
+uniform int p1;
+shared float sv[256];
+shared int si[256];
+shared float sv2[16];
+shared int si2[16];
+void main() {
+    if (gl_WorkGroupID.x != 0u)
+        return;
+    uint li = gl_LocalInvocationID.x;
+    uint n = uint(p1);
+    float bv = -3.402823466e38;
+    int bi = 0x7fffffff;
+    for (uint j = li * 8u; j < n; j += 2048u) {
+        if (j + 8u <= n) {
+            float v0 = x[j + 0u];
+            float v1 = x[j + 1u];
+            float v2 = x[j + 2u];
+            float v3 = x[j + 3u];
+            float v4 = x[j + 4u];
+            float v5 = x[j + 5u];
+            float v6 = x[j + 6u];
+            float v7 = x[j + 7u];
+            bool c0 = v1 > v0;
+            float m0 = c0 ? v1 : v0;
+            uint k0 = c0 ? 1u : 0u;
+            bool c2 = v3 > v2;
+            float m2 = c2 ? v3 : v2;
+            uint k2 = c2 ? 3u : 2u;
+            bool c4 = v5 > v4;
+            float m4 = c4 ? v5 : v4;
+            uint k4 = c4 ? 5u : 4u;
+            bool c6 = v7 > v6;
+            float m6 = c6 ? v7 : v6;
+            uint k6 = c6 ? 7u : 6u;
+            bool d0 = m2 > m0;
+            float w0 = d0 ? m2 : m0;
+            uint q0 = d0 ? k2 : k0;
+            bool d4 = m6 > m4;
+            float w4 = d4 ? m6 : m4;
+            uint q4 = d4 ? k6 : k4;
+            bool e = w4 > w0;
+            float mv = e ? w4 : w0;
+            uint mk = e ? q4 : q0;
+            if (mv > bv) {
+                bv = mv;
+                bi = int(j + mk);
+            }
+        } else {
+            for (uint i = j; i < n; i++) {
+                float v = x[i];
+                if (v > bv) {
+                    bv = v;
+                    bi = int(i);
+                }
+            }
+        }
+    }
+    sv[li] = bv;
+    si[li] = bi;
+    barrier();
+    if (li < 16u) {
+        float cv = sv[li * 16u];
+        int ci = si[li * 16u];
+        for (uint i = 1u; i < 16u; i++) {
+            float ov = sv[li * 16u + i];
+            int oi = si[li * 16u + i];
+            if (ov > cv || (ov == cv && oi < ci)) {
+                cv = ov;
+                ci = oi;
+            }
+        }
+        sv2[li] = cv;
+        si2[li] = ci;
+    }
+    barrier();
+    if (li == 0u) {
+        float cv = sv2[0];
+        int ci = si2[0];
+        for (uint i = 1u; i < 16u; i++) {
+            float ov = sv2[i];
+            int oi = si2[i];
+            if (ov > cv || (ov == cv && oi < ci)) {
+                cv = ov;
+                ci = oi;
+            }
+        }
+        o[0] = ci == 0x7fffffff ? 0 : ci;
+    }
+}

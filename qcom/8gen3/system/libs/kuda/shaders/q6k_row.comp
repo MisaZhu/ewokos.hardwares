@@ -4,48 +4,75 @@ layout(std430, binding = 0) readonly buffer W { uint w[]; };
 layout(std430, binding = 1) writeonly buffer Y { float y[]; };
 uniform int p2;
 uniform int p3;
-uint byte_at(uint off) {
-    return (w[off >> 2] >> ((off & 3u) * 8u)) & 255u;
-}
-float half_at(uint off) {
-    uint h = byte_at(off) | (byte_at(off + 1u) << 8);
-    uint sign = (h & 0x8000u) << 16;
-    uint exp = (h >> 10) & 31u;
-    uint mant = h & 1023u;
-    if (exp == 0u) {
-        if (mant == 0u)
-            return uintBitsToFloat(sign);
-        exp = 113u;
-        while ((mant & 1024u) == 0u) {
-            mant <<= 1;
-            exp--;
-        }
-        return uintBitsToFloat(sign | (exp << 23) | ((mant & 1023u) << 13));
-    }
-    if (exp == 31u)
-        return uintBitsToFloat(sign | 0x7f800000u | (mant << 13));
-    return uintBitsToFloat(sign | ((exp + 112u) << 23) | (mant << 13));
-}
-int scale_at(uint blk, int i) {
-    return (int(byte_at(blk + 192u + uint(i))) << 24) >> 24;
+/* 32-bit read at an even byte offset */
+uint word_at(uint off) {
+    uint p = off >> 2;
+    return (off & 2u) != 0u ? (w[p] >> 16) | (w[p + 1u] << 16) : w[p];
 }
 void main() {
-    int b = int(gl_GlobalInvocationID.x);
-    int nb = p3 / 256;
-    if (b >= nb)
-        return;
-    uint blk = (uint(p2) * uint(nb) + uint(b)) * 210u;
-    float d = half_at(blk + 208u);
-    for (int k = 0; k < 256; k++) {
-        int n = (k / 128) * 128;
-        int r = k - n;
-        int slot = r / 32;
-        int l = r - slot * 32;
-        uint qb = byte_at(blk + uint(n / 2 + l + (slot & 1) * 32));
-        uint hb = byte_at(blk + uint(128 + n / 4 + l));
-        int v = (slot >= 2) ? int(qb >> 4) : int(qb & 15u);
-        v |= int((hb >> uint(2 * slot)) & 3u) << 4;
-        int sc = scale_at(blk, n / 16 + 2 * slot + l / 16);
-        y[b * 256 + k] = d * float(sc) * float(v - 32);
+    /* one unit = 8 positions x 4 slots of one half block: 8 units per block */
+    uint nb = uint(p3) / 256u;
+    uint units = nb * 8u;
+    uint stride = gl_NumWorkGroups.x * 64u;
+    for (uint u = gl_GlobalInvocationID.x; u < units; u += stride) {
+        uint b = u >> 3;
+        uint hf = (u >> 2) & 1u;
+        uint lg = u & 3u;
+        uint l0 = lg * 8u;
+        uint blk = (uint(p2) * nb + b) * 210u;
+        uint dw = w[(blk + 208u) >> 2];
+        float d = unpackHalf2x16((blk & 2u) != 0u ? dw >> 16 : dw & 65535u).x;
+        uint slo = word_at(blk + 192u + hf * 8u);
+        uint shi = word_at(blk + 196u + hf * 8u);
+        uint ss = (lg >> 1) * 8u;
+        float f0 = d * float(int(slo << (24u - ss)) >> 24);
+        float f1 = d * float(int(slo << (8u - ss)) >> 24);
+        float f2 = d * float(int(shi << (24u - ss)) >> 24);
+        float f3 = d * float(int(shi << (8u - ss)) >> 24);
+        uint qo = blk + hf * 64u + l0;
+        uint ho = blk + 128u + hf * 32u + l0;
+        uint ob = b * 256u + hf * 128u + l0;
+        {
+            uint qa = word_at(qo + 0u);
+            uint qb = word_at(qo + 32u);
+            uint qh = word_at(ho + 0u);
+            y[ob + 0u] = f0 * float(int(((qa & 255u) & 15u) | (((qh & 255u) & 3u) << 4)) - 32);
+            y[ob + 32u] = f1 * float(int(((qb & 255u) & 15u) | ((((qh & 255u) >> 2) & 3u) << 4)) - 32);
+            y[ob + 64u] = f2 * float(int(((qa & 255u) >> 4) | ((((qh & 255u) >> 4) & 3u) << 4)) - 32);
+            y[ob + 96u] = f3 * float(int(((qb & 255u) >> 4) | (((qh & 255u) >> 6) << 4)) - 32);
+            y[ob + 1u] = f0 * float(int((((qa >> 8u) & 255u) & 15u) | ((((qh >> 8u) & 255u) & 3u) << 4)) - 32);
+            y[ob + 33u] = f1 * float(int((((qb >> 8u) & 255u) & 15u) | (((((qh >> 8u) & 255u) >> 2) & 3u) << 4)) - 32);
+            y[ob + 65u] = f2 * float(int((((qa >> 8u) & 255u) >> 4) | (((((qh >> 8u) & 255u) >> 4) & 3u) << 4)) - 32);
+            y[ob + 97u] = f3 * float(int((((qb >> 8u) & 255u) >> 4) | ((((qh >> 8u) & 255u) >> 6) << 4)) - 32);
+            y[ob + 2u] = f0 * float(int((((qa >> 16u) & 255u) & 15u) | ((((qh >> 16u) & 255u) & 3u) << 4)) - 32);
+            y[ob + 34u] = f1 * float(int((((qb >> 16u) & 255u) & 15u) | (((((qh >> 16u) & 255u) >> 2) & 3u) << 4)) - 32);
+            y[ob + 66u] = f2 * float(int((((qa >> 16u) & 255u) >> 4) | (((((qh >> 16u) & 255u) >> 4) & 3u) << 4)) - 32);
+            y[ob + 98u] = f3 * float(int((((qb >> 16u) & 255u) >> 4) | ((((qh >> 16u) & 255u) >> 6) << 4)) - 32);
+            y[ob + 3u] = f0 * float(int((((qa >> 24u) & 255u) & 15u) | ((((qh >> 24u) & 255u) & 3u) << 4)) - 32);
+            y[ob + 35u] = f1 * float(int((((qb >> 24u) & 255u) & 15u) | (((((qh >> 24u) & 255u) >> 2) & 3u) << 4)) - 32);
+            y[ob + 67u] = f2 * float(int((((qa >> 24u) & 255u) >> 4) | (((((qh >> 24u) & 255u) >> 4) & 3u) << 4)) - 32);
+            y[ob + 99u] = f3 * float(int((((qb >> 24u) & 255u) >> 4) | ((((qh >> 24u) & 255u) >> 6) << 4)) - 32);
+        }
+        {
+            uint qa = word_at(qo + 4u);
+            uint qb = word_at(qo + 36u);
+            uint qh = word_at(ho + 4u);
+            y[ob + 4u] = f0 * float(int(((qa & 255u) & 15u) | (((qh & 255u) & 3u) << 4)) - 32);
+            y[ob + 36u] = f1 * float(int(((qb & 255u) & 15u) | ((((qh & 255u) >> 2) & 3u) << 4)) - 32);
+            y[ob + 68u] = f2 * float(int(((qa & 255u) >> 4) | ((((qh & 255u) >> 4) & 3u) << 4)) - 32);
+            y[ob + 100u] = f3 * float(int(((qb & 255u) >> 4) | (((qh & 255u) >> 6) << 4)) - 32);
+            y[ob + 5u] = f0 * float(int((((qa >> 8u) & 255u) & 15u) | ((((qh >> 8u) & 255u) & 3u) << 4)) - 32);
+            y[ob + 37u] = f1 * float(int((((qb >> 8u) & 255u) & 15u) | (((((qh >> 8u) & 255u) >> 2) & 3u) << 4)) - 32);
+            y[ob + 69u] = f2 * float(int((((qa >> 8u) & 255u) >> 4) | (((((qh >> 8u) & 255u) >> 4) & 3u) << 4)) - 32);
+            y[ob + 101u] = f3 * float(int((((qb >> 8u) & 255u) >> 4) | ((((qh >> 8u) & 255u) >> 6) << 4)) - 32);
+            y[ob + 6u] = f0 * float(int((((qa >> 16u) & 255u) & 15u) | ((((qh >> 16u) & 255u) & 3u) << 4)) - 32);
+            y[ob + 38u] = f1 * float(int((((qb >> 16u) & 255u) & 15u) | (((((qh >> 16u) & 255u) >> 2) & 3u) << 4)) - 32);
+            y[ob + 70u] = f2 * float(int((((qa >> 16u) & 255u) >> 4) | (((((qh >> 16u) & 255u) >> 4) & 3u) << 4)) - 32);
+            y[ob + 102u] = f3 * float(int((((qb >> 16u) & 255u) >> 4) | ((((qh >> 16u) & 255u) >> 6) << 4)) - 32);
+            y[ob + 7u] = f0 * float(int((((qa >> 24u) & 255u) & 15u) | ((((qh >> 24u) & 255u) & 3u) << 4)) - 32);
+            y[ob + 39u] = f1 * float(int((((qb >> 24u) & 255u) & 15u) | (((((qh >> 24u) & 255u) >> 2) & 3u) << 4)) - 32);
+            y[ob + 71u] = f2 * float(int((((qa >> 24u) & 255u) >> 4) | (((((qh >> 24u) & 255u) >> 4) & 3u) << 4)) - 32);
+            y[ob + 103u] = f3 * float(int((((qb >> 24u) & 255u) >> 4) | ((((qh >> 24u) & 255u) >> 6) << 4)) - 32);
+        }
     }
 }

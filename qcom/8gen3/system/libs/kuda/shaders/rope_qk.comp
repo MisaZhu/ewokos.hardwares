@@ -1,0 +1,42 @@
+#version 310 es
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) buffer XQ { float xq[]; };
+layout(std430, binding = 1) buffer XK { float xk[]; };
+layout(std430, binding = 2) readonly buffer FF { float ff[]; };
+uniform int p1;
+uniform int p2;
+uniform int p4;
+uniform int p5;
+uniform int p6;
+uniform int p7;
+uniform float p8;
+uniform int p10;
+uniform int q8b_null_mask;
+void main() {
+    int idx = int(gl_GlobalInvocationID.x);
+    int half_dim = p6 / 2;
+    if (idx >= (p1 + p4) * half_dim)
+        return;
+    int row = idx / half_dim;
+    int j = idx - row * half_dim;
+    bool is_k = row >= p1;
+    if (is_k)
+        row -= p1;
+    int pos = p7 + row / (is_k ? p5 : p2);
+    float freq = pow(p8, -float(2 * j) / float(p6));
+    if ((q8b_null_mask & 4) == 0)
+        freq /= ff[j];
+    float ang = float(pos) * freq;
+    float c = cos(ang), s = sin(ang);
+    int i0 = row * p6 + (p10 != 0 ? j : 2 * j);
+    int i1 = row * p6 + (p10 != 0 ? j + half_dim : 2 * j + 1);
+    if (is_k) {
+        float x0 = xk[i0], x1 = xk[i1];
+        xk[i0] = x0 * c - x1 * s;
+        xk[i1] = x0 * s + x1 * c;
+    } else {
+        float x0 = xq[i0], x1 = xq[i1];
+        xq[i0] = x0 * c - x1 * s;
+        xq[i1] = x0 * s + x1 * c;
+    }
+}

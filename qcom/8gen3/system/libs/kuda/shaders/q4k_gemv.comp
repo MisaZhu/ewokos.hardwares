@@ -1,72 +1,138 @@
 #version 310 es
-layout(local_size_x = 32) in;
+layout(local_size_x = 64) in;
 layout(std430, binding = 0) readonly buffer W { uint w[]; };
 layout(std430, binding = 1) readonly buffer X { float x[]; };
 layout(std430, binding = 2) writeonly buffer Y { float y[]; };
 uniform int p3;
 uniform int p4;
-shared float red[32];
-uint byte_at(uint off) {
-    return (w[off >> 2] >> ((off & 3u) * 8u)) & 255u;
-}
-float half_at(uint off) {
-    uint h = byte_at(off) | (byte_at(off + 1u) << 8);
-    uint sign = (h & 0x8000u) << 16;
-    uint exp = (h >> 10) & 31u;
-    uint mant = h & 1023u;
-    if (exp == 0u) {
-        if (mant == 0u)
-            return uintBitsToFloat(sign);
-        exp = 113u;
-        while ((mant & 1024u) == 0u) {
-            mant <<= 1;
-            exp--;
-        }
-        return uintBitsToFloat(sign | (exp << 23) | ((mant & 1023u) << 13));
-    }
-    if (exp == 31u)
-        return uintBitsToFloat(sign | 0x7f800000u | (mant << 13));
-    return uintBitsToFloat(sign | ((exp + 112u) << 23) | (mant << 13));
-}
-void scale_min(uint blk, int j, out float s, out float m) {
-    if (j < 4) {
-        s = float(byte_at(blk + 4u + uint(j)) & 63u);
-        m = float(byte_at(blk + 8u + uint(j)) & 63u);
-    } else {
-        uint sj = byte_at(blk + 4u + uint(j));
-        uint sj4 = byte_at(blk + 8u + uint(j));
-        uint sjm = byte_at(blk + uint(j));
-        uint sm = byte_at(blk + 4u + uint(j));
-        s = float((sj4 & 15u) | ((sjm >> 6) << 4));
-        m = float((sj4 >> 4) | ((sm >> 6) << 4));
-    }
-}
+// q8b_rows_per_group 4
+shared float red[256];
 void main() {
-    uint lane = gl_LocalInvocationID.x;
-    int nb = p4 / 256;
-    for (int row = int(gl_WorkGroupID.x); row < p3; row += int(gl_NumWorkGroups.x)) {
-        float acc = 0.0;
-        for (int b = 0; b < nb; b++) {
-            uint blk = (uint(row) * uint(nb) + uint(b)) * 144u;
-            float d = half_at(blk);
-            float dmin = half_at(blk + 2u);
-            for (int k = int(lane); k < 256; k += 32) {
-                int j = k / 32;
-                int l = k - j * 32;
-                float s, m;
-                scale_min(blk, j, s, m);
-                uint q = byte_at(blk + 16u + uint((j / 2) * 32 + l));
-                int v = (j & 1) != 0 ? int(q >> 4) : int(q & 15u);
-                acc += (d * s * float(v) - dmin * m) * x[b * 256 + k];
+    uint li = gl_LocalInvocationID.x;
+    uint lane = li % 32u;
+    uint grp = li / 32u;
+    uint seg = grp % 2u;
+    uint unb = uint(p4) / 256u;
+    uint groups = gl_NumWorkGroups.x;
+    uint m = lane >> 3;
+    uint xbase = m * 64u + (lane & 7u) * 4u;
+    uint n = uint(p3);
+    uint last = n - 1u;
+    uint nch = ((unb + 1u) / 2u + 1u) / 2u;
+    uint tbase = grp * 128u;
+    uint tm = lane & 3u;
+    uint sha = (tm & 1u) * 16u;
+    bool hi = tm >= 2u;
+    uint smask = hi ? 15u : 63u;
+    uint hmask = hi ? 48u : 0u;
+    uint tbl = (lane >> 2) & 1u;
+    uint trl = lane / 8u;
+    for (uint base = gl_WorkGroupID.x * 4u; base < n; base += groups * 4u) {
+        uint rb = base + (grp / 2u) * 4u;
+        uint b0 = seg * unb / 2u;
+        uint b1 = (seg + 1u) * unb / 2u;
+        uint o0 = min(rb + 0u, last) * unb * 36u;
+        float a0 = 0.0;
+        uint o1 = min(rb + 1u, last) * unb * 36u;
+        float a1 = 0.0;
+        uint o2 = min(rb + 2u, last) * unb * 36u;
+        float a2 = 0.0;
+        uint o3 = min(rb + 3u, last) * unb * 36u;
+        float a3 = 0.0;
+        uint pt0 = min(rb + trl + 0u, last) * unb * 36u;
+        uint xo = xbase + b0 * 256u;
+        uint bo = b0 * 36u;
+        for (uint ch = 0u; ch < nch; ch++) {
+            uint cb = b0 + ch * 2u;
+            uint tblk = min(cb + tbl, unb - 1u) * 36u;
+            {
+                uint p = pt0 + tblk;
+                uint h0 = w[p], h1 = w[p + 1u], h2 = w[p + 2u], h3 = w[p + 3u];
+                uint ca = h1 >> sha, cb2 = h2 >> sha, cc = h3 >> sha;
+                uint xs = hi ? cc : ca;
+                uint xn = hi ? cc >> 4 : cb2;
+                uint s0 = (xs & smask) | ((ca >> 2) & hmask);
+                uint n0 = (xn & smask) | ((cb2 >> 2) & hmask);
+                uint s1 = ((xs >> 8) & smask) | ((ca >> 10) & hmask);
+                uint n1 = ((xn >> 8) & smask) | ((cb2 >> 10) & hmask);
+                float d = unpackHalf2x16(h0 & 65535u).x;
+                float dmin = unpackHalf2x16(h0 >> 16).x;
+                uint tq = tbase + (lane + 0u) * 4u;
+                red[tq] = d * float(int(s0)); red[tq + 1u] = d * float(int(s1));
+                red[tq + 2u] = dmin * float(int(n0)); red[tq + 3u] = dmin * float(int(n1));
             }
+            barrier();
+            uint cend = min(cb + 2u, b1);
+            uint tp = tbase + m * 4u;
+            for (uint b = cb; b < cend; b++) {
+                float xl0 = x[xo + 0u];
+                float xl1 = x[xo + 1u];
+                float xl2 = x[xo + 2u];
+                float xl3 = x[xo + 3u];
+                float xh0 = x[xo + 32u];
+                float xh1 = x[xo + 33u];
+                float xh2 = x[xo + 34u];
+                float xh3 = x[xo + 35u];
+                float sxl = ((xl0 + xl1) + (xl2 + xl3));
+                float sxh = ((xh0 + xh1) + (xh2 + xh3));
+                {
+                    uint q = w[o0 + bo + 4u + lane];
+                    uint tq = tp + 0u;
+                    float t0 = ((float(int((q >> 0u) & 15u)) * xl0 + float(int((q >> 8u) & 15u)) * xl1) + (float(int((q >> 16u) & 15u)) * xl2 + float(int((q >> 24u) & 15u)) * xl3));
+                    float t1 = ((float(int((q >> 4u) & 15u)) * xh0 + float(int((q >> 12u) & 15u)) * xh1) + (float(int((q >> 20u) & 15u)) * xh2 + float(int((q >> 28u) & 15u)) * xh3));
+                    a0 += (red[tq] * t0 + red[tq + 1u] * t1) -
+                          (red[tq + 2u] * sxl + red[tq + 3u] * sxh);
+                }
+                {
+                    uint q = w[o1 + bo + 4u + lane];
+                    uint tq = tp + 32u;
+                    float t0 = ((float(int((q >> 0u) & 15u)) * xl0 + float(int((q >> 8u) & 15u)) * xl1) + (float(int((q >> 16u) & 15u)) * xl2 + float(int((q >> 24u) & 15u)) * xl3));
+                    float t1 = ((float(int((q >> 4u) & 15u)) * xh0 + float(int((q >> 12u) & 15u)) * xh1) + (float(int((q >> 20u) & 15u)) * xh2 + float(int((q >> 28u) & 15u)) * xh3));
+                    a1 += (red[tq] * t0 + red[tq + 1u] * t1) -
+                          (red[tq + 2u] * sxl + red[tq + 3u] * sxh);
+                }
+                {
+                    uint q = w[o2 + bo + 4u + lane];
+                    uint tq = tp + 64u;
+                    float t0 = ((float(int((q >> 0u) & 15u)) * xl0 + float(int((q >> 8u) & 15u)) * xl1) + (float(int((q >> 16u) & 15u)) * xl2 + float(int((q >> 24u) & 15u)) * xl3));
+                    float t1 = ((float(int((q >> 4u) & 15u)) * xh0 + float(int((q >> 12u) & 15u)) * xh1) + (float(int((q >> 20u) & 15u)) * xh2 + float(int((q >> 28u) & 15u)) * xh3));
+                    a2 += (red[tq] * t0 + red[tq + 1u] * t1) -
+                          (red[tq + 2u] * sxl + red[tq + 3u] * sxh);
+                }
+                {
+                    uint q = w[o3 + bo + 4u + lane];
+                    uint tq = tp + 96u;
+                    float t0 = ((float(int((q >> 0u) & 15u)) * xl0 + float(int((q >> 8u) & 15u)) * xl1) + (float(int((q >> 16u) & 15u)) * xl2 + float(int((q >> 24u) & 15u)) * xl3));
+                    float t1 = ((float(int((q >> 4u) & 15u)) * xh0 + float(int((q >> 12u) & 15u)) * xh1) + (float(int((q >> 20u) & 15u)) * xh2 + float(int((q >> 28u) & 15u)) * xh3));
+                    a3 += (red[tq] * t0 + red[tq + 1u] * t1) -
+                          (red[tq + 2u] * sxl + red[tq + 3u] * sxh);
+                }
+                xo += 256u; bo += 36u; tp += 16u;
+            }
+            barrier();
         }
-        red[lane] = acc;
+        red[li * 4u + 0u] = a0;
+        red[li * 4u + 1u] = a1;
+        red[li * 4u + 2u] = a2;
+        red[li * 4u + 3u] = a3;
         barrier();
-        if (lane == 0u) {
-            float sum = 0.0;
-            for (int i = 0; i < 32; i++)
-                sum += red[i];
-            y[row] = sum;
+        uint pr = lane % 4u;
+        uint pb = (li - pr) * 4u + pr;
+        float ps = ((red[pb + 0u] + red[pb + 4u]) + (red[pb + 8u] + red[pb + 12u]));
+        red[li * 4u + pr] = ps;
+        barrier();
+        if (lane < 4u) {
+            uint sb = li * 4u + lane;
+            float pg = (((red[sb + 0u] + red[sb + 16u]) + (red[sb + 32u] + red[sb + 48u])) + ((red[sb + 64u] + red[sb + 80u]) + (red[sb + 96u] + red[sb + 112u])));
+            red[sb] = pg;
+        }
+        barrier();
+        for (uint r = seg == 0u ? lane : 4u; r < 4u; r += 32u) {
+            uint row = rb + r;
+            if (row < n) {
+                uint sb = li * 4u + r;
+                y[row] = (red[sb + 0u] + red[sb + 128u]);
+            }
         }
         barrier();
     }

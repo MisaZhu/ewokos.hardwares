@@ -19,11 +19,14 @@ struct q8b_kuda_header {
     uint32_t reserved[3];
 };
 
+/* param flag: a row count; the launch uses one workgroup per rows_per_group rows */
+#define Q8B_KUDA_PARAM_ROWS 1u
+
 struct q8b_kuda_param {
     uint16_t ordinal;
     uint16_t offset;
     uint16_t size;
-    uint16_t reserved;
+    uint16_t flags;
 };
 
 struct q8b_kuda_scalar {
@@ -48,7 +51,7 @@ struct q8b_kuda_record {
     uint16_t scalar_count;
     uint16_t null_mask_dword;
     uint16_t null_mask_present;
-    uint16_t reserved;
+    uint16_t rows_per_group;
     struct q8b_kuda_param params[Q8B_KUDA_MAX_PARAMS];
     uint8_t pointer_ordinals[Q8B_KUDA_MAX_SSBO];
     struct q8b_kuda_scalar scalars[Q8B_KUDA_MAX_PARAMS];

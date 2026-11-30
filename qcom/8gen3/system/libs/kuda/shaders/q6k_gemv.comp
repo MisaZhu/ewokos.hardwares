@@ -1,64 +1,233 @@
 #version 310 es
-layout(local_size_x = 32) in;
+layout(local_size_x = 64) in;
 layout(std430, binding = 0) readonly buffer W { uint w[]; };
 layout(std430, binding = 1) readonly buffer X { float x[]; };
 layout(std430, binding = 2) writeonly buffer Y { float y[]; };
 uniform int p3;
 uniform int p4;
-shared float red[32];
-uint byte_at(uint off) {
-    return (w[off >> 2] >> ((off & 3u) * 8u)) & 255u;
-}
-float half_at(uint off) {
-    uint h = byte_at(off) | (byte_at(off + 1u) << 8);
-    uint sign = (h & 0x8000u) << 16;
-    uint exp = (h >> 10) & 31u;
-    uint mant = h & 1023u;
-    if (exp == 0u) {
-        if (mant == 0u)
-            return uintBitsToFloat(sign);
-        exp = 113u;
-        while ((mant & 1024u) == 0u) {
-            mant <<= 1;
-            exp--;
-        }
-        return uintBitsToFloat(sign | (exp << 23) | ((mant & 1023u) << 13));
-    }
-    if (exp == 31u)
-        return uintBitsToFloat(sign | 0x7f800000u | (mant << 13));
-    return uintBitsToFloat(sign | ((exp + 112u) << 23) | (mant << 13));
-}
-int scale_at(uint blk, int i) {
-    return (int(byte_at(blk + 192u + uint(i))) << 24) >> 24;
-}
+// q8b_rows_per_group 4
+shared float red[256];
 void main() {
-    uint lane = gl_LocalInvocationID.x;
-    int nb = p4 / 256;
-    for (int row = int(gl_WorkGroupID.x); row < p3; row += int(gl_NumWorkGroups.x)) {
-        float acc = 0.0;
-        for (int b = 0; b < nb; b++) {
-            uint blk = (uint(row) * uint(nb) + uint(b)) * 210u;
-            float d = half_at(blk + 208u);
-            for (int k = int(lane); k < 256; k += 32) {
-                int n = (k / 128) * 128;
-                int r = k - n;
-                int slot = r / 32;
-                int l = r - slot * 32;
-                uint qb = byte_at(blk + uint(n / 2 + l + (slot & 1) * 32));
-                uint hb = byte_at(blk + uint(128 + n / 4 + l));
-                int v = (slot >= 2) ? int(qb >> 4) : int(qb & 15u);
-                v |= int((hb >> uint(2 * slot)) & 3u) << 4;
-                int sc = scale_at(blk, n / 16 + 2 * slot + l / 16);
-                acc += d * float(sc) * float(v - 32) * x[b * 256 + k];
+    uint li = gl_LocalInvocationID.x;
+    uint lane = li % 16u;
+    uint grp = li / 16u;
+    uint seg = grp % 4u;
+    uint unb = uint(p4) / 256u;
+    uint groups = gl_NumWorkGroups.x;
+    uint pw = lane * 1u;
+    uint g = pw >> 3;
+    uint l0 = (pw & 7u) * 4u;
+    uint xbase = g * 128u + l0;
+    uint aoff = g * 16u + (pw & 7u);
+    uint hoff = 32u + g * 8u + (pw & 7u);
+    uint soff = 48u + g * 2u;
+    uint ssh = (l0 >> 4) * 8u;
+    uint n = uint(p3);
+    uint last = n - 1u;
+    for (uint base = gl_WorkGroupID.x * 4u; base < n; base += groups * 4u) {
+        uint rb = base + (grp / 4u) * 4u;
+        uint b0 = seg * unb / 4u;
+        uint b1 = (seg + 1u) * unb / 4u;
+        uint o0 = min(rb + 0u, last) * unb * 210u;
+        float a0 = 0.0;
+        uint o1 = min(rb + 1u, last) * unb * 210u;
+        float a1 = 0.0;
+        uint o2 = min(rb + 2u, last) * unb * 210u;
+        float a2 = 0.0;
+        uint o3 = min(rb + 3u, last) * unb * 210u;
+        float a3 = 0.0;
+        uint xo = xbase + b0 * 256u;
+        uint bo = b0 * 210u;
+        for (uint b = b0; b < b1; b++) {
+            float x0_0 = x[xo + 0u];
+            float x0_1 = x[xo + 1u];
+            float x0_2 = x[xo + 2u];
+            float x0_3 = x[xo + 3u];
+            float sx0 = ((x0_0 + x0_1) + (x0_2 + x0_3));
+            float x1_0 = x[xo + 32u];
+            float x1_1 = x[xo + 33u];
+            float x1_2 = x[xo + 34u];
+            float x1_3 = x[xo + 35u];
+            float sx1 = ((x1_0 + x1_1) + (x1_2 + x1_3));
+            float x2_0 = x[xo + 64u];
+            float x2_1 = x[xo + 65u];
+            float x2_2 = x[xo + 66u];
+            float x2_3 = x[xo + 67u];
+            float sx2 = ((x2_0 + x2_1) + (x2_2 + x2_3));
+            float x3_0 = x[xo + 96u];
+            float x3_1 = x[xo + 97u];
+            float x3_2 = x[xo + 98u];
+            float x3_3 = x[xo + 99u];
+            float sx3 = ((x3_0 + x3_1) + (x3_2 + x3_3));
+            {
+                uint blk = o0 + bo;
+                uint p = blk >> 2;
+                bool odd = (blk & 2u) != 0u;
+                uint qar0 = w[p + aoff + 0u];
+                uint qar1 = w[p + aoff + 1u];
+                uint qa0 = odd ? (qar0 >> 16) | (qar1 << 16) : qar0;
+                uint qbr0 = w[p + aoff + 8u + 0u];
+                uint qbr1 = w[p + aoff + 8u + 1u];
+                uint qb0 = odd ? (qbr0 >> 16) | (qbr1 << 16) : qbr0;
+                uint qhr0 = w[p + hoff + 0u];
+                uint qhr1 = w[p + hoff + 1u];
+                uint qh0 = odd ? (qhr0 >> 16) | (qhr1 << 16) : qhr0;
+                uint sr0 = w[p + soff + 0u];
+                uint sr1 = w[p + soff + 1u];
+                uint sr2 = w[p + soff + 2u];
+                uint sc0 = odd ? (sr0 >> 16) | (sr1 << 16) : sr0;
+                uint sc1 = odd ? (sr1 >> 16) | (sr2 << 16) : sr1;
+                uint dw = w[p + 52u];
+                float d = unpackHalf2x16(odd ? dw >> 16 : dw & 65535u).x;
+                sc0 >>= ssh; sc1 >>= ssh;
+                float f0 = d * float((int(sc0) << 24) >> 24);
+                float f1 = d * float((int(sc0) << 8) >> 24);
+                float f2 = d * float((int(sc1) << 24) >> 24);
+                float f3 = d * float((int(sc1) << 8) >> 24);
+                uint v0_0 = ((qa0 >> 0u) & 0x0f0f0f0fu) | (((qh0 >> 0u) << 4) & 0x30303030u);
+                float t0 = ((float(int((v0_0 >> 0u) & 63u)) * x0_0 + float(int((v0_0 >> 8u) & 63u)) * x0_1) + (float(int((v0_0 >> 16u) & 63u)) * x0_2 + float(int((v0_0 >> 24u) & 63u)) * x0_3));
+                uint v1_0 = ((qb0 >> 0u) & 0x0f0f0f0fu) | (((qh0 >> 2u) << 4) & 0x30303030u);
+                float t1 = ((float(int((v1_0 >> 0u) & 63u)) * x1_0 + float(int((v1_0 >> 8u) & 63u)) * x1_1) + (float(int((v1_0 >> 16u) & 63u)) * x1_2 + float(int((v1_0 >> 24u) & 63u)) * x1_3));
+                uint v2_0 = ((qa0 >> 4u) & 0x0f0f0f0fu) | (((qh0 >> 4u) << 4) & 0x30303030u);
+                float t2 = ((float(int((v2_0 >> 0u) & 63u)) * x2_0 + float(int((v2_0 >> 8u) & 63u)) * x2_1) + (float(int((v2_0 >> 16u) & 63u)) * x2_2 + float(int((v2_0 >> 24u) & 63u)) * x2_3));
+                uint v3_0 = ((qb0 >> 4u) & 0x0f0f0f0fu) | (((qh0 >> 6u) << 4) & 0x30303030u);
+                float t3 = ((float(int((v3_0 >> 0u) & 63u)) * x3_0 + float(int((v3_0 >> 8u) & 63u)) * x3_1) + (float(int((v3_0 >> 16u) & 63u)) * x3_2 + float(int((v3_0 >> 24u) & 63u)) * x3_3));
+                a0 += (f0 * (t0 - 32.0 * sx0) + f1 * (t1 - 32.0 * sx1)) +
+                      (f2 * (t2 - 32.0 * sx2) + f3 * (t3 - 32.0 * sx3));
             }
+            {
+                uint blk = o1 + bo;
+                uint p = blk >> 2;
+                bool odd = (blk & 2u) != 0u;
+                uint qar0 = w[p + aoff + 0u];
+                uint qar1 = w[p + aoff + 1u];
+                uint qa0 = odd ? (qar0 >> 16) | (qar1 << 16) : qar0;
+                uint qbr0 = w[p + aoff + 8u + 0u];
+                uint qbr1 = w[p + aoff + 8u + 1u];
+                uint qb0 = odd ? (qbr0 >> 16) | (qbr1 << 16) : qbr0;
+                uint qhr0 = w[p + hoff + 0u];
+                uint qhr1 = w[p + hoff + 1u];
+                uint qh0 = odd ? (qhr0 >> 16) | (qhr1 << 16) : qhr0;
+                uint sr0 = w[p + soff + 0u];
+                uint sr1 = w[p + soff + 1u];
+                uint sr2 = w[p + soff + 2u];
+                uint sc0 = odd ? (sr0 >> 16) | (sr1 << 16) : sr0;
+                uint sc1 = odd ? (sr1 >> 16) | (sr2 << 16) : sr1;
+                uint dw = w[p + 52u];
+                float d = unpackHalf2x16(odd ? dw >> 16 : dw & 65535u).x;
+                sc0 >>= ssh; sc1 >>= ssh;
+                float f0 = d * float((int(sc0) << 24) >> 24);
+                float f1 = d * float((int(sc0) << 8) >> 24);
+                float f2 = d * float((int(sc1) << 24) >> 24);
+                float f3 = d * float((int(sc1) << 8) >> 24);
+                uint v0_0 = ((qa0 >> 0u) & 0x0f0f0f0fu) | (((qh0 >> 0u) << 4) & 0x30303030u);
+                float t0 = ((float(int((v0_0 >> 0u) & 63u)) * x0_0 + float(int((v0_0 >> 8u) & 63u)) * x0_1) + (float(int((v0_0 >> 16u) & 63u)) * x0_2 + float(int((v0_0 >> 24u) & 63u)) * x0_3));
+                uint v1_0 = ((qb0 >> 0u) & 0x0f0f0f0fu) | (((qh0 >> 2u) << 4) & 0x30303030u);
+                float t1 = ((float(int((v1_0 >> 0u) & 63u)) * x1_0 + float(int((v1_0 >> 8u) & 63u)) * x1_1) + (float(int((v1_0 >> 16u) & 63u)) * x1_2 + float(int((v1_0 >> 24u) & 63u)) * x1_3));
+                uint v2_0 = ((qa0 >> 4u) & 0x0f0f0f0fu) | (((qh0 >> 4u) << 4) & 0x30303030u);
+                float t2 = ((float(int((v2_0 >> 0u) & 63u)) * x2_0 + float(int((v2_0 >> 8u) & 63u)) * x2_1) + (float(int((v2_0 >> 16u) & 63u)) * x2_2 + float(int((v2_0 >> 24u) & 63u)) * x2_3));
+                uint v3_0 = ((qb0 >> 4u) & 0x0f0f0f0fu) | (((qh0 >> 6u) << 4) & 0x30303030u);
+                float t3 = ((float(int((v3_0 >> 0u) & 63u)) * x3_0 + float(int((v3_0 >> 8u) & 63u)) * x3_1) + (float(int((v3_0 >> 16u) & 63u)) * x3_2 + float(int((v3_0 >> 24u) & 63u)) * x3_3));
+                a1 += (f0 * (t0 - 32.0 * sx0) + f1 * (t1 - 32.0 * sx1)) +
+                      (f2 * (t2 - 32.0 * sx2) + f3 * (t3 - 32.0 * sx3));
+            }
+            {
+                uint blk = o2 + bo;
+                uint p = blk >> 2;
+                bool odd = (blk & 2u) != 0u;
+                uint qar0 = w[p + aoff + 0u];
+                uint qar1 = w[p + aoff + 1u];
+                uint qa0 = odd ? (qar0 >> 16) | (qar1 << 16) : qar0;
+                uint qbr0 = w[p + aoff + 8u + 0u];
+                uint qbr1 = w[p + aoff + 8u + 1u];
+                uint qb0 = odd ? (qbr0 >> 16) | (qbr1 << 16) : qbr0;
+                uint qhr0 = w[p + hoff + 0u];
+                uint qhr1 = w[p + hoff + 1u];
+                uint qh0 = odd ? (qhr0 >> 16) | (qhr1 << 16) : qhr0;
+                uint sr0 = w[p + soff + 0u];
+                uint sr1 = w[p + soff + 1u];
+                uint sr2 = w[p + soff + 2u];
+                uint sc0 = odd ? (sr0 >> 16) | (sr1 << 16) : sr0;
+                uint sc1 = odd ? (sr1 >> 16) | (sr2 << 16) : sr1;
+                uint dw = w[p + 52u];
+                float d = unpackHalf2x16(odd ? dw >> 16 : dw & 65535u).x;
+                sc0 >>= ssh; sc1 >>= ssh;
+                float f0 = d * float((int(sc0) << 24) >> 24);
+                float f1 = d * float((int(sc0) << 8) >> 24);
+                float f2 = d * float((int(sc1) << 24) >> 24);
+                float f3 = d * float((int(sc1) << 8) >> 24);
+                uint v0_0 = ((qa0 >> 0u) & 0x0f0f0f0fu) | (((qh0 >> 0u) << 4) & 0x30303030u);
+                float t0 = ((float(int((v0_0 >> 0u) & 63u)) * x0_0 + float(int((v0_0 >> 8u) & 63u)) * x0_1) + (float(int((v0_0 >> 16u) & 63u)) * x0_2 + float(int((v0_0 >> 24u) & 63u)) * x0_3));
+                uint v1_0 = ((qb0 >> 0u) & 0x0f0f0f0fu) | (((qh0 >> 2u) << 4) & 0x30303030u);
+                float t1 = ((float(int((v1_0 >> 0u) & 63u)) * x1_0 + float(int((v1_0 >> 8u) & 63u)) * x1_1) + (float(int((v1_0 >> 16u) & 63u)) * x1_2 + float(int((v1_0 >> 24u) & 63u)) * x1_3));
+                uint v2_0 = ((qa0 >> 4u) & 0x0f0f0f0fu) | (((qh0 >> 4u) << 4) & 0x30303030u);
+                float t2 = ((float(int((v2_0 >> 0u) & 63u)) * x2_0 + float(int((v2_0 >> 8u) & 63u)) * x2_1) + (float(int((v2_0 >> 16u) & 63u)) * x2_2 + float(int((v2_0 >> 24u) & 63u)) * x2_3));
+                uint v3_0 = ((qb0 >> 4u) & 0x0f0f0f0fu) | (((qh0 >> 6u) << 4) & 0x30303030u);
+                float t3 = ((float(int((v3_0 >> 0u) & 63u)) * x3_0 + float(int((v3_0 >> 8u) & 63u)) * x3_1) + (float(int((v3_0 >> 16u) & 63u)) * x3_2 + float(int((v3_0 >> 24u) & 63u)) * x3_3));
+                a2 += (f0 * (t0 - 32.0 * sx0) + f1 * (t1 - 32.0 * sx1)) +
+                      (f2 * (t2 - 32.0 * sx2) + f3 * (t3 - 32.0 * sx3));
+            }
+            {
+                uint blk = o3 + bo;
+                uint p = blk >> 2;
+                bool odd = (blk & 2u) != 0u;
+                uint qar0 = w[p + aoff + 0u];
+                uint qar1 = w[p + aoff + 1u];
+                uint qa0 = odd ? (qar0 >> 16) | (qar1 << 16) : qar0;
+                uint qbr0 = w[p + aoff + 8u + 0u];
+                uint qbr1 = w[p + aoff + 8u + 1u];
+                uint qb0 = odd ? (qbr0 >> 16) | (qbr1 << 16) : qbr0;
+                uint qhr0 = w[p + hoff + 0u];
+                uint qhr1 = w[p + hoff + 1u];
+                uint qh0 = odd ? (qhr0 >> 16) | (qhr1 << 16) : qhr0;
+                uint sr0 = w[p + soff + 0u];
+                uint sr1 = w[p + soff + 1u];
+                uint sr2 = w[p + soff + 2u];
+                uint sc0 = odd ? (sr0 >> 16) | (sr1 << 16) : sr0;
+                uint sc1 = odd ? (sr1 >> 16) | (sr2 << 16) : sr1;
+                uint dw = w[p + 52u];
+                float d = unpackHalf2x16(odd ? dw >> 16 : dw & 65535u).x;
+                sc0 >>= ssh; sc1 >>= ssh;
+                float f0 = d * float((int(sc0) << 24) >> 24);
+                float f1 = d * float((int(sc0) << 8) >> 24);
+                float f2 = d * float((int(sc1) << 24) >> 24);
+                float f3 = d * float((int(sc1) << 8) >> 24);
+                uint v0_0 = ((qa0 >> 0u) & 0x0f0f0f0fu) | (((qh0 >> 0u) << 4) & 0x30303030u);
+                float t0 = ((float(int((v0_0 >> 0u) & 63u)) * x0_0 + float(int((v0_0 >> 8u) & 63u)) * x0_1) + (float(int((v0_0 >> 16u) & 63u)) * x0_2 + float(int((v0_0 >> 24u) & 63u)) * x0_3));
+                uint v1_0 = ((qb0 >> 0u) & 0x0f0f0f0fu) | (((qh0 >> 2u) << 4) & 0x30303030u);
+                float t1 = ((float(int((v1_0 >> 0u) & 63u)) * x1_0 + float(int((v1_0 >> 8u) & 63u)) * x1_1) + (float(int((v1_0 >> 16u) & 63u)) * x1_2 + float(int((v1_0 >> 24u) & 63u)) * x1_3));
+                uint v2_0 = ((qa0 >> 4u) & 0x0f0f0f0fu) | (((qh0 >> 4u) << 4) & 0x30303030u);
+                float t2 = ((float(int((v2_0 >> 0u) & 63u)) * x2_0 + float(int((v2_0 >> 8u) & 63u)) * x2_1) + (float(int((v2_0 >> 16u) & 63u)) * x2_2 + float(int((v2_0 >> 24u) & 63u)) * x2_3));
+                uint v3_0 = ((qb0 >> 4u) & 0x0f0f0f0fu) | (((qh0 >> 6u) << 4) & 0x30303030u);
+                float t3 = ((float(int((v3_0 >> 0u) & 63u)) * x3_0 + float(int((v3_0 >> 8u) & 63u)) * x3_1) + (float(int((v3_0 >> 16u) & 63u)) * x3_2 + float(int((v3_0 >> 24u) & 63u)) * x3_3));
+                a3 += (f0 * (t0 - 32.0 * sx0) + f1 * (t1 - 32.0 * sx1)) +
+                      (f2 * (t2 - 32.0 * sx2) + f3 * (t3 - 32.0 * sx3));
+            }
+            xo += 256u;
+            bo += 210u;
         }
-        red[lane] = acc;
+        red[li * 4u + 0u] = a0;
+        red[li * 4u + 1u] = a1;
+        red[li * 4u + 2u] = a2;
+        red[li * 4u + 3u] = a3;
         barrier();
-        if (lane == 0u) {
-            float sum = 0.0;
-            for (int i = 0; i < 32; i++)
-                sum += red[i];
-            y[row] = sum;
+        uint pr = lane % 4u;
+        uint pb = (li - pr) * 4u + pr;
+        float ps = ((red[pb + 0u] + red[pb + 4u]) + (red[pb + 8u] + red[pb + 12u]));
+        red[li * 4u + pr] = ps;
+        barrier();
+        if (lane < 4u) {
+            uint sb = li * 4u + lane;
+            float pg = ((red[sb + 0u] + red[sb + 16u]) + (red[sb + 32u] + red[sb + 48u]));
+            red[sb] = pg;
+        }
+        barrier();
+        for (uint r = seg == 0u ? lane : 4u; r < 4u; r += 16u) {
+            uint row = rb + r;
+            if (row < n) {
+                uint sb = li * 4u + r;
+                y[row] = ((red[sb + 0u] + red[sb + 64u]) + (red[sb + 128u] + red[sb + 192u]));
+            }
         }
         barrier();
     }

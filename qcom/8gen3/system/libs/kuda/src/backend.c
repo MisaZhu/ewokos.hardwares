@@ -9,6 +9,9 @@
 
 #define Q8B_TOTAL_MEM ((uint64_t)8 << 30)
 #define Q8B_UNIFORM_BYTES 256u
+/* a launch of at most this many workgroups waits for the next launch (or
+   the next sync point) and shares its driver round trip */
+#define Q8B_BATCH_SMALL_GROUPS 128u
 #define Q8B_POOL_BYTES (64u * 1024u * 1024u)
 #define Q8B_POOL_MIN_ALLOC (1024u * 1024u)
 #define Q8B_POOL_ALIGN 256u
@@ -31,6 +34,8 @@ struct q8b_alloc {
     size_t size;
 };
 
+typedef char q8b_batch_uniforms_fit[Q8B_UNIFORM_BYTES / 4u <= G2D_CL_BATCH_UNIFORMS ? 1 : -1];
+
 struct q8b_ctx {
     struct q8b_alloc *allocs;
     struct q8b_pool *pools;
@@ -38,6 +43,11 @@ struct q8b_ctx {
     int uniform_shm;
     uint32_t *uniform;
     ewokos_addr_t uniform_phy;
+    int sync;   /* run every launch to completion */
+    int queued; /* a launch may still be running */
+    int batch;  /* hold small launches back, see Q8B_BATCH_SMALL_GROUPS */
+    uint32_t npending;
+    g2d_cl_batch_entry_t pending[G2D_CL_BATCH_MAX];
 };
 
 CUresult q8b_module_parse(CUmodule mod, const void *image, size_t size_hint,
@@ -154,6 +164,31 @@ static CUresult q8b_device_total_mem(CUdevice dev, size_t *bytes)
     return KUDA_SUCCESS;
 }
 
+/* A launch is only queued on the GPU (g2d_cl_dispatch_deferred); collect it
+   before the CPU touches device memory or anything it references goes away. */
+static CUresult q8b_flush(struct q8b_ctx *qc, int finish)
+{
+    uint32_t n = qc->npending;
+    int rc;
+    if (!n && !(finish && qc->queued))
+        return KUDA_SUCCESS;
+    qc->npending = 0;
+    rc = n ? g2d_cl_dispatch_batch(qc->pending, n, finish) : g2d_cl_finish();
+    qc->queued = rc == G2D_OK && !finish;
+    if (rc != G2D_OK) {
+        klog("kuda: queued launch failed rc=%d pending=%u\n", rc, n);
+        if (n)
+            g2d_cl_finish(); /* settle whatever part of the batch did start */
+        return KUDA_ERROR_LAUNCH_FAILED;
+    }
+    return KUDA_SUCCESS;
+}
+
+static CUresult q8b_finish(struct q8b_ctx *qc)
+{
+    return qc ? q8b_flush(qc, 1) : KUDA_SUCCESS;
+}
+
 static CUresult q8b_ctx_create(CUcontext ctx)
 {
     struct q8b_ctx *qc = (struct q8b_ctx *)calloc(1, sizeof(*qc));
@@ -165,6 +200,12 @@ static CUresult q8b_ctx_create(CUcontext ctx)
         free(qc);
         return KUDA_ERROR_OUT_OF_MEMORY;
     }
+    /* KUDA_Q8B_SYNC=1: every launch runs to completion (A/B and debugging) */
+    const char *sync = getenv("KUDA_Q8B_SYNC");
+    qc->sync = sync && *sync && *sync != '0';
+    /* KUDA_Q8B_BATCH=0: every launch gets its own driver round trip */
+    const char *batch = getenv("KUDA_Q8B_BATCH");
+    qc->batch = !qc->sync && !(batch && *batch == '0');
     ctx->be_priv = qc;
     return KUDA_SUCCESS;
 }
@@ -179,6 +220,7 @@ static void free_alloc(struct q8b_alloc *a)
 static CUresult q8b_ctx_destroy(CUcontext ctx)
 {
     struct q8b_ctx *qc = (struct q8b_ctx *)ctx->be_priv;
+    q8b_finish(qc);
     while (qc->allocs) {
         struct q8b_alloc *a = qc->allocs;
         qc->allocs = a->next;
@@ -197,10 +239,9 @@ static CUresult q8b_ctx_destroy(CUcontext ctx)
     return KUDA_SUCCESS;
 }
 
-static CUresult q8b_nop_ctx(CUcontext ctx)
+static CUresult q8b_ctx_sync(CUcontext ctx)
 {
-    (void)ctx;
-    return KUDA_SUCCESS;
+    return q8b_finish((struct q8b_ctx *)ctx->be_priv);
 }
 
 static CUresult q8b_module_load_image(CUmodule mod, const void *image,
@@ -222,6 +263,8 @@ static CUresult q8b_module_unload(CUmodule mod)
         int handles[];
     } *state = (void *)mod->be_priv;
     if (state) {
+        if (mod->ctx)
+            q8b_finish((struct q8b_ctx *)mod->ctx->be_priv);
         for (uint32_t i = 0; i < state->count; i++) {
             if (state->handles[i] >= 0) {
                 g2d_cl_program_free_req_t req = { state->handles[i] };
@@ -257,8 +300,14 @@ static CUresult q8b_mem_alloc(CUcontext ctx, CUdeviceptr *dptr, size_t bytes)
                 return KUDA_ERROR_OUT_OF_MEMORY;
             }
             pool->shm_id = -1;
-            if (g2d_shm_alloc_phy((uint32_t)pool_size, &pool->shm_id,
-                                  &pool->va, &pool->phy) != 0) {
+            int rc = g2d_shm_alloc_phy((uint32_t)pool_size, &pool->shm_id,
+                                       &pool->va, &pool->phy);
+            if (rc != 0 && pool_size != aligned) {
+                pool_size = aligned;
+                rc = g2d_shm_alloc_phy((uint32_t)pool_size, &pool->shm_id,
+                                       &pool->va, &pool->phy);
+            }
+            if (rc != 0) {
                 klog("kuda: %zu-byte pool alloc failed for bytes=%zu used=%llu\n",
                      pool_size, bytes, (unsigned long long)qc->used);
                 free(pool);
@@ -305,6 +354,7 @@ static struct q8b_alloc *find_range(CUcontext ctx, CUdeviceptr ptr, size_t bytes
 static CUresult q8b_mem_free(CUcontext ctx, CUdeviceptr dptr)
 {
     struct q8b_ctx *qc = (struct q8b_ctx *)ctx->be_priv;
+    q8b_finish(qc);
     for (struct q8b_alloc **pp = &qc->allocs; *pp; pp = &(*pp)->next) {
         struct q8b_alloc *a = *pp;
         if ((CUdeviceptr)(uintptr_t)a->va == dptr) {
@@ -328,6 +378,9 @@ static CUresult q8b_mem_info(CUcontext ctx, size_t *free_bytes, size_t *total)
 static CUresult q8b_memcpy_h2d(CUcontext ctx, CUdeviceptr dst, const void *src,
                                size_t bytes)
 {
+    CUresult fr = q8b_finish((struct q8b_ctx *)ctx->be_priv);
+    if (fr != KUDA_SUCCESS)
+        return fr;
     size_t off;
     if (!find_range(ctx, dst, bytes, &off))
         return KUDA_ERROR_INVALID_VALUE;
@@ -339,6 +392,9 @@ static CUresult q8b_memcpy_h2d(CUcontext ctx, CUdeviceptr dst, const void *src,
 static CUresult q8b_memcpy_d2h(CUcontext ctx, void *dst, CUdeviceptr src,
                                size_t bytes)
 {
+    CUresult fr = q8b_finish((struct q8b_ctx *)ctx->be_priv);
+    if (fr != KUDA_SUCCESS)
+        return fr;
     size_t off;
     if (!find_range(ctx, src, bytes, &off))
         return KUDA_ERROR_INVALID_VALUE;
@@ -350,6 +406,9 @@ static CUresult q8b_memcpy_d2h(CUcontext ctx, void *dst, CUdeviceptr src,
 static CUresult q8b_memcpy_d2d(CUcontext ctx, CUdeviceptr dst, CUdeviceptr src,
                                size_t bytes)
 {
+    CUresult fr = q8b_finish((struct q8b_ctx *)ctx->be_priv);
+    if (fr != KUDA_SUCCESS)
+        return fr;
     size_t dst_off, src_off;
     if (!find_range(ctx, dst, bytes, &dst_off) ||
         !find_range(ctx, src, bytes, &src_off))
@@ -361,6 +420,9 @@ static CUresult q8b_memcpy_d2d(CUcontext ctx, CUdeviceptr dst, CUdeviceptr src,
 static CUresult q8b_memset_d8(CUcontext ctx, CUdeviceptr dst, unsigned char v,
                               size_t bytes)
 {
+    CUresult fr = q8b_finish((struct q8b_ctx *)ctx->be_priv);
+    if (fr != KUDA_SUCCESS)
+        return fr;
     size_t off;
     if (!find_range(ctx, dst, bytes, &off))
         return KUDA_ERROR_INVALID_VALUE;
@@ -372,6 +434,9 @@ static CUresult q8b_memset_d32(CUcontext ctx, CUdeviceptr dst, unsigned int v,
                                size_t count)
 {
     size_t off;
+    CUresult fr = q8b_finish((struct q8b_ctx *)ctx->be_priv);
+    if (fr != KUDA_SUCCESS)
+        return fr;
     if ((dst & 3u) || count > SIZE_MAX / 4u ||
         !find_range(ctx, dst, count * 4u, &off))
         return KUDA_ERROR_INVALID_VALUE;
@@ -419,6 +484,23 @@ static CUresult q8b_launch(CUcontext ctx, CUfunction f,
     };
     if (gx > UINT32_MAX || gy > UINT32_MAX || gz > UINT32_MAX)
         return KUDA_ERROR_LAUNCH_OUT_OF_RESOURCES;
+    if (rec->rows_per_group) {
+        /* the kernel covers a fixed number of rows per workgroup: size the
+           launch to one pass over the rows, whatever grid the caller picked */
+        uint64_t need = 0;
+        for (unsigned p = 0; p < rec->nparams; p++) {
+            if (!(rec->params[p].flags & Q8B_KUDA_PARAM_ROWS))
+                continue;
+            uint32_t rows = read32(cfg->params, rec->params[p].offset);
+            if (rows > (uint32_t)INT32_MAX)
+                return KUDA_ERROR_INVALID_VALUE;
+            need += (rows + rec->rows_per_group - 1u) / rec->rows_per_group;
+        }
+        if (need * local > UINT32_MAX)
+            return KUDA_ERROR_LAUNCH_OUT_OF_RESOURCES;
+        groups[0] = need ? (uint32_t)need : 1u;
+        groups[1] = groups[2] = 1;
+    }
     g2d_cl_dispatch_req_init(&req, state->handles[index], groups[0], groups[1],
                              groups[2], local);
     req.num_args = rec->pointer_count;
@@ -449,23 +531,49 @@ static CUresult q8b_launch(CUcontext ctx, CUfunction f,
                                               segment_size - segment_off);
         req.args[i].phy = a->pool ? a->pool->phy : a->phy;
     }
+    uint32_t unif[Q8B_UNIFORM_BYTES / 4u];
+    if (rec->uniform_dwords * 4u > Q8B_UNIFORM_BYTES)
+        return KUDA_ERROR_LAUNCH_OUT_OF_RESOURCES;
     if (rec->uniform_dwords) {
-        if (rec->uniform_dwords * 4u > Q8B_UNIFORM_BYTES)
-            return KUDA_ERROR_LAUNCH_OUT_OF_RESOURCES;
-        memset(qc->uniform, 0, rec->uniform_dwords * 4u);
+        memset(unif, 0, rec->uniform_dwords * 4u);
         for (unsigned i = 0; i < rec->scalar_count; i++) {
             unsigned ordinal = rec->scalars[i].ordinal;
             uint32_t value = read32(cfg->params, rec->params[ordinal].offset);
-            qc->uniform[rec->scalars[i].uniform_dword] = value;
+            unif[rec->scalars[i].uniform_dword] = value;
         }
         if (rec->null_mask_present)
-            qc->uniform[rec->null_mask_dword] = null_mask;
+            unif[rec->null_mask_dword] = null_mask;
         req.num_uniforms = rec->uniform_dwords;
+    }
+    if (qc->batch) {
+        g2d_cl_batch_entry_t *e = &qc->pending[qc->npending++];
+        uint64_t total = (uint64_t)groups[0] * groups[1] * groups[2];
+        e->req = req;
+        memcpy(e->unif, unif, rec->uniform_dwords * 4u);
+        if (total <= Q8B_BATCH_SMALL_GROUPS && qc->npending < G2D_CL_BATCH_MAX)
+            return KUDA_SUCCESS;
+        /* a failure here may belong to any launch of the batch */
+        CUresult fr = q8b_flush(qc, 0);
+        if (fr != KUDA_SUCCESS)
+            klog("kuda: launch %s groups=%u,%u,%u local=%u args=%u uniforms=%u shared=%u\n",
+                 rec->name, groups[0], groups[1], groups[2], local,
+                 req.num_args, req.num_uniforms, rec->shared_size);
+        return fr;
+    }
+    if (rec->uniform_dwords) {
+        memcpy(qc->uniform, unif, rec->uniform_dwords * 4u);
         req.unif = g2d_canvas(qc->uniform_shm, rec->uniform_dwords * 4u,
                               rec->uniform_dwords, 1);
         req.unif.phy = qc->uniform_phy;
     }
-    int rc = g2d_cl_dispatch(&req);
+    int rc;
+    if (qc->sync) {
+        rc = g2d_cl_dispatch(&req);
+    } else {
+        /* a failure here may belong to the previously queued launch */
+        rc = g2d_cl_dispatch_deferred(&req);
+        qc->queued = rc == G2D_OK;
+    }
     if (rc != G2D_OK) {
         klog("kuda: launch %s rc=%d groups=%u,%u,%u local=%u args=%u uniforms=%u shared=%u\n",
              rec->name, rc, groups[0], groups[1], groups[2], local,
@@ -477,9 +585,9 @@ static CUresult q8b_launch(CUcontext ctx, CUfunction f,
 
 static CUresult q8b_stream_nop(CUstream s) { (void)s; return KUDA_SUCCESS; }
 static CUresult q8b_stream_sync(CUcontext c, CUstream s)
-{ (void)c; (void)s; return KUDA_SUCCESS; }
+{ (void)s; return q8b_finish((struct q8b_ctx *)c->be_priv); }
 static CUresult q8b_stream_wait(CUcontext c, CUstream s, CUevent e, unsigned f)
-{ (void)c; (void)s; (void)e; (void)f; return KUDA_SUCCESS; }
+{ (void)s; (void)e; (void)f; return q8b_finish((struct q8b_ctx *)c->be_priv); }
 static CUresult q8b_event_create(CUevent e)
 { e->be_priv = NULL; return KUDA_SUCCESS; }
 static CUresult q8b_event_destroy(CUevent e)
@@ -497,6 +605,8 @@ static CUresult q8b_event_record(CUevent e, CUstream s)
     return clock_gettime(CLOCK_MONOTONIC, ts) == 0 ? KUDA_SUCCESS : KUDA_ERROR_UNKNOWN;
 }
 static CUresult q8b_event_nop(CUevent e) { (void)e; return KUDA_SUCCESS; }
+static CUresult q8b_event_sync(CUevent e)
+{ return q8b_finish((struct q8b_ctx *)e->ctx->be_priv); }
 static CUresult q8b_event_elapsed(CUevent start, CUevent end, float *ms)
 {
     const struct timespec *a = (const struct timespec *)start->be_priv;
@@ -516,7 +626,7 @@ static const struct kuda_backend q8b_backend = {
     .device_total_mem = q8b_device_total_mem,
     .ctx_create = q8b_ctx_create,
     .ctx_destroy = q8b_ctx_destroy,
-    .ctx_sync = q8b_nop_ctx,
+    .ctx_sync = q8b_ctx_sync,
     .module_load_image = q8b_module_load_image,
     .module_load = q8b_module_load,
     .module_unload = q8b_module_unload,
@@ -537,7 +647,7 @@ static const struct kuda_backend q8b_backend = {
     .event_create = q8b_event_create,
     .event_destroy = q8b_event_destroy,
     .event_record = q8b_event_record,
-    .event_sync = q8b_event_nop,
+    .event_sync = q8b_event_sync,
     .event_query = q8b_event_nop,
     .event_elapsed = q8b_event_elapsed,
 };

@@ -1,0 +1,64 @@
+#version 310 es
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer A { float a[]; };
+layout(std430, binding = 1) readonly buffer B { float b[]; };
+layout(std430, binding = 2) writeonly buffer S { float s[]; };
+layout(std430, binding = 3) readonly buffer G { float g[]; };
+layout(std430, binding = 4) writeonly buffer Y { float y[]; };
+uniform int p5;
+uniform float p6;
+shared float red[256];
+shared float red2[16];
+void main() {
+    if (gl_WorkGroupID.x != 0u)
+        return;
+    uint li = gl_LocalInvocationID.x;
+    uint n = uint(p5);
+    float ss = 0.0;
+    for (uint j = li * 8u; j < n; j += 2048u) {
+        if (j + 8u <= n) {
+            float v0 = a[j] + b[j], v1 = a[j + 1u] + b[j + 1u];
+            float v2 = a[j + 2u] + b[j + 2u], v3 = a[j + 3u] + b[j + 3u];
+            float v4 = a[j + 4u] + b[j + 4u], v5 = a[j + 5u] + b[j + 5u];
+            float v6 = a[j + 6u] + b[j + 6u], v7 = a[j + 7u] + b[j + 7u];
+            s[j] = v0; s[j + 1u] = v1; s[j + 2u] = v2; s[j + 3u] = v3;
+            s[j + 4u] = v4; s[j + 5u] = v5; s[j + 6u] = v6; s[j + 7u] = v7;
+            ss += ((v0 * v0 + v1 * v1) + (v2 * v2 + v3 * v3)) +
+                  ((v4 * v4 + v5 * v5) + (v6 * v6 + v7 * v7));
+        } else {
+            for (uint i = j; i < n; i++) {
+                float v = a[i] + b[i];
+                s[i] = v;
+                ss += v * v;
+            }
+        }
+    }
+    red[li] = ss;
+    barrier();
+    if (li < 16u) {
+        float t = 0.0;
+        for (uint i = 0u; i < 16u; i++)
+            t += red[li * 16u + i];
+        red2[li] = t;
+    }
+    barrier();
+    float tot = 0.0;
+    for (uint i = 0u; i < 16u; i++)
+        tot += red2[i];
+    float inv = inversesqrt(tot / float(p5) + p6);
+    for (uint j = li * 8u; j < n; j += 2048u) {
+        if (j + 8u <= n) {
+            y[j] = g[j] * (a[j] + b[j]) * inv;
+            y[j + 1u] = g[j + 1u] * (a[j + 1u] + b[j + 1u]) * inv;
+            y[j + 2u] = g[j + 2u] * (a[j + 2u] + b[j + 2u]) * inv;
+            y[j + 3u] = g[j + 3u] * (a[j + 3u] + b[j + 3u]) * inv;
+            y[j + 4u] = g[j + 4u] * (a[j + 4u] + b[j + 4u]) * inv;
+            y[j + 5u] = g[j + 5u] * (a[j + 5u] + b[j + 5u]) * inv;
+            y[j + 6u] = g[j + 6u] * (a[j + 6u] + b[j + 6u]) * inv;
+            y[j + 7u] = g[j + 7u] * (a[j + 7u] + b[j + 7u]) * inv;
+        } else {
+            for (uint i = j; i < n; i++)
+                y[i] = g[i] * (a[i] + b[i]) * inv;
+        }
+    }
+}

@@ -11,6 +11,8 @@ struct kernel_spec {
     uint8_t nparams;
     uint8_t pointers[Q8B_KUDA_MAX_SSBO];
     uint8_t pointer_count;
+    uint8_t row_params[3];
+    uint8_t row_param_count;
 };
 
 static const struct kernel_spec specs[] = {
@@ -22,14 +24,22 @@ static const struct kernel_spec specs[] = {
     { "rope_neox", { 8, 4, 4, 4, 4, 4 }, 6, { 0 }, 1 },
     { "rope_scaled", { 8, 4, 4, 4, 4, 4, 8 }, 7, { 0, 6 }, 2 },
     { "rope_neox_scaled", { 8, 4, 4, 4, 4, 4, 8 }, 7, { 0, 6 }, 2 },
-    { "q4k_gemv", { 8, 8, 8, 4, 4 }, 5, { 0, 1, 2 }, 3 },
-    { "q6k_gemv", { 8, 8, 8, 4, 4 }, 5, { 0, 1, 2 }, 3 },
+    { "q4k_gemv", { 8, 8, 8, 4, 4 }, 5, { 0, 1, 2 }, 3, { 3 }, 1 },
+    { "q6k_gemv", { 8, 8, 8, 4, 4 }, 5, { 0, 1, 2 }, 3, { 3 }, 1 },
     { "q4k_row", { 8, 8, 4, 4 }, 4, { 0, 1 }, 2 },
     { "q6k_row", { 8, 8, 4, 4 }, 4, { 0, 1 }, 2 },
     { "attention_decode_gqa", { 8, 8, 8, 8, 4, 4, 4, 4, 4, 4 }, 10,
       { 0, 1, 2, 3 }, 4 },
     { "attention_decode_gqa_sc", { 8, 8, 8, 8, 4, 4, 4, 4, 4, 4, 4 }, 11,
       { 0, 1, 2, 3 }, 4 },
+    { "add_rmsnorm", { 8, 8, 8, 8, 8, 4, 4 }, 7, { 0, 1, 2, 3, 4 }, 5 },
+    { "silu_mul", { 8, 8, 8, 4 }, 4, { 0, 1, 2 }, 3 },
+    { "rope_qk", { 8, 4, 4, 8, 4, 4, 4, 4, 4, 8, 4 }, 11, { 0, 3, 9 }, 3 },
+    { "argmax_f32", { 8, 4, 8 }, 3, { 0, 2 }, 2 },
+    { "q4k_gemv3", { 8, 8, 4, 8, 8, 4, 8, 8, 4, 8, 4 }, 11,
+      { 0, 1, 3, 4, 6, 7, 9 }, 7, { 2, 5, 8 }, 3 },
+    { "q6k_gemv3", { 8, 8, 4, 8, 8, 4, 8, 8, 4, 8, 4 }, 11,
+      { 0, 1, 3, 4, 6, 7, 9 }, 7, { 2, 5, 8 }, 3 },
 };
 
 static char *read_source(const char *path)
@@ -83,6 +93,10 @@ static int build_one(FILE *out, const char *shader_dir,
         pglc_program_free(&program);
         return 0;
     }
+    /* "// q8b_rows_per_group <n>" in the shader: rows one workgroup covers */
+    const char *rpg_tag = strstr(source, "q8b_rows_per_group ");
+    unsigned rows_per_group = rpg_tag ?
+        (unsigned)strtoul(rpg_tag + strlen("q8b_rows_per_group "), NULL, 10) : 0;
     free(source);
     const struct pglc_stage *stage = &program.stage[PGLC_STAGE_COMPUTE];
     uint32_t blob_bytes = pglc_program_serialize(&program, NULL, NULL, NULL, 0);
@@ -136,6 +150,13 @@ static int build_one(FILE *out, const char *shader_dir,
     rec->param_total = (param_offset + 3u) & ~3u;
     for (unsigned p = 0; p < spec->pointer_count; p++)
         rec->pointer_ordinals[p] = spec->pointers[p];
+    if (rows_per_group > 0xffffu || (rows_per_group && !spec->row_param_count))
+        ok = 0;
+    if (rows_per_group) {
+        rec->rows_per_group = (uint16_t)rows_per_group;
+        for (unsigned p = 0; p < spec->row_param_count; p++)
+            rec->params[spec->row_params[p]].flags = Q8B_KUDA_PARAM_ROWS;
+    }
     for (unsigned u = 0; u < stage->num_uniform_bindings; u++) {
         const struct pglc_uniform_binding *binding = &stage->uniform_bindings[u];
         if (!strcmp("q8b_null_mask", binding->name)) {
@@ -158,9 +179,12 @@ static int build_one(FILE *out, const char *shader_dir,
     rec->blob_bytes = blob_bytes;
     if (ok && fwrite(blob, 1, blob_bytes, out) == blob_bytes) {
         *offset += blob_bytes;
-        printf("%-24s %6u bytes, %u SSBO, %u uniforms, local %ux%ux%u\n",
+        printf("%-24s %6u bytes, %u SSBO, %u uniforms, local %ux%ux%u",
                spec->name, blob_bytes, ak->num_ssbo, rec->uniform_dwords,
                rec->local_size[0], rec->local_size[1], rec->local_size[2]);
+        if (rec->rows_per_group)
+            printf(", %u rows/group", rec->rows_per_group);
+        printf("\n");
     } else {
         fprintf(stderr, "%s: incompatible kernel reflection or output failure\n", path);
         ok = 0;
