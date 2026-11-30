@@ -1,0 +1,55 @@
+#version 310 es
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer W { uint w[]; };
+layout(std430, binding = 1) writeonly buffer Y { float y[]; };
+uniform int p2;
+uniform int p3;
+uint byte_at(uint off) {
+    return (w[off >> 2] >> ((off & 3u) * 8u)) & 255u;
+}
+float half_at(uint off) {
+    uint h = byte_at(off) | (byte_at(off + 1u) << 8);
+    uint sign = (h & 0x8000u) << 16;
+    uint exp = (h >> 10) & 31u;
+    uint mant = h & 1023u;
+    if (exp == 0u) {
+        if (mant == 0u)
+            return uintBitsToFloat(sign);
+        exp = 113u;
+        while ((mant & 1024u) == 0u) {
+            mant <<= 1;
+            exp--;
+        }
+        return uintBitsToFloat(sign | (exp << 23) | ((mant & 1023u) << 13));
+    }
+    if (exp == 31u)
+        return uintBitsToFloat(sign | 0x7f800000u | (mant << 13));
+    return uintBitsToFloat(sign | ((exp + 112u) << 23) | (mant << 13));
+}
+void scale_min(uint blk, int j, out float s, out float m) {
+    if (j < 4) {
+        s = float(byte_at(blk + 4u + uint(j)) & 63u);
+        m = float(byte_at(blk + 8u + uint(j)) & 63u);
+    } else {
+        uint sj4 = byte_at(blk + 8u + uint(j));
+        s = float((sj4 & 15u) | ((byte_at(blk + uint(j)) >> 6) << 4));
+        m = float((sj4 >> 4) | ((byte_at(blk + 4u + uint(j)) >> 6) << 4));
+    }
+}
+void main() {
+    int b = int(gl_GlobalInvocationID.x);
+    int nb = p3 / 256;
+    if (b >= nb)
+        return;
+    uint blk = (uint(p2) * uint(nb) + uint(b)) * 144u;
+    float d = half_at(blk), dmin = half_at(blk + 2u);
+    for (int k = 0; k < 256; k++) {
+        int j = k / 32;
+        int l = k - j * 32;
+        float s, m;
+        scale_min(blk, j, s, m);
+        uint q = byte_at(blk + 16u + uint((j / 2) * 32 + l));
+        int v = (j & 1) != 0 ? int(q >> 4) : int(q & 15u);
+        y[b * 256 + k] = d * s * float(v) - dmin * m;
+    }
+}

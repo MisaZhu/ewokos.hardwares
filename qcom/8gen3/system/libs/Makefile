@@ -11,7 +11,7 @@ all: basic_libs
 # adrenonpu builds after adreno: it shares the machine PAS/FastRPC headers
 # (qcom8gen3_gpu_pas.h) and the ewoksys dma/vfs headers, and produces libadrenonpu.a
 # (the QNN C API + HTP/cDSP dispatch + CPU reference executor).
-basic_libs: adreno bsp adrenonpu
+basic_libs: adreno bsp adrenonpu kuda
 
 adreno:
 	@$(MAKE) -C adreno
@@ -22,9 +22,13 @@ bsp: adreno
 adrenonpu: adreno
 	@$(MAKE) -C adrenonpu
 
+kuda: adreno
+	@$(MAKE) -C kuda
+
 clean:
 	@$(MAKE) -C bsp clean
 	@$(MAKE) -C adreno clean
 	@$(MAKE) -C adrenonpu clean
+	@$(MAKE) -C kuda clean
 
-.PHONY: all basic_libs bsp adreno adrenonpu clean
+.PHONY: all basic_libs bsp adreno adrenonpu kuda clean

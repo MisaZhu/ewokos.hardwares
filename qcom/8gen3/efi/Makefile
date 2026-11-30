@@ -27,6 +27,13 @@ INITRAMFS_IMAGE = initramfs-wifi.img
 INITRAMFS_MB ?= 24
 SELF_ROOT = 1
 else
+KUDA_TEST ?= 0
+ifeq ($(KUDA_TEST),1)
+RAMFS_STAGING = build/initramfs-kuda
+INITRAMFS_IMAGE = initramfs-kuda.img
+INITRAMFS_MB ?= 24
+SELF_ROOT = 1
+else
 # Bootstrap-only image: just the drivers needed to find and read the rootfs
 # plus a serial rescue console.
 RAMFS_STAGING = build/initramfs
@@ -40,6 +47,7 @@ INITRAMFS_MB ?= 16
 # persistent rootfs and switchroots to it.
 SELF_ROOT ?= 0
 endif
+endif
 
 KERNEL_IMAGE = kernel.bin
 
@@ -49,7 +57,8 @@ NORMAL_RAMFS_SOURCE = ../system/etc/xwin/init.ramfs.rd
 # rescue console after this profile returns, so uartd/sessiond/session are
 # started exactly once.
 WIFI_RAMFS_SOURCE = wifi.ramfs.rd
-INIT_RAMFS_SOURCE = $(if $(filter 1,$(WIFI_TEST)),$(WIFI_RAMFS_SOURCE),$(NORMAL_RAMFS_SOURCE))
+KUDA_RAMFS_SOURCE = kuda.ramfs.rd
+INIT_RAMFS_SOURCE = $(if $(filter 1,$(WIFI_TEST)),$(WIFI_RAMFS_SOURCE),$(if $(filter 1,$(KUDA_TEST)),$(KUDA_RAMFS_SOURCE),$(NORMAL_RAMFS_SOURCE)))
 # No /etc/init.rd is packed: the boot RAMFS profile is bootstrap-only and
 # init starts the serial rescue console directly when the rootfs cannot be
 # mounted (see init.c rescue_shell).
@@ -72,6 +81,21 @@ SYSTEM_FILES = \
 	$(SYSTEM_ROOT)/drivers/timerd \
 	$(SYSTEM_ROOT)/drivers/piped $(SYSTEM_ROOT)/drivers/ramfsd \
 	$(SYSTEM_ROOT)/drivers/nulld
+
+ifeq ($(KUDA_TEST),1)
+SYSTEM_FILES += \
+	$(SYSTEM_ROOT)/drivers/8gen3/g2dd \
+	$(SYSTEM_ROOT)/drivers/netd \
+	$(SYSTEM_ROOT)/drivers/nfsfsd \
+	$(SYSTEM_ROOT)/bin/devcmd \
+	$(SYSTEM_ROOT)/bin/sleep \
+	$(SYSTEM_ROOT)/bin/kuda_vec_add \
+	$(SYSTEM_ROOT)/bin/llm \
+	$(SYSTEM_ROOT)/lib/kuda/ops.q8b \
+	../firmware/adreno/a660_gmu.bin \
+	../firmware/adreno/a660_sqe.fw \
+	../firmware/adreno/sc8280xp/LENOVO/21BX/qcdxkmsuc8280.mbn
+endif
 
 WIFI_FIRMWARE = ../firmware/ath11k/WCN6855/hw2.1
 # QCNFA765 (17cb:0108 / 105b:e130) always selects the nfa765 AMSS/M3 payload;
@@ -125,7 +149,7 @@ endif
 
 LOADER_LDFLAGS = -T linker.ld -e efi_main
 
-.PHONY: all efi kernel initramfs wifi clean FORCE
+.PHONY: all efi kernel initramfs wifi kuda clean FORCE
 
 all: $(LOADER_EFI) $(KERNEL_IMAGE) $(INITRAMFS_IMAGE)
 
@@ -137,6 +161,9 @@ initramfs: $(INITRAMFS_IMAGE)
 # the production initramfs.img; deploy it as INITRAMFS.IMG only when testing.
 wifi:
 	@$(MAKE) WIFI_TEST=1 initramfs
+
+kuda:
+	@$(MAKE) KUDA_TEST=1 initramfs
 
 $(KERNEL_IMAGE): FORCE
 	@if [ ! -f "$(KERNEL_INPUT)" ]; then \
@@ -191,6 +218,19 @@ endif
 	@cp -p "$(SYSTEM_ROOT)/drivers/timerd" \
 		"$(SYSTEM_ROOT)/drivers/piped" "$(SYSTEM_ROOT)/drivers/ramfsd" \
 		"$(SYSTEM_ROOT)/drivers/nulld" "$(RAMFS_STAGING)/drivers/"
+ifeq ($(KUDA_TEST),1)
+	@mkdir -p "$(RAMFS_STAGING)/lib/kuda" "$(RAMFS_STAGING)/etc/firmware/adreno"
+	@cp -p "$(SYSTEM_ROOT)/drivers/8gen3/g2dd" "$(RAMFS_STAGING)/drivers/8gen3/"
+	@cp -p "$(SYSTEM_ROOT)/drivers/netd" "$(SYSTEM_ROOT)/drivers/nfsfsd" \
+		"$(RAMFS_STAGING)/drivers/"
+	@cp -p "$(SYSTEM_ROOT)/bin/devcmd" "$(SYSTEM_ROOT)/bin/sleep" \
+		"$(SYSTEM_ROOT)/bin/kuda_vec_add" "$(SYSTEM_ROOT)/bin/llm" \
+		"$(RAMFS_STAGING)/bin/"
+	@cp -p "$(SYSTEM_ROOT)/lib/kuda/ops.q8b" "$(RAMFS_STAGING)/lib/kuda/"
+	@cp -p ../firmware/adreno/a660_gmu.bin ../firmware/adreno/a660_sqe.fw \
+		../firmware/adreno/sc8280xp/LENOVO/21BX/qcdxkmsuc8280.mbn \
+		"$(RAMFS_STAGING)/etc/firmware/adreno/"
+endif
 ifeq ($(WIFI_TEST),1)
 	@mkdir -p "$(RAMFS_STAGING)/etc/wlan" \
 		"$(RAMFS_STAGING)/etc/firmware/ath11k/WCN6855/hw2.1/nfa765"

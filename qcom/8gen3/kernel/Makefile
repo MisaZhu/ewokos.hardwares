@@ -22,7 +22,8 @@ else
 # DRAM span (16GB board: two banks + a 16GB hole = 32GB span) with headroom,
 # so the generic kmalloc-window guard never trims real DRAM. The actual
 # allocable top is derived from the UEFI memory map at boot.
-ARCH_CFLAGS = -Wa,-march=armv8-a -DMAX_USABLE_MEM_SIZE='(64ull*GB)'
+ARCH_CFLAGS = -Wa,-march=armv8-a -DMAX_USABLE_MEM_SIZE='(64ull*GB)' \
+	-DDMA_SHM_RANGE_DEFAULT='(2ull*GB)'
 endif
 QEMU_FLAGS = -M $(QEMU_MACHINE) -serial null -serial mon:stdio
 

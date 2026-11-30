@@ -1,0 +1,32 @@
+#version 310 es
+layout(local_size_x = 32) in;
+layout(std430, binding = 0) readonly buffer X { float x[]; };
+layout(std430, binding = 1) readonly buffer Gamma { float gamma[]; };
+layout(std430, binding = 2) writeonly buffer Y { float y[]; };
+uniform int p3;
+uniform int p4;
+uniform float p5;
+shared float red[32];
+void main() {
+    int row = int(gl_WorkGroupID.x);
+    if (row >= p3)
+        return;
+    uint lane = gl_LocalInvocationID.x;
+    float ss = 0.0;
+    for (int j = int(lane); j < p4; j += 32) {
+        float v = x[row * p4 + j];
+        ss += v * v;
+    }
+    red[lane] = ss;
+    barrier();
+    if (lane == 0u) {
+        float sum = 0.0;
+        for (int i = 0; i < 32; i++)
+            sum += red[i];
+        red[0] = inversesqrt(sum / float(p4) + p5);
+    }
+    barrier();
+    float inv = red[0];
+    for (int j = int(lane); j < p4; j += 32)
+        y[row * p4 + j] = gamma[j] * x[row * p4 + j] * inv;
+}

@@ -1,0 +1,41 @@
+#version 310 es
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer Q { float q[]; };
+layout(std430, binding = 1) readonly buffer K { float k[]; };
+layout(std430, binding = 2) readonly buffer V { float v[]; };
+layout(std430, binding = 3) writeonly buffer Out { float outv[]; };
+uniform int p4;
+uniform int p5;
+uniform int p6;
+uniform int p7;
+uniform int p8;
+uniform float p9;
+uniform float p10;
+float score(int h, int pos) {
+    int kvh = h * p5 / p4;
+    int qb = h * p6;
+    int kb = (pos * p5 + kvh) * p6;
+    float s = 0.0;
+    for (int d = 0; d < p6; d++)
+        s += k[kb + d] * q[qb + d];
+    s *= p9;
+    return p10 > 0.0 ? p10 * tanh(s / p10) : s;
+}
+void main() {
+    int h = int(gl_WorkGroupID.x);
+    if (gl_LocalInvocationID.x != 0u || h >= p4)
+        return;
+    float m = -3.402823466e38;
+    for (int pos = 0; pos < p7; pos++)
+        m = max(m, score(h, pos));
+    float sum = 0.0;
+    for (int pos = 0; pos < p7; pos++)
+        sum += exp(score(h, pos) - m);
+    int kvh = h * p5 / p4;
+    for (int d = 0; d < p6; d++) {
+        float acc = 0.0;
+        for (int pos = 0; pos < p7; pos++)
+            acc += exp(score(h, pos) - m) * v[(pos * p5 + kvh) * p6 + d];
+        outv[h * p6 + d] = acc / sum;
+    }
+}

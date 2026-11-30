@@ -13,6 +13,7 @@ enum {
 	QCOM8GEN3_PCIE_CMD_GET_COUNT  = 0x50430001,
 	QCOM8GEN3_PCIE_CMD_GET_DEVICE = 0x50430002,
 	QCOM8GEN3_PCIE_CMD_PREPARE_WLAN_DMA = 0x50430003,
+	QCOM8GEN3_PCIE_CMD_ENABLE_ETH = 0x50430004,
 };
 
 /* Controllers named by the SC8280XP QCOM8GEN3 board DTS.  PCIe2A is the TW220
@@ -120,6 +121,7 @@ int qcom8gen3_pcie_read_vpd(const qcom8gen3_pcie_device_t *device, unsigned offs
 /* Read-only client helpers for the independent pcied service. */
 int qcom8gen3_pcie_service_get_count(void);
 int qcom8gen3_pcie_service_get_device(unsigned index, qcom8gen3_pcie_device_t *out);
+int qcom8gen3_pcie_service_enable_eth(void);
 
 /* WCN6855 SOC reset clears PCI command/MSI. The bus owner restores only
  * this function's DMA enable and a service-owned polling MSI sink. */

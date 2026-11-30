@@ -20,6 +20,40 @@
 static qcom8gen3_pcie_device_t devices[PCIE_MAX_DEVICES];
 static int device_count;
 static ewokos_addr_t wlan_msi_sink;
+static int eth_tried;
+static int eth_status = -1;
+
+static int enable_eth(void) {
+	if (eth_tried)
+		return eth_status;
+	eth_tried = 1;
+	klog("qcom8gen3 pcied: on-demand PCIe3A Ethernet power-on\n");
+	if (qcom8gen3_pcie_power_on(QCOM8GEN3_PCIE3A, 3) != 0) {
+		klog("qcom8gen3 pcied: PCIe3A power-on failed\n");
+		return eth_status;
+	}
+	int n = qcom8gen3_pcie_probe(QCOM8GEN3_PCIE3A, devices + device_count,
+			PCIE_MAX_DEVICES - (size_t)device_count,
+			QCOM8GEN3_PCIE_ENABLE_MEMORY | QCOM8GEN3_PCIE_ENABLE_MASTER |
+			QCOM8GEN3_PCIE_DISABLE_ASPM | QCOM8GEN3_PCIE_ASSIGN_RESOURCES);
+	if (n <= 0) {
+		klog("qcom8gen3 pcied: PCIe3A probe failed=%d\n", n);
+		return eth_status;
+	}
+	int found = 0;
+	for (int i = device_count; i < device_count + n; i++) {
+		qcom8gen3_pcie_device_t *d = &devices[i];
+		klog("qcom8gen3 pcied: eth fn[%d] %02x:%02x.%u %04x:%04x class=%06x\n",
+				i, d->bus, d->device, d->function,
+				d->vendor_id, d->device_id, d->class_code);
+		if (d->vendor_id == 0x1179 && d->device_id == 0x0220)
+			found++;
+	}
+	device_count += n;
+	eth_status = found ? 0 : -1;
+	klog("qcom8gen3 pcied: PCIe3A probe appended=%d ethernet_pf=%d\n", n, found);
+	return eth_status;
+}
 
 static int vpd_hex(char c) {
     if (c >= '0' && c <= '9') return c - '0';
@@ -118,6 +152,9 @@ static int pcie_dcntl(vdevice_t *dev, int from_pid, int cmd,
     (void)dev;
     (void)from_pid;
     (void)p;
+
+    if (cmd == QCOM8GEN3_PCIE_CMD_ENABLE_ETH)
+        return enable_eth();
 
     if (cmd == QCOM8GEN3_PCIE_CMD_PREPARE_WLAN_DMA) {
         for (int i = 0; i < device_count; i++) {

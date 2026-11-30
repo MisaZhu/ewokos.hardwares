@@ -1,0 +1,65 @@
+#version 310 es
+layout(local_size_x = 32) in;
+layout(std430, binding = 0) readonly buffer W { uint w[]; };
+layout(std430, binding = 1) readonly buffer X { float x[]; };
+layout(std430, binding = 2) writeonly buffer Y { float y[]; };
+uniform int p3;
+uniform int p4;
+shared float red[32];
+uint byte_at(uint off) {
+    return (w[off >> 2] >> ((off & 3u) * 8u)) & 255u;
+}
+float half_at(uint off) {
+    uint h = byte_at(off) | (byte_at(off + 1u) << 8);
+    uint sign = (h & 0x8000u) << 16;
+    uint exp = (h >> 10) & 31u;
+    uint mant = h & 1023u;
+    if (exp == 0u) {
+        if (mant == 0u)
+            return uintBitsToFloat(sign);
+        exp = 113u;
+        while ((mant & 1024u) == 0u) {
+            mant <<= 1;
+            exp--;
+        }
+        return uintBitsToFloat(sign | (exp << 23) | ((mant & 1023u) << 13));
+    }
+    if (exp == 31u)
+        return uintBitsToFloat(sign | 0x7f800000u | (mant << 13));
+    return uintBitsToFloat(sign | ((exp + 112u) << 23) | (mant << 13));
+}
+int scale_at(uint blk, int i) {
+    return (int(byte_at(blk + 192u + uint(i))) << 24) >> 24;
+}
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    int nb = p4 / 256;
+    for (int row = int(gl_WorkGroupID.x); row < p3; row += int(gl_NumWorkGroups.x)) {
+        float acc = 0.0;
+        for (int b = 0; b < nb; b++) {
+            uint blk = (uint(row) * uint(nb) + uint(b)) * 210u;
+            float d = half_at(blk + 208u);
+            for (int k = int(lane); k < 256; k += 32) {
+                int n = (k / 128) * 128;
+                int r = k - n;
+                int slot = r / 32;
+                int l = r - slot * 32;
+                uint qb = byte_at(blk + uint(n / 2 + l + (slot & 1) * 32));
+                uint hb = byte_at(blk + uint(128 + n / 4 + l));
+                int v = (slot >= 2) ? int(qb >> 4) : int(qb & 15u);
+                v |= int((hb >> uint(2 * slot)) & 3u) << 4;
+                int sc = scale_at(blk, n / 16 + 2 * slot + l / 16);
+                acc += d * float(sc) * float(v - 32) * x[b * 256 + k];
+            }
+        }
+        red[lane] = acc;
+        barrier();
+        if (lane == 0u) {
+            float sum = 0.0;
+            for (int i = 0; i < 32; i++)
+                sum += red[i];
+            y[row] = sum;
+        }
+        barrier();
+    }
+}

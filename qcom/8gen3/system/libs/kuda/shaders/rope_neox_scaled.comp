@@ -1,0 +1,25 @@
+#version 310 es
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) buffer X { float x[]; };
+layout(std430, binding = 1) readonly buffer FF { float ff[]; };
+uniform int p1;
+uniform int p2;
+uniform int p3;
+uniform int p4;
+uniform float p5;
+void main() {
+    int idx = int(gl_GlobalInvocationID.x);
+    int half_dim = p2 / 2;
+    if (idx >= p1 * half_dim)
+        return;
+    int row = idx / half_dim;
+    int j = idx - row * half_dim;
+    int pos = p4 + row / p3;
+    float freq = pow(p5, -float(2 * j) / float(p2)) / ff[j];
+    float ang = float(pos) * freq;
+    float c = cos(ang), s = sin(ang);
+    int base = row * p2;
+    float x0 = x[base + j], x1 = x[base + j + half_dim];
+    x[base + j] = x0 * c - x1 * s;
+    x[base + j + half_dim] = x0 * s + x1 * c;
+}

@@ -1,0 +1,548 @@
+#include "internal.h"
+#include "q8b_kuda_image.h"
+#include <adreno/adreno_prog.h>
+#include <g2dclient/g2dclient.h>
+#include <ewoksys/klog.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#define Q8B_TOTAL_MEM ((uint64_t)8 << 30)
+#define Q8B_UNIFORM_BYTES 256u
+#define Q8B_POOL_BYTES (64u * 1024u * 1024u)
+#define Q8B_POOL_MIN_ALLOC (1024u * 1024u)
+#define Q8B_POOL_ALIGN 256u
+
+struct q8b_pool {
+    struct q8b_pool *next;
+    int shm_id;
+    uint32_t *va;
+    ewokos_addr_t phy;
+    size_t size;
+    size_t used;
+};
+
+struct q8b_alloc {
+    struct q8b_alloc *next;
+    struct q8b_pool *pool;
+    int shm_id;
+    uint32_t *va;
+    ewokos_addr_t phy;
+    size_t size;
+};
+
+struct q8b_ctx {
+    struct q8b_alloc *allocs;
+    struct q8b_pool *pools;
+    size_t used;
+    int uniform_shm;
+    uint32_t *uniform;
+    ewokos_addr_t uniform_phy;
+};
+
+CUresult q8b_module_parse(CUmodule mod, const void *image, size_t size_hint,
+                          int upload);
+
+static size_t total_mem(void)
+{
+    return Q8B_TOTAL_MEM > SIZE_MAX ? SIZE_MAX : (size_t)Q8B_TOTAL_MEM;
+}
+
+static int q8b_probe(void)
+{
+    const char *enable = getenv("ADRENO_ENABLE");
+    if (!enable) {
+        klog("kuda: ADRENO_ENABLE is not set\n");
+        return 0;
+    }
+    uint32_t version = 0;
+    int rc = g2d_get_version(&version);
+    klog("kuda: g2d probe rc=%d version=%u\n", rc, version);
+    return rc == G2D_OK && version == 690 ? 1 : 0;
+}
+
+static CUresult q8b_device_name(CUdevice dev, char *name, int len)
+{
+    (void)dev;
+    strncpy(name, "Adreno 690 (QCOM8GEN3)", (size_t)len - 1);
+    name[len - 1] = '\0';
+    return KUDA_SUCCESS;
+}
+
+static CUresult q8b_device_attr(CUdevice dev, CUdevice_attribute attrib, int *pi)
+{
+    (void)dev;
+    switch (attrib) {
+    case KU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK:
+    case KU_DEVICE_ATTRIBUTE_MAX_BLOCK_DIM_X:
+        *pi = 1024;
+        break;
+    case KU_DEVICE_ATTRIBUTE_MAX_BLOCK_DIM_Y:
+    case KU_DEVICE_ATTRIBUTE_MAX_BLOCK_DIM_Z:
+        *pi = 256;
+        break;
+    case KU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_X:
+        *pi = 0x7fffffff;
+        break;
+    case KU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_Y:
+    case KU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_Z:
+        *pi = 65535;
+        break;
+    case KU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK:
+    case KU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN:
+    case KU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_MULTIPROCESSOR:
+        *pi = 32768;
+        break;
+    case KU_DEVICE_ATTRIBUTE_TOTAL_CONSTANT_MEMORY:
+        *pi = 65536;
+        break;
+    case KU_DEVICE_ATTRIBUTE_WARP_SIZE:
+        *pi = 64;
+        break;
+    case KU_DEVICE_ATTRIBUTE_MAX_REGISTERS_PER_BLOCK:
+    case KU_DEVICE_ATTRIBUTE_MAX_REGISTERS_PER_MULTIPROCESSOR:
+        *pi = 65536;
+        break;
+    case KU_DEVICE_ATTRIBUTE_CLOCK_RATE: {
+        uint32_t hz = 0;
+        if (g2d_get_clock(&hz) != G2D_OK)
+            return KUDA_ERROR_NOT_SUPPORTED;
+        *pi = (int)(hz / 1000u);
+        break;
+    }
+    case KU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT:
+        *pi = 8;
+        break;
+    case KU_DEVICE_ATTRIBUTE_INTEGRATED:
+    case KU_DEVICE_ATTRIBUTE_UNIFIED_ADDRESSING:
+        *pi = 1;
+        break;
+    case KU_DEVICE_ATTRIBUTE_CAN_MAP_HOST_MEMORY:
+    case KU_DEVICE_ATTRIBUTE_CONCURRENT_KERNELS:
+    case KU_DEVICE_ATTRIBUTE_ASYNC_ENGINE_COUNT:
+    case KU_DEVICE_ATTRIBUTE_COOPERATIVE_LAUNCH:
+    case KU_DEVICE_ATTRIBUTE_RESERVED_SHARED_MEMORY_PER_BLOCK:
+        *pi = 0;
+        break;
+    case KU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_MULTIPROCESSOR:
+        *pi = 4096;
+        break;
+    case KU_DEVICE_ATTRIBUTE_MAX_BLOCKS_PER_MULTIPROCESSOR:
+        *pi = 32;
+        break;
+    case KU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR:
+        *pi = 6;
+        break;
+    case KU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR:
+        *pi = 0;
+        break;
+    default:
+        return KUDA_ERROR_INVALID_VALUE;
+    }
+    return KUDA_SUCCESS;
+}
+
+CUresult kuda_sim_device_attr(CUdevice_attribute attrib, int *pi)
+{
+    return q8b_device_attr(0, attrib, pi);
+}
+
+static CUresult q8b_device_total_mem(CUdevice dev, size_t *bytes)
+{
+    (void)dev;
+    *bytes = total_mem();
+    return KUDA_SUCCESS;
+}
+
+static CUresult q8b_ctx_create(CUcontext ctx)
+{
+    struct q8b_ctx *qc = (struct q8b_ctx *)calloc(1, sizeof(*qc));
+    if (!qc)
+        return KUDA_ERROR_OUT_OF_MEMORY;
+    qc->uniform_shm = -1;
+    if (g2d_shm_alloc_phy(Q8B_UNIFORM_BYTES, &qc->uniform_shm,
+                          &qc->uniform, &qc->uniform_phy) != 0) {
+        free(qc);
+        return KUDA_ERROR_OUT_OF_MEMORY;
+    }
+    ctx->be_priv = qc;
+    return KUDA_SUCCESS;
+}
+
+static void free_alloc(struct q8b_alloc *a)
+{
+    if (!a->pool)
+        g2d_shm_free(a->va);
+    free(a);
+}
+
+static CUresult q8b_ctx_destroy(CUcontext ctx)
+{
+    struct q8b_ctx *qc = (struct q8b_ctx *)ctx->be_priv;
+    while (qc->allocs) {
+        struct q8b_alloc *a = qc->allocs;
+        qc->allocs = a->next;
+        free_alloc(a);
+    }
+    if (qc->uniform)
+        g2d_shm_free(qc->uniform);
+    while (qc->pools) {
+        struct q8b_pool *pool = qc->pools;
+        qc->pools = pool->next;
+        g2d_shm_free(pool->va);
+        free(pool);
+    }
+    free(qc);
+    ctx->be_priv = NULL;
+    return KUDA_SUCCESS;
+}
+
+static CUresult q8b_nop_ctx(CUcontext ctx)
+{
+    (void)ctx;
+    return KUDA_SUCCESS;
+}
+
+static CUresult q8b_module_load_image(CUmodule mod, const void *image,
+                                      size_t size_hint)
+{
+    return q8b_module_parse(mod, image, size_hint, 1);
+}
+
+static CUresult q8b_module_load(CUmodule mod)
+{
+    (void)mod;
+    return KUDA_SUCCESS;
+}
+
+static CUresult q8b_module_unload(CUmodule mod)
+{
+    struct q8b_module_state {
+        uint32_t count;
+        int handles[];
+    } *state = (void *)mod->be_priv;
+    if (state) {
+        for (uint32_t i = 0; i < state->count; i++) {
+            if (state->handles[i] >= 0) {
+                g2d_cl_program_free_req_t req = { state->handles[i] };
+                g2d_cl_program_free(&req);
+            }
+        }
+        free(state);
+        mod->be_priv = NULL;
+    }
+    return KUDA_SUCCESS;
+}
+
+static CUresult q8b_mem_alloc(CUcontext ctx, CUdeviceptr *dptr, size_t bytes)
+{
+    struct q8b_ctx *qc = (struct q8b_ctx *)ctx->be_priv;
+    if (bytes > UINT32_MAX || bytes > total_mem() - qc->used)
+        return KUDA_ERROR_OUT_OF_MEMORY;
+    struct q8b_alloc *a = (struct q8b_alloc *)calloc(1, sizeof(*a));
+    if (!a)
+        return KUDA_ERROR_OUT_OF_MEMORY;
+    a->shm_id = -1;
+    a->size = bytes;
+    if (qc->pools || bytes >= Q8B_POOL_MIN_ALLOC) {
+        size_t aligned = (bytes + Q8B_POOL_ALIGN - 1) & ~(Q8B_POOL_ALIGN - 1);
+        struct q8b_pool *pool = qc->pools;
+        while (pool && aligned > pool->size - pool->used)
+            pool = pool->next;
+        if (!pool) {
+            size_t pool_size = aligned > Q8B_POOL_BYTES ? aligned : Q8B_POOL_BYTES;
+            pool = (struct q8b_pool *)calloc(1, sizeof(*pool));
+            if (!pool) {
+                free(a);
+                return KUDA_ERROR_OUT_OF_MEMORY;
+            }
+            pool->shm_id = -1;
+            if (g2d_shm_alloc_phy((uint32_t)pool_size, &pool->shm_id,
+                                  &pool->va, &pool->phy) != 0) {
+                klog("kuda: %zu-byte pool alloc failed for bytes=%zu used=%llu\n",
+                     pool_size, bytes, (unsigned long long)qc->used);
+                free(pool);
+                free(a);
+                return KUDA_ERROR_OUT_OF_MEMORY;
+            }
+            pool->size = pool_size;
+            pool->next = qc->pools;
+            qc->pools = pool;
+        }
+        a->pool = pool;
+        a->shm_id = pool->shm_id;
+        a->va = (uint32_t *)((uint8_t *)pool->va + pool->used);
+        a->phy = pool->phy + pool->used;
+        pool->used += aligned;
+    } else if (g2d_shm_alloc_phy((uint32_t)bytes, &a->shm_id, &a->va, &a->phy) != 0) {
+        klog("kuda: shm alloc failed bytes=%zu used=%llu\n",
+             bytes, (unsigned long long)qc->used);
+        free(a);
+        return KUDA_ERROR_OUT_OF_MEMORY;
+    }
+    a->next = qc->allocs;
+    qc->allocs = a;
+    qc->used += bytes;
+    *dptr = (CUdeviceptr)(uintptr_t)a->va;
+    return KUDA_SUCCESS;
+}
+
+static struct q8b_alloc *find_range(CUcontext ctx, CUdeviceptr ptr, size_t bytes,
+                                    size_t *offset)
+{
+    struct q8b_ctx *qc = (struct q8b_ctx *)ctx->be_priv;
+    for (struct q8b_alloc *a = qc->allocs; a; a = a->next) {
+        uintptr_t base = (uintptr_t)a->va;
+        if (ptr >= base && ptr - base <= a->size &&
+            bytes <= a->size - (size_t)(ptr - base)) {
+            *offset = (size_t)(ptr - base);
+            return a;
+        }
+    }
+    return NULL;
+}
+
+static CUresult q8b_mem_free(CUcontext ctx, CUdeviceptr dptr)
+{
+    struct q8b_ctx *qc = (struct q8b_ctx *)ctx->be_priv;
+    for (struct q8b_alloc **pp = &qc->allocs; *pp; pp = &(*pp)->next) {
+        struct q8b_alloc *a = *pp;
+        if ((CUdeviceptr)(uintptr_t)a->va == dptr) {
+            *pp = a->next;
+            qc->used -= a->size;
+            free_alloc(a);
+            return KUDA_SUCCESS;
+        }
+    }
+    return KUDA_ERROR_INVALID_VALUE;
+}
+
+static CUresult q8b_mem_info(CUcontext ctx, size_t *free_bytes, size_t *total)
+{
+    struct q8b_ctx *qc = (struct q8b_ctx *)ctx->be_priv;
+    *total = total_mem();
+    *free_bytes = *total - qc->used;
+    return KUDA_SUCCESS;
+}
+
+static CUresult q8b_memcpy_h2d(CUcontext ctx, CUdeviceptr dst, const void *src,
+                               size_t bytes)
+{
+    size_t off;
+    if (!find_range(ctx, dst, bytes, &off))
+        return KUDA_ERROR_INVALID_VALUE;
+    memcpy((void *)(uintptr_t)dst, src, bytes);
+    (void)off;
+    return KUDA_SUCCESS;
+}
+
+static CUresult q8b_memcpy_d2h(CUcontext ctx, void *dst, CUdeviceptr src,
+                               size_t bytes)
+{
+    size_t off;
+    if (!find_range(ctx, src, bytes, &off))
+        return KUDA_ERROR_INVALID_VALUE;
+    memcpy(dst, (const void *)(uintptr_t)src, bytes);
+    (void)off;
+    return KUDA_SUCCESS;
+}
+
+static CUresult q8b_memcpy_d2d(CUcontext ctx, CUdeviceptr dst, CUdeviceptr src,
+                               size_t bytes)
+{
+    size_t dst_off, src_off;
+    if (!find_range(ctx, dst, bytes, &dst_off) ||
+        !find_range(ctx, src, bytes, &src_off))
+        return KUDA_ERROR_INVALID_VALUE;
+    memmove((void *)(uintptr_t)dst, (const void *)(uintptr_t)src, bytes);
+    return KUDA_SUCCESS;
+}
+
+static CUresult q8b_memset_d8(CUcontext ctx, CUdeviceptr dst, unsigned char v,
+                              size_t bytes)
+{
+    size_t off;
+    if (!find_range(ctx, dst, bytes, &off))
+        return KUDA_ERROR_INVALID_VALUE;
+    memset((void *)(uintptr_t)dst, v, bytes);
+    return KUDA_SUCCESS;
+}
+
+static CUresult q8b_memset_d32(CUcontext ctx, CUdeviceptr dst, unsigned int v,
+                               size_t count)
+{
+    size_t off;
+    if ((dst & 3u) || count > SIZE_MAX / 4u ||
+        !find_range(ctx, dst, count * 4u, &off))
+        return KUDA_ERROR_INVALID_VALUE;
+    uint32_t *p = (uint32_t *)(uintptr_t)dst;
+    for (size_t i = 0; i < count; i++)
+        p[i] = v;
+    return KUDA_SUCCESS;
+}
+
+static uint32_t read32(const void *base, uint32_t off)
+{
+    uint32_t v;
+    memcpy(&v, (const uint8_t *)base + off, 4);
+    return v;
+}
+
+static CUresult q8b_launch(CUcontext ctx, CUfunction f,
+                           const struct kuda_launch_cfg *cfg)
+{
+    struct q8b_ctx *qc = (struct q8b_ctx *)ctx->be_priv;
+    if (f->be_id < 0)
+        f->be_id = (int)(f->kernel - f->mod->kernels);
+    unsigned index = (unsigned)f->be_id;
+    if (index >= (unsigned)f->mod->nkernels)
+        return KUDA_ERROR_INVALID_HANDLE;
+    const uint8_t *records = f->mod->image_copy + sizeof(struct q8b_kuda_header);
+    const struct q8b_kuda_record *rec =
+        (const struct q8b_kuda_record *)(records + index * sizeof(*rec));
+    const struct {
+        uint32_t count;
+        int handles[];
+    } *state = (const void *)f->mod->be_priv;
+    if (!state || state->handles[index] < 0 || cfg->smem > rec->shared_size)
+        return KUDA_ERROR_NOT_SUPPORTED;
+
+    g2d_cl_dispatch_req_t req;
+    uint32_t local = rec->local_size[0] * rec->local_size[1] * rec->local_size[2];
+    uint64_t gx = (uint64_t)cfg->grid[0] * cfg->block[0];
+    uint64_t gy = (uint64_t)cfg->grid[1] * cfg->block[1];
+    uint64_t gz = (uint64_t)cfg->grid[2] * cfg->block[2];
+    uint32_t groups[3] = {
+        (uint32_t)((gx + rec->local_size[0] - 1) / rec->local_size[0]),
+        (uint32_t)((gy + rec->local_size[1] - 1) / rec->local_size[1]),
+        (uint32_t)((gz + rec->local_size[2] - 1) / rec->local_size[2])
+    };
+    if (gx > UINT32_MAX || gy > UINT32_MAX || gz > UINT32_MAX)
+        return KUDA_ERROR_LAUNCH_OUT_OF_RESOURCES;
+    g2d_cl_dispatch_req_init(&req, state->handles[index], groups[0], groups[1],
+                             groups[2], local);
+    req.num_args = rec->pointer_count;
+    uint32_t null_mask = 0;
+    for (unsigned i = 0; i < rec->pointer_count; i++) {
+        unsigned ordinal = rec->pointer_ordinals[i];
+        uint64_t ptr;
+        memcpy(&ptr, (const uint8_t *)cfg->params + rec->params[ordinal].offset, 8);
+        if (!ptr) {
+            if (!rec->null_mask_present)
+                return KUDA_ERROR_INVALID_VALUE;
+            null_mask |= 1u << i;
+            req.args[i] = g2d_canvas(qc->uniform_shm, Q8B_UNIFORM_BYTES,
+                                     Q8B_UNIFORM_BYTES / 4u, 1);
+            req.args[i].phy = qc->uniform_phy;
+            continue;
+        }
+        size_t off;
+        struct q8b_alloc *a = find_range(ctx, ptr, 1, &off);
+        if (!a || off > UINT32_MAX || a->size - off < 4)
+            return KUDA_ERROR_INVALID_VALUE;
+        uint32_t segment_size = a->pool ? (uint32_t)a->pool->size : (uint32_t)a->size;
+        uint32_t segment_off = (uint32_t)off;
+        if (a->pool)
+            segment_off += (uint32_t)(a->phy - a->pool->phy);
+        req.args[i] = g2d_canvas_shm_subrange(a->shm_id, segment_size,
+                                              segment_off,
+                                              segment_size - segment_off);
+        req.args[i].phy = a->pool ? a->pool->phy : a->phy;
+    }
+    if (rec->uniform_dwords) {
+        if (rec->uniform_dwords * 4u > Q8B_UNIFORM_BYTES)
+            return KUDA_ERROR_LAUNCH_OUT_OF_RESOURCES;
+        memset(qc->uniform, 0, rec->uniform_dwords * 4u);
+        for (unsigned i = 0; i < rec->scalar_count; i++) {
+            unsigned ordinal = rec->scalars[i].ordinal;
+            uint32_t value = read32(cfg->params, rec->params[ordinal].offset);
+            qc->uniform[rec->scalars[i].uniform_dword] = value;
+        }
+        if (rec->null_mask_present)
+            qc->uniform[rec->null_mask_dword] = null_mask;
+        req.num_uniforms = rec->uniform_dwords;
+        req.unif = g2d_canvas(qc->uniform_shm, rec->uniform_dwords * 4u,
+                              rec->uniform_dwords, 1);
+        req.unif.phy = qc->uniform_phy;
+    }
+    int rc = g2d_cl_dispatch(&req);
+    if (rc != G2D_OK) {
+        klog("kuda: launch %s rc=%d groups=%u,%u,%u local=%u args=%u uniforms=%u shared=%u\n",
+             rec->name, rc, groups[0], groups[1], groups[2], local,
+             req.num_args, req.num_uniforms, rec->shared_size);
+        return KUDA_ERROR_LAUNCH_FAILED;
+    }
+    return KUDA_SUCCESS;
+}
+
+static CUresult q8b_stream_nop(CUstream s) { (void)s; return KUDA_SUCCESS; }
+static CUresult q8b_stream_sync(CUcontext c, CUstream s)
+{ (void)c; (void)s; return KUDA_SUCCESS; }
+static CUresult q8b_stream_wait(CUcontext c, CUstream s, CUevent e, unsigned f)
+{ (void)c; (void)s; (void)e; (void)f; return KUDA_SUCCESS; }
+static CUresult q8b_event_create(CUevent e)
+{ e->be_priv = NULL; return KUDA_SUCCESS; }
+static CUresult q8b_event_destroy(CUevent e)
+{ free(e->be_priv); e->be_priv = NULL; return KUDA_SUCCESS; }
+static CUresult q8b_event_record(CUevent e, CUstream s)
+{
+    (void)s;
+    struct timespec *ts = (struct timespec *)e->be_priv;
+    if (!ts) {
+        ts = (struct timespec *)malloc(sizeof(*ts));
+        if (!ts)
+            return KUDA_ERROR_OUT_OF_MEMORY;
+        e->be_priv = ts;
+    }
+    return clock_gettime(CLOCK_MONOTONIC, ts) == 0 ? KUDA_SUCCESS : KUDA_ERROR_UNKNOWN;
+}
+static CUresult q8b_event_nop(CUevent e) { (void)e; return KUDA_SUCCESS; }
+static CUresult q8b_event_elapsed(CUevent start, CUevent end, float *ms)
+{
+    const struct timespec *a = (const struct timespec *)start->be_priv;
+    const struct timespec *b = (const struct timespec *)end->be_priv;
+    if (!a || !b)
+        return KUDA_ERROR_INVALID_HANDLE;
+    *ms = (float)((double)(b->tv_sec - a->tv_sec) * 1e3 +
+                  (double)(b->tv_nsec - a->tv_nsec) * 1e-6);
+    return KUDA_SUCCESS;
+}
+
+static const struct kuda_backend q8b_backend = {
+    .name = "qcom8gen3-adreno",
+    .probe = q8b_probe,
+    .device_name = q8b_device_name,
+    .device_attr = q8b_device_attr,
+    .device_total_mem = q8b_device_total_mem,
+    .ctx_create = q8b_ctx_create,
+    .ctx_destroy = q8b_ctx_destroy,
+    .ctx_sync = q8b_nop_ctx,
+    .module_load_image = q8b_module_load_image,
+    .module_load = q8b_module_load,
+    .module_unload = q8b_module_unload,
+    .mem_alloc = q8b_mem_alloc,
+    .mem_free = q8b_mem_free,
+    .mem_info = q8b_mem_info,
+    .memcpy_h2d = q8b_memcpy_h2d,
+    .memcpy_d2h = q8b_memcpy_d2h,
+    .memcpy_d2d = q8b_memcpy_d2d,
+    .memset_d8 = q8b_memset_d8,
+    .memset_d32 = q8b_memset_d32,
+    .launch = q8b_launch,
+    .stream_create = q8b_stream_nop,
+    .stream_destroy = q8b_stream_nop,
+    .stream_sync = q8b_stream_sync,
+    .stream_query = q8b_stream_sync,
+    .stream_wait_event = q8b_stream_wait,
+    .event_create = q8b_event_create,
+    .event_destroy = q8b_event_destroy,
+    .event_record = q8b_event_record,
+    .event_sync = q8b_event_nop,
+    .event_query = q8b_event_nop,
+    .event_elapsed = q8b_event_elapsed,
+};
+
+const struct kuda_backend *kuda_backend_bsp(void)
+{
+    return &q8b_backend;
+}

@@ -681,8 +681,9 @@ static int program_free_locked(int32_t handle) {
 /* Build a linear R32_UINT a6xx_tex_const (MEMOBJ) buffer view over a     */
 /* GPU buffer, exactly like fdl6_buffer_view_init(PIPE_FORMAT_R32_UINT,  */
 /* TILE6_LINEAR, no ssbo_emulation).  `desc` points at 16 dwords.  The    */
-/* base must be 64-byte aligned so STARTOFFSETTEXELS is 0 (the caller     */
-/* declines an unaligned buffer).  elements = total u32 texels = size/4.  */
+/* The descriptor base is aligned down to 64 bytes and the residual u32
+   offset is represented by STARTOFFSETTEXELS, as in fdl6_buffer_view_init.
+   elements = exposed u32 texels = size/4. */
 /* ------------------------------------------------------------------ */
 static void build_memobj(uint32_t *desc, uint64_t base_iova, uint32_t elements) {
 	uint64_t aligned = base_iova & ~0x3full;
@@ -698,7 +699,7 @@ static void build_memobj(uint32_t *desc, uint64_t base_iova, uint32_t elements) 
 	desc[1] = A6XX_TEX_MEMOBJ_1_WIDTH(elements & 0x7fffu) |
 	          A6XX_TEX_MEMOBJ_1_HEIGHT((elements >> 15) & 0x7fffu);
 	desc[2] = A6XX_TEX_MEMOBJ_2_STRUCTSIZETEXELS(1) |
-	          A6XX_TEX_MEMOBJ_2_STARTOFFSETTEXELS(0) |
+	          A6XX_TEX_MEMOBJ_2_STARTOFFSETTEXELS((base_iova & 0x3fu) / 4u) |
 	          A6XX_TEX_MEMOBJ_2_TYPE(A6XX_TEX_BUFFER);
 	desc[4] = (uint32_t)(aligned & 0xffffffffu);
 	desc[5] = (uint32_t)(aligned >> 32);
@@ -879,7 +880,7 @@ static int build_cs_dispatch(kern_slot_t *ks, const bind_t *binds,
 		uint32_t bnd = k->ssbo_binding[i];
 		if (bnd >= nbinds || binds[bnd].phy == 0 || binds[bnd].bytes < 4u)
 			return ADRENO_E_DECLINED;
-		if ((binds[bnd].phy & 0x3fu) != 0)   /* MEMOBJ base must be 64-aligned */
+		if ((binds[bnd].phy & 0x3u) != 0)   /* MEMOBJ start is u32-granular */
 			return ADRENO_E_DECLINED;
 	}
 
@@ -1287,8 +1288,19 @@ static int emit_cs_dispatch(kern_slot_t *ks, const bind_t *binds,
 	struct ib b;
 	int rc = build_cs_dispatch(ks, binds, nbinds, tex, num_tex, unif,
 	                           num_uniforms, grid, &b);
-	if (rc != ADRENO_OK) return rc;
-	return adreno_ring_submit(adreno_dev(), b.d, b.n);
+	if (rc != ADRENO_OK) {
+		klog("adreno_cs: build rc=%d ssbo=%u samp=%u uniforms=%u grid=%u,%u,%u\n",
+		     rc, ks->k.num_ssbo, ks->k.num_samp, num_uniforms,
+		     grid[0], grid[1], grid[2]);
+		for (uint32_t i = 0; i < nbinds; i++)
+			klog("adreno_cs: bind%u phy=%llx bytes=%u\n", i,
+			     (unsigned long long)binds[i].phy, binds[i].bytes);
+		return rc;
+	}
+	rc = adreno_ring_submit(adreno_dev(), b.d, b.n);
+	if (rc != ADRENO_OK)
+		klog("adreno_cs: submit rc=%d words=%u\n", rc, b.n);
+	return rc;
 }
 
 /* Preserve the standalone CACHE_FLUSH_TS -> wait -> invalidate ordering

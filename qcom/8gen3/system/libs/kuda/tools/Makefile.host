@@ -1,0 +1,43 @@
+# Run from machine libs/kuda: make -f tools/Makefile.host
+.DEFAULT_GOAL := image
+ROOT := $(abspath ../../../../../..)
+FE := $(ROOT)/projects/opengl/libs/gles/pglcompiler
+BE := $(abspath ../adrenocompiler)
+ADRENO := $(abspath ../adreno)
+HERE := $(abspath tools)
+OUT ?= /tmp/qcom8gen3-kuda
+IMAGE ?= $(OUT)/ops.q8b
+HOST_CC ?= clang
+HOST_CXX ?= clang++
+HOST_AR ?= ar
+INC := -I$(FE)/include -I$(FE)/mesa/include -I$(FE)/mesa/src \
+ -I$(FE)/mesa/src/compiler -I$(FE)/mesa/src/compiler/glsl \
+ -I$(FE)/mesa/src/compiler/nir -I$(FE)/mesa/src/mesa \
+ -I$(FE)/mesa/src/mesa/main -I$(FE)/mesa/src/util \
+ -I$(BE) -I$(BE)/mesa/src -I$(BE)/mesa/src/freedreno \
+ -I$(BE)/mesa/src/freedreno/ir3 -I$(BE)/mesa/src/freedreno/common \
+ -I$(BE)/mesa/src/freedreno/isa -I$(BE)/mesa/src/freedreno/registers/gen \
+ -I$(BE)/mesa/src/freedreno/registers/adreno -I$(BE)/mesa/src/compiler/isaspec \
+ -I$(ADRENO)/include -I$(abspath include) \
+ -I$(ROOT)/system/basic/libc/libewoksys/ewoksys/include
+FLAGS := $(INC) -include $(ADRENO)/shaders/host_config.h -O2 -g -DNDEBUG -D_GNU_SOURCE -w -MMD -MP
+
+.PHONY: all compiler image
+all: image
+compiler:
+	$(MAKE) -C $(FE) -f Makefile -f $(ADRENO)/shaders/host_deps.mk HOST_SHADER_DIR=$(ADRENO)/shaders ARCH=aarch64 HW=qcom8gen3 PGL_G3D=yes \
+	 PGL_G3D_COMPILER_DIR=$(BE) OBJDIR=$(OUT)/frontend \
+	 BUILD_DIR=$(OUT) LIB=$(OUT)/libfrontend.a EWOKOS_GLUE_C= \
+	 CC=$(HOST_CC) CXX=$(HOST_CXX) AR=$(HOST_AR) \
+	 CFLAGS='$(FLAGS) -std=gnu11' CXXFLAGS='$(FLAGS) -std=gnu++17'
+	$(MAKE) -C $(BE) -f Makefile -f $(ADRENO)/shaders/host_deps.mk HOST_SHADER_DIR=$(ADRENO)/shaders ARCH=aarch64 HW=qcom8gen3 PGLC_FE_DIR=$(FE) \
+	 OBJDIR=$(OUT)/backend LIB=$(OUT)/libbackend.a \
+	 CC=$(HOST_CC) CXX=$(HOST_CXX) AR=$(HOST_AR) \
+	 CFLAGS='$(FLAGS) -std=gnu11' CXXFLAGS='$(FLAGS) -std=gnu++17'
+	$(HOST_CC) $(FLAGS) -std=gnu11 -c tools/generate.c -o $(OUT)/kuda-generate.o
+	$(HOST_CC) $(FLAGS) -std=gnu11 -c $(ADRENO)/shaders/host_support.c -o $(OUT)/host_support.o
+	$(HOST_CXX) $(OUT)/kuda-generate.o $(OUT)/host_support.o \
+	 $(OUT)/libbackend.a $(OUT)/libfrontend.a $(OUT)/libbackend.a -pthread -lm -o $(OUT)/kuda-generate
+
+image: compiler
+	$(OUT)/kuda-generate shaders $(IMAGE)

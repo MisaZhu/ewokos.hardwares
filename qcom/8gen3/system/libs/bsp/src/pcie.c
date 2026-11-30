@@ -2835,6 +2835,12 @@ int qcom8gen3_pcie_service_get_device(unsigned index, qcom8gen3_pcie_device_t *o
 	return ret;
 }
 
+int qcom8gen3_pcie_service_enable_eth(void) {
+	int pid = service_pid_wait();
+	return pid < 0 ? -1 : dev_cntl_by_pid(pid,
+			QCOM8GEN3_PCIE_CMD_ENABLE_ETH, NULL, NULL);
+}
+
 int qcom8gen3_pcie_prepare_wlan_dma(const qcom8gen3_pcie_device_t *d, uint64_t sink) {
 	if (!d || !qcom8gen3_pcie_is_wlan(d) || d->bus != 1 || d->device ||
 			d->function ||
