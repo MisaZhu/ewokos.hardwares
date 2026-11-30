@@ -266,11 +266,10 @@ void wcn_wpa_poll(void) {
         if (!wcn_sta_authorize()) {
             a.state=CONNECTED;erase(a.gtk,sizeof(a.gtk));erase(a.seed,sizeof(a.seed));erase(a.pmk,sizeof(a.pmk));
             if (a.established) {
-                /* Persist it: a rekey that completes is the proof that the
-                 * group-key path works, and the next one is 40 minutes away. */
+                /* A rekey that completes is the proof that the group-key
+                 * path works, and the next one is 40 minutes away. */
                 a.rekeys++;
-                wcn_log("wcn: WPA2 group rekey done gtk_index=%u rekeys=%u\n",a.gtk_index,a.rekeys);
-                wcn_diag("wpa-rekey gtk_index=%u rekeys=%u messages=%u\n",a.gtk_index,a.rekeys,a.messages);
+                wcn_log("wcn: WPA2 group rekey done gtk_index=%u rekeys=%u messages=%u\n",a.gtk_index,a.rekeys,a.messages);
             } else {
                 a.established=1;wcn_log("wcn: WPA2 connected\n");
             }

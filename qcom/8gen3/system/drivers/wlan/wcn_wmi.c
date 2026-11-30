@@ -264,7 +264,7 @@ void wcn_wmi_receive(const void *packet, unsigned bytes) {
          * silence per hit). Skip the event and name it in the log instead. */
         if (bytes - pos < 4 || get16(p+pos) > bytes - pos - 4) {
             f.bad++;
-            if (f.bad<=4) wcn_diag("wmi-skip event=%x len=%u pos=%u\n",event,bytes,pos);
+            if (f.bad<=4) wcn_log("wmi-skip event=%x len=%u pos=%u\n",event,bytes,pos);
             return;
         }
         if (event==0x4009 && get16(p+pos+2)==18) {
@@ -294,7 +294,7 @@ void wcn_wmi_receive(const void *packet, unsigned bytes) {
                 if (l2+4>bytes-q) break;
                 q+=4+l2;
             }
-            wcn_diag("wmi-event id=%x len=%u tags:%s\n",event,bytes,tags);
+            wcn_log("wmi-event id=%x len=%u tags:%s\n",event,bytes,tags);
         }
     }
     const uint8_t *mgmt = NULL, *frame = NULL;
@@ -321,7 +321,7 @@ void wcn_wmi_receive(const void *packet, unsigned bytes) {
                 used += snprintf(line+used, sizeof(line)-used, "wmi-svc words=%u", f.svc_words);
                 for (unsigned i = 0; i < f.svc_words && used+9 < sizeof(line); i++)
                     used += snprintf(line+used, sizeof(line)-used, " %08x", f.svc[i]);
-                wcn_diag("%s\n", line);
+                wcn_log("%s\n", line);
             }
         }
         if (event==0x4009 && tag==18) {
@@ -369,7 +369,7 @@ void wcn_wmi_receive(const void *packet, unsigned bytes) {
                 if (length+4>len-off) break;
                 if (length==20 && f.dbring_seen<8) {
                     f.dbring_seen++;
-                    wcn_diag("wmi-dbring-cand tag=%u pdev=%u module=%u elem=%u sz=%u align=%u\n",
+                    wcn_log("wmi-dbring-cand tag=%u pdev=%u module=%u elem=%u sz=%u align=%u\n",
                              id,get32(m),get32(m+4),get32(m+8),get32(m+12),get32(m+16));
                 }
                 if ((id==703 || id==707) && length==20 && f.dbring_count<4) {
@@ -381,7 +381,7 @@ void wcn_wmi_receive(const void *packet, unsigned bytes) {
                         f.dbring[f.dbring_count].min_buf_sz=get32(m+12);
                         f.dbring[f.dbring_count].min_buf_align=get32(m+16);
                         f.dbring_count++;
-                        wcn_diag("wmi-dbring pdev=%u module=%u min_elem=%u buf_sz=%u align=%u\n",
+                        wcn_log("wmi-dbring pdev=%u module=%u min_elem=%u buf_sz=%u align=%u\n",
                                  pdev,module,get32(m+8),get32(m+12),get32(m+16));
                     }
                 }
@@ -482,7 +482,7 @@ void wcn_wmi_receive(const void *packet, unsigned bytes) {
         /* Persist which address the AP will see: a shared/derived MAC shows
          * up here as override=0/4 and is the first thing to rule out when the
          * 4-way never completes. */
-        wcn_diag("wmi-ready mac=%02x:%02x:%02x:%02x:%02x:%02x override=%d seed=%u country=%c%c\n",
+        wcn_log("wmi-ready mac=%02x:%02x:%02x:%02x:%02x:%02x override=%d seed=%u country=%c%c\n",
                 f.mac[0],f.mac[1],f.mac[2],f.mac[3],f.mac[4],f.mac[5],mac_override,
                 hardware_seed_valid ? 1u : 0u,country[0]?country[0]:'-',
                 country[1]?country[1]:'-');
@@ -632,7 +632,7 @@ void wcn_wmi_poll(void) {
         if (!wcn_htc_wmi_send(p,sizeof(p))) {
             f.hw_mode_sent=1;
             f.radio_ms=kernel_tic_ms(0);
-            wcn_diag("hw-mode sent\n");
+            wcn_log("hw-mode sent\n");
         }
         return;
     }
@@ -653,7 +653,7 @@ void wcn_wmi_poll(void) {
         const uint32_t p[]={0x4003,(82u<<16)|12,0,0x2c,0};
         if (!wcn_htc_wmi_send(p,sizeof(p))) {
             f.idle_ps_sent=1;
-            wcn_diag("idle-ps disabled pdev=0\n");
+            wcn_log("idle-ps disabled pdev=0\n");
         }
         return;
     }
@@ -674,7 +674,7 @@ void wcn_wmi_poll(void) {
         if ((f.country_seen&f.country_mask)==f.country_mask) {
             f.country_state=0;
             f.radio_ms=kernel_tic_ms(0);
-            wcn_diag("country applied=%s mask=%u\n",country,f.country_mask);
+            wcn_log("country applied=%s mask=%u\n",country,f.country_mask);
         }
         else { if (kernel_tic_ms(0)>=f.country_deadline) { f.failed=1;wcn_log("wcn: country update timeout\n"); } return; }
     }
@@ -797,10 +797,10 @@ int wcn_wmi_find_bss(const char *ssid,struct wcn_bss *bss) {
         int power;
         if (strcmp(ssid,b->ssid)) continue;
         power=wcn_wmi_channel_power(b->mhz);
-        /* Every candidate goes into the persistent log: which BSS was visible,
+        /* Every candidate goes into the log: which BSS was visible,
          * at what level, and whether this driver could use it. */
         if (!logged)
-            wcn_diag("scan-bss ssid=%s bssid=%02x:%02x:%02x:%02x:%02x:%02x mhz=%u rssi=%d "
+            wcn_log("scan-bss ssid=%s bssid=%02x:%02x:%02x:%02x:%02x:%02x mhz=%u rssi=%d "
                      "ht=%u vht=%u wmm=%u privacy=%u power=%d weak5g=%u\n",
                      b->ssid,b->bssid[0],b->bssid[1],b->bssid[2],b->bssid[3],b->bssid[4],
                      b->bssid[5],b->mhz,b->rssi,b->ht,b->vht,b->wmm,b->privacy,power,
@@ -819,7 +819,7 @@ int wcn_wmi_find_bss(const char *ssid,struct wcn_bss *bss) {
     if (found<0) return -1;
     logged=1;
     *bss=f.ap[found];
-    wcn_diag("bss-pick bssid=%02x:%02x:%02x:%02x:%02x:%02x mhz=%u rssi=%d band=%d\n",
+    wcn_log("bss-pick bssid=%02x:%02x:%02x:%02x:%02x:%02x mhz=%u rssi=%d band=%d\n",
              bss->bssid[0],bss->bssid[1],bss->bssid[2],bss->bssid[3],bss->bssid[4],
              bss->bssid[5],bss->mhz,bss->rssi,band);
     return 0;
