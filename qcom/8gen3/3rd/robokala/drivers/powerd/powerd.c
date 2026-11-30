@@ -726,6 +726,18 @@ int main(int argc, char** argv) {
             bat_ok ? "yes" : "no", key_ok ? "yes" : "no",
             lid_ok ? "yes" : "no");
 
+    /* A warm reset (PSCI SYSTEM_RESET) can leave the AMOLED panel in DCS
+     * sleep-in from the previous session: the screen then stays black
+     * after reboot while the whole system is up, and only a cold boot
+     * recovers it.  fbdisplayd starts assuming the panel is awake, and the
+     * lid/key state machines only act on transitions, so nothing else
+     * would ever wake it.  Force one display wake here (the panel driver
+     * sends SLEEP_OUT + DISPLAY_ON unconditionally; both are no-ops on an
+     * awake panel).  Best-effort: init.rd starts fbdisplayd before powerd,
+     * and a missing node only logs.  A lid closed at boot re-sleeps the
+     * panel right after via the first lid_step. */
+    power_send_cmd("/dev/disp0", "wake", "boot panel wake");
+
     memset(&dev, 0, sizeof(dev));
     strcpy(dev.desc, "powerd");
     dev.read = power_read;
