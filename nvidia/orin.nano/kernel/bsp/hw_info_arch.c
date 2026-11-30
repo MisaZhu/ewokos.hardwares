@@ -397,16 +397,3 @@ void kalloc_arch(void) {
             kalloc_append(P2V(cur), P2V(range_top));
     }
 }
-
-int32_t mem_map_is_normal_ram_arch(ewokos_addr_t phy_base, uint32_t size) {
-    if (orin_ramdisk_size != 0 &&
-            phy_base >= orin_ramdisk_base &&
-            phy_base + size <= orin_ramdisk_base + orin_ramdisk_size)
-        return 1;
-
-    if (orin_fb_size != 0 &&
-            phy_base >= orin_fb_base &&
-            phy_base + size <= orin_fb_base + orin_fb_size)
-        return 1;
-    return 0;
-}
