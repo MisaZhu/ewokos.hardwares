@@ -2,6 +2,7 @@
 #include <unistd.h>
 #include <string.h>
 #include <mm/mmu.h>
+#include <kernel/system.h>
 
 #include <bcm283x/gpio.h>
 #include <bcm283x/mailbox.h>
@@ -753,7 +754,8 @@ struct msg_get_clock_rate {
 static int bcm2835_power_on_module(uint32_t module)
 {
     mail_message_t msg;
-    struct msg_set_power_state msg_pwr;
+    /* the mailbox carries (addr >> 4): the buffer must be 16-byte aligned */
+    struct msg_set_power_state msg_pwr __attribute__((aligned(16)));
 
     BCM2835_MBOX_INIT_HDR(&msg_pwr);
     BCM2835_MBOX_INIT_TAG(&msg_pwr.set_power_state,
@@ -773,7 +775,8 @@ static int bcm2835_power_on_module(uint32_t module)
 static int bcm2835_set_sdhost_clock(uint32_t rate_hz, uint32_t *rate_1, uint32_t *rate_2)
 {
     mail_message_t msg;
-    struct msg_set_sdhost_clock msg_sdhost_clk;
+    /* the mailbox carries (addr >> 4): the buffer must be 16-byte aligned */
+    struct msg_set_sdhost_clock msg_sdhost_clk __attribute__((aligned(16)));
 
     BCM2835_MBOX_INIT_HDR(&msg_sdhost_clk);
     BCM2835_MBOX_INIT_TAG(&msg_sdhost_clk.set_sdhost_clock, SET_SDHOST_CLOCK);

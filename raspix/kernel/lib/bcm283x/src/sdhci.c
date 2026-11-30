@@ -2,6 +2,7 @@
 #include <stdint.h>
 #include <bcm283x/gpio.h>
 #include <bcm283x/mmc.h>
+#include <kernel/system.h>
 
 #include <string.h>
 

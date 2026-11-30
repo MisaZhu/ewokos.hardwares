@@ -4,6 +4,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <bcm283x/mmc.h>
+#include <kernel/system.h>
 
 extern uint32_t _pi4;
 

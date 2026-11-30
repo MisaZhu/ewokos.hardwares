@@ -34,9 +34,19 @@
 #include "sdmmc.h"
 #include <mm/mmu.h>
 
-#define MIYOO_SD_BOUNCE_VIRT 0x87E00000U
 #define MIYOO_SD_REAL_CLK_HZ 8000000U
+#define MIYOO_SD_BOUNCE_PHY 0x27e00000U
 #define MIYOO_SD_BOUNCE_SECTORS 128U
+#define MIYOO_SD_BOUNCE_SIZE (MIYOO_SD_BOUNCE_SECTORS * 512U)
+/* Bounce window VA: the last 1MB slot of the MMIO VA window
+   [MMIO_BASE, DMA_V_BASE). It must stay clear of
+   - [KMALLOC_BASE, KMALLOC_END): the old fixed P2V alias 0x87e00000 sits in
+     the dynamic kmalloc window, whose VAs km_expand backs with general-RAM
+     pages, replacing whatever PTE was there;
+   - the live MMIO mapping [MMIO_BASE, MMIO_BASE + mmio.size) and the page
+     arch_vm() maps at mmio.v_base + _core_base_offset, which is exactly
+     MMIO_BASE + mmio.size on this board (both 16MB). */
+#define MIYOO_SD_BOUNCE_VIRT (DMA_V_BASE - 1*MB)
 #define MIYOO_SD_READAHEAD_SMALL 4U
 #define MIYOO_SD_READAHEAD_LARGE 128U
 #define MIYOO_SD_RETRY_COUNT 5U
@@ -78,6 +88,20 @@
 #define SD_STOP_STATE_TIMEOUT_MS  100U
 
 static uint8_t *_sector_buf = (uint8_t*)MIYOO_SD_BOUNCE_VIRT;
+
+/* Called from arch_vm(), which builds the kernel page tables, so the window
+   exists before sd_init() and the VA/physical pair is defined in one place. */
+void miyoo_sd_map_bounce(page_dir_entry_t* vm) {
+        map_pages_size(vm, MIYOO_SD_BOUNCE_VIRT, MIYOO_SD_BOUNCE_PHY,
+                        MIYOO_SD_BOUNCE_SIZE, AP_RW_D, PTE_ATTR_DEV);
+}
+
+/* DMA physical address of a bounce-buffer pointer. V2P() is only valid in
+   the direct-map range and the bounce window is outside it, so translate
+   relative to the window base instead. */
+static inline uint32_t sd_bounce_dma_addr(volatile uint8_t *buf) {
+        return MIYOO_SD_BOUNCE_PHY + (uint32_t)(buf - _sector_buf);
+}
 
 typedef struct {
     int inited;    /* the full initialization sequence completed */
@@ -223,7 +247,7 @@ static int miyoo_sd_try_switch_hs(void) {
 
     Hal_SDMMC_SetCmdToken(MIYOO_SD_IP, SD_CMD_SWITCH_FUNC, SD_CMD6_ARG_HS);
     Hal_SDMMC_TransCmdSetting(MIYOO_SD_IP, EV_DMA, 1, SD_SWITCH_STS_BYTES,
-                    Hal_CARD_TransMIUAddr(V2P(sts)), sts);
+                    Hal_CARD_TransMIUAddr(sd_bounce_dma_addr(sts)), sts);
     err = Hal_SDMMC_SendCmdAndWaitProcess(MIYOO_SD_IP, EV_DMA, EV_CMDREAD,
                     EV_R1, FALSE);
     if(err != EV_STS_OK)
@@ -422,7 +446,7 @@ static RspStruct *_SDMMC_DATAReq(uint8_t u8Slot, uint8_t u8Cmd, uint32_t u32Arg,
 
         Hal_SDMMC_SetCmdToken(eIP, u8Cmd, u32Arg);
         Hal_SDMMC_TransCmdSetting(eIP, eTransType, u16BlkCnt, u16BlkSize,
-                        Hal_CARD_TransMIUAddr(V2P(pu8Buf)), pu8Buf);
+                        Hal_CARD_TransMIUAddr(sd_bounce_dma_addr(pu8Buf)), pu8Buf);
         Hal_SDMMC_SendCmdAndWaitProcess(eIP, eTransType, eCmdType, EV_R1, bCloseClock);
         eRspSt = Hal_SDMMC_GetRspToken(eIP);
         return eRspSt;
