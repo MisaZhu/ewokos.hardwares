@@ -374,6 +374,8 @@ static void nvme_log_state(const char *where) {
 			(unsigned long long)nvme_rd64(NVME_REG_ACQ));
 }
 
+static void nvme_recover(const char* why);
+
 static int nvme_submit(nvme_sqe_t* sq, uint16_t* tail, nvme_cqe_t* cq,
 		uint16_t* head, uint8_t* phase, uint16_t qid, uint16_t qsize,
 		uint32_t timeout_ms, uint32_t* result) {
@@ -396,8 +398,6 @@ static int nvme_submit(nvme_sqe_t* sq, uint16_t* tail, nvme_cqe_t* cq,
 		nvme_cqe_t* rsp = &cq[*head];
 		if ((rsp->status & NVME_CQE_PHASE) == *phase) {
 			uint16_t status = (rsp->status & NVME_CQE_STATUS_MASK) >> 1;
-			if (result != NULL)
-				*result = (uint32_t)rsp->result;
 			uint16_t h = (uint16_t)(*head + 1);
 			if (h >= qsize) {
 				h = 0;
@@ -406,6 +406,16 @@ static int nvme_submit(nvme_sqe_t* sq, uint16_t* tail, nvme_cqe_t* cq,
 			*head = h;
 			nvme_dmb();
 			nvme_cq_doorbell(qid, h);
+			/* A CQE for a different cid is a stale completion of an
+			 * earlier (timed-out) command: consume it, but never
+			 * report it as this command's result. */
+			if (rsp->cid != cid) {
+				slog("nvme: stale cqe cid=%u (want %u), discarded\n",
+						rsp->cid, cid);
+				continue;
+			}
+			if (result != NULL)
+				*result = (uint32_t)rsp->result;
 			if (status != 0) {
 				slog("nvme: cmd 0x%02x cid=%u status=0x%04x\n",
 						opcode, cid, status);
@@ -418,6 +428,7 @@ static int nvme_submit(nvme_sqe_t* sq, uint16_t* tail, nvme_cqe_t* cq,
 			slog("nvme: cmd 0x%02x cid=%u timeout CSTS=0x%08x "
 					"sq_tail=%u\n", opcode, cid,
 					nvme_rd32(NVME_REG_CSTS), *tail);
+			nvme_recover("io timeout");
 			return -1;
 		}
 	}
@@ -800,6 +811,84 @@ static int nvme_create_io_queues(void) {
 		return -1;
 	}
 	return 0;
+}
+
+/* Runtime recovery after a command timeout.  A timeout leaves the SQ
+ * tail advanced and its completion unconsumed: without a reset every
+ * later command either eats the stale CQE (false success / wrong data)
+ * or phase-desyncs and burns the full timeout while holding the fs
+ * exclusive lock -- one media stall turned into a minutes-long system
+ * freeze.  Disable the controller (discards all in-flight commands),
+ * rebuild both queue pairs from clean memory and re-enable.  Never uses
+ * NSSR: on the TW220 SN520 it kills the PCIe BAR window (see
+ * nvme_controller_init).  Caller holds the bsp serialization lock. */
+static int nvme_reset(void) {
+	uint32_t cc = nvme_rd32(NVME_REG_CC);
+	if (cc & NVME_CC_EN) {
+		nvme_wr32(NVME_REG_CC, cc & ~NVME_CC_EN);
+		nvme_dmb();
+	}
+	if (nvme_wait_ready(false, 10000) != 0) {
+		slog("nvme: reset disable stuck CSTS=0x%08x\n",
+				nvme_rd32(NVME_REG_CSTS));
+		return -1;
+	}
+
+	memset(_c.asq, 0, 0x1000);
+	memset(_c.acq, 0, 0x1000);
+	memset(_c.iocq, 0, 0x1000);
+	memset(_c.iosq, 0, 0x1000);
+	_c.asq_tail = 0;
+	_c.acq_head = 0;
+	_c.acq_phase = 1;
+	_c.iosq_tail = 0;
+	_c.iocq_head = 0;
+	_c.iocq_phase = 1;
+	_c.slot_seen[0] = 0;
+	_c.slot_seen[1] = 0;
+
+	uint32_t aqa = ((NVME_ADMIN_QSIZE - 1u) << 16) |
+			(NVME_ADMIN_QSIZE - 1u);
+	if (nvme_wr32_verify(NVME_REG_AQA, aqa, "AQA") ||
+			nvme_wr64_verify(NVME_REG_ASQ, _c.ctrl_phys + 0x0000, "ASQ") ||
+			nvme_wr64_verify(NVME_REG_ACQ, _c.ctrl_phys + 0x1000, "ACQ"))
+		return -1;
+
+	uint32_t en = NVME_CC_EN |
+		(0u << NVME_CC_CSS_SHIFT) |
+		(0u << NVME_CC_MPS_SHIFT) |
+		(6u << NVME_CC_IOSQES_SHIFT) |
+		(4u << NVME_CC_IOCQES_SHIFT);
+	if (nvme_wr32_verify(NVME_REG_CC, en, "CC") ||
+			nvme_wait_ready(true, 60000) != 0) {
+		slog("nvme: reset re-enable failed CSTS=0x%08x\n",
+				nvme_rd32(NVME_REG_CSTS));
+		return -1;
+	}
+	if (nvme_create_io_queues() != 0) {
+		slog("nvme: reset io-queue rebuild failed\n");
+		return -1;
+	}
+	/* CC.EN=0 returned the disk to PS0; drop the sleep flag so the
+	 * next I/O does not stack a pointless wake admin command. */
+	_pm.asleep = false;
+	slog("nvme: reset recovery complete\n");
+	return 0;
+}
+
+/* Cooldown guard: a dead controller must not be reset on every 5s
+ * timeout (each reset itself can take seconds under the fs lock). */
+static uint64_t _last_reset_ms;
+static void nvme_recover(const char* why) {
+	uint64_t now = kernel_tic_ms(0);
+	if (_last_reset_ms != 0 && now - _last_reset_ms < 2000) {
+		slog("nvme: %s, reset cooldown active\n", why);
+		return;
+	}
+	_last_reset_ms = now;
+	slog("nvme: %s, resetting controller\n", why);
+	if (nvme_reset() != 0)
+		slog("nvme: recovery failed, next I/O will retry\n");
 }
 
 static int nvme_dma_setup(void) {
@@ -1406,6 +1495,7 @@ static int nvme_batch_reap(uint32_t slot, uint32_t count) {
 				kernel_tic_ms(0) - start > 5000) {
 			slog("nvme: batch timeout slot=%u seen=%u/%u\n",
 					slot, _c.slot_seen[slot], count);
+			nvme_recover("batch timeout");
 			return -1;
 		}
 	}
