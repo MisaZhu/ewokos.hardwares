@@ -31,6 +31,7 @@ endif
 
 
 ARCH_LD_FLAGS = --defsym=start_address=$(LOAD_ADDRESS)
+ARCH_LD_FLAGS += --defsym=base_address=$(BASE_ADDRESS)
 ifeq ($(PAGE_SIZE),16k)
 ARCH_LD_FLAGS += --defsym=page_align_size=0x4000
 else ifeq ($(PAGE_SIZE),64k)

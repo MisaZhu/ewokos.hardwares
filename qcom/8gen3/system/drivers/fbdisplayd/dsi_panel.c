@@ -173,8 +173,12 @@ static int panel_sleep(void) {
 }
 
 static int panel_wake(void) {
-    if (!_panel_sleeping)
-        return 0;
+    /* Unconditional on purpose: a warm reset (PSCI SYSTEM_RESET) can leave
+     * the panel in the DCS state the previous session set - observed as a
+     * black screen after reboot that only a cold boot recovers, while every
+     * software state reads "on".  Always force sleep-out + display-on; both
+     * are no-ops on an already-awake panel, so this is safe on cold boot
+     * and on every repeated wake. */
     if (dsi_init() != 0)
         return -1;
     if (dsi_dcs_short(DCS_SLEEP_OUT) != 0)

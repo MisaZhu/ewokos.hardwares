@@ -13,6 +13,8 @@ ewokos_addr_t _core_base_offset = 0;
 
 #define FB_SIZE (4*MB)
 
+extern void miyoo_sd_map_bounce(page_dir_entry_t* vm);
+
 void sys_info_init_arch(void) {
     memset(&_sys_info, 0, sizeof(sys_info_t));
     _core_base_offset =  0x01000000;
@@ -63,8 +65,14 @@ inline void __attribute__((optimize("O0"))) start_core(uint32_t core_id) { //TOD
 #endif
 
 void arch_vm(page_dir_entry_t* vm) {
-    //map frame buffer
-    map_pages_size(vm, 0x87c00000, 0x27c00000, FB_SIZE, AP_RW_D, PTE_ATTR_DEV);
+    /* No kernel-side FB alias here: the old P2V alias (0x87c00000) is the
+       kmalloc window base since the dynamic kmalloc rework, and km_expand
+       backs it with general-RAM pages, silently replacing any PTE placed
+       there. The kernel never touches the FB; userspace fbdisplayd maps the
+       carve-out at its own VA via SYS_MEM_MAP_NOCACHE. */
+
+    /* SD bounce window (VA/physical pair owned by sd.c) */
+    miyoo_sd_map_bounce(vm);
 
     //map gic controller
     ewokos_addr_t pgic = 0x16000000;

@@ -1,7 +1,6 @@
 ENTRY(__entry)
 
-base_address = 0x4000000000;
-/*base_address = 0x80000000; */
+/* base_address comes from config.mk (BASE_ADDRESS, per ARCH) via --defsym */
 
 PHDRS
 {
