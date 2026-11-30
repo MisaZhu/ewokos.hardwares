@@ -45,18 +45,6 @@ void sys_info_init_arch(void) {
 void arch_vm(page_dir_entry_t* vm) {
 }
 
-int32_t mem_map_is_normal_ram_arch(ewokos_addr_t phy_base, uint32_t size) {
-    ewokos_addr_t map_end = phy_base + size;
-
-    if(map_end < phy_base)
-        return 0;
-    if(phy_base < _sys_info.allocable_phy_mem_base)
-        return 0;
-    if(map_end > _sys_info.allocable_phy_mem_top)
-        return 0;
-    return 1;
-}
-
 #if KERNEL_SMP
 
 #define CPUCFG_BASE_ADDR			(MMIO_BASE + 0x1f01c00)
