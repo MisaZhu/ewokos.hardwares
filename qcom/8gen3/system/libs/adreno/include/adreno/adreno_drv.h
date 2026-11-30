@@ -182,6 +182,14 @@ int adreno_a6xx_init(adreno_dev_t *d);   /* top-level: calls the above */
    completion wait. Runtime completion shares a 1 s wall-clock budget,
    with a brief spin followed by parking. Returns one of the ADRENO_* codes. */
 int adreno_ring_submit(adreno_dev_t *d, const uint32_t *cmds, uint32_t dwords);
+/* Same, but returns at the doorbell.  The job's fence, fault check and timeout
+   are collected by the next submission of any kind or by adreno_ring_finish(),
+   which report its failure; until then the caller must keep every buffer the
+   job references alive and must not read its outputs. */
+int adreno_ring_submit_deferred(adreno_dev_t *d, const uint32_t *cmds,
+                                uint32_t dwords);
+/* Collect the deferred submission, if any.  ADRENO_OK when there is none. */
+int adreno_ring_finish(adreno_dev_t *d);
 /* Bounded runtime diagnostics, disabled by default. No GX MMIO reads. */
 void adreno_ring_trace(uint32_t submissions);
 int adreno_ring_tracing(void);
@@ -344,6 +352,16 @@ int adreno_3d_cl_dispatch(int32_t prog_handle,
                           const uint64_t *arg_phy, const uint32_t *arg_size,
                           uint32_t num_args,
                           const uint32_t *unif, uint32_t num_uniforms);
+/* Same launch, returning once it is queued on the GPU (see
+   adreno_ring_submit_deferred).  The previous deferred launch is collected
+   first and its failure is returned instead of queueing this one.
+   adreno_3d_cl_finish() collects the last one. */
+int adreno_3d_cl_dispatch_deferred(int32_t prog_handle,
+                                   const uint32_t wg_count[3], uint32_t wg_size,
+                                   const uint64_t *arg_phy, const uint32_t *arg_size,
+                                   uint32_t num_args,
+                                   const uint32_t *unif, uint32_t num_uniforms);
+int adreno_3d_cl_finish(void);
 
 /* A2D 2D-blitter back end (adreno_2d.c).  All surfaces are uint32 ARGB
    (FMT6_8_8_8_8_UNORM, linear).  Physical addresses are the GPU-visible base

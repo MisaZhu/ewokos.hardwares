@@ -150,9 +150,9 @@ _Static_assert(QCOM8GEN3_2D_BLOB_VERSION == ADRENO_PROG_VERSION &&
 
 /* Maximum resident programs (small fixed table; portablegl keeps a handful,
    and the OpenCL / Vulkan-compute route (adreno_3d_cl_dispatch) SHARES this
-   table with the pgl programs - 16 matches raspi5's V3D_3D_PROG_MAX so the
-   two machines decline a program-table overflow at the same cache depth). */
-#define ADRENO_3D_MAX_PROGS          16
+   table with the pgl programs).  A KUDA module alone uploads one program per
+   kernel (18 and growing), so the table matches g2dd's G2DD_PROG_OWNERS. */
+#define ADRENO_3D_MAX_PROGS          64
 
 /* CP ring IB staging is 4096 dwords (adreno_ring.c RING_IB_SIZE); a dispatch
    larger than that cannot be submitted. */
@@ -668,6 +668,8 @@ static int program_free_locked(int32_t handle) {
 	s = &g_progs[handle];
 	if (!s->in_use)
 		return 0;
+	/* a deferred launch of this program may still be running */
+	adreno_ring_finish(adreno_dev());
 	/* A failed dispatch may still fetch its shader/private storage. */
 	if (adreno_wedged())
 		return ADRENO_E_WEDGED;
@@ -1281,12 +1283,21 @@ static int build_cs_dispatch(kern_slot_t *ks, const bind_t *binds,
 /* Prepared descriptors/UBOs belong to different kernel slots. Both slots stay
  * locked and pinned until the final fence retires; on failure wedge guards
  * retain them, exactly as for a standalone dispatch. */
-static int emit_cs_dispatch(kern_slot_t *ks, const bind_t *binds,
-                            uint32_t nbinds, const adreno_3d_tex_t *tex,
-                            uint32_t num_tex, const uint32_t *unif,
-                            uint32_t num_uniforms, const uint32_t grid[3]) {
+static int emit_cs_dispatch_mode(kern_slot_t *ks, const bind_t *binds,
+                                 uint32_t nbinds, const adreno_3d_tex_t *tex,
+                                 uint32_t num_tex, const uint32_t *unif,
+                                 uint32_t num_uniforms, const uint32_t grid[3],
+                                 int defer) {
 	struct ib b;
-	int rc = build_cs_dispatch(ks, binds, nbinds, tex, num_tex, unif,
+	int rc;
+	if (defer) {
+		/* the previous deferred launch may be this very kernel: its
+		   descriptor BO and staging IB are rewritten below */
+		rc = adreno_ring_finish(adreno_dev());
+		if (rc != ADRENO_OK)
+			return rc;
+	}
+	rc = build_cs_dispatch(ks, binds, nbinds, tex, num_tex, unif,
 	                           num_uniforms, grid, &b);
 	if (rc != ADRENO_OK) {
 		klog("adreno_cs: build rc=%d ssbo=%u samp=%u uniforms=%u grid=%u,%u,%u\n",
@@ -1297,10 +1308,19 @@ static int emit_cs_dispatch(kern_slot_t *ks, const bind_t *binds,
 			     (unsigned long long)binds[i].phy, binds[i].bytes);
 		return rc;
 	}
-	rc = adreno_ring_submit(adreno_dev(), b.d, b.n);
+	rc = defer ? adreno_ring_submit_deferred(adreno_dev(), b.d, b.n)
+	           : adreno_ring_submit(adreno_dev(), b.d, b.n);
 	if (rc != ADRENO_OK)
 		klog("adreno_cs: submit rc=%d words=%u\n", rc, b.n);
 	return rc;
+}
+
+static int emit_cs_dispatch(kern_slot_t *ks, const bind_t *binds,
+                            uint32_t nbinds, const adreno_3d_tex_t *tex,
+                            uint32_t num_tex, const uint32_t *unif,
+                            uint32_t num_uniforms, const uint32_t grid[3]) {
+	return emit_cs_dispatch_mode(ks, binds, nbinds, tex, num_tex, unif,
+	                             num_uniforms, grid, 0);
 }
 
 /* Preserve the standalone CACHE_FLUSH_TS -> wait -> invalidate ordering
@@ -1888,7 +1908,8 @@ static int cl_dispatch_locked(int32_t prog_handle,
                               const uint32_t wg_count[3], uint32_t wg_size,
                               const uint64_t *arg_phy, const uint32_t *arg_size,
                               uint32_t num_args,
-                              const uint32_t *unif, uint32_t num_uniforms) {
+                              const uint32_t *unif, uint32_t num_uniforms,
+                              int defer) {
 	prog_slot_t *s;
 	const adreno_prog_kernel_t *k;
 	bind_t binds[ADRENO_3D_MAX_BINDINGS];
@@ -1929,8 +1950,8 @@ static int cl_dispatch_locked(int32_t prog_handle,
 	/* emit_cs_dispatch declines (nothing submitted) when a referenced
 	   slot is unbound, undersized or not 64-byte aligned (the MEMOBJ
 	   base alignment); the caller replays that launch on the CPU device. */
-	return emit_cs_dispatch(&s->kern[0], binds, num_args, NULL, 0,
-	                        unif, num_uniforms, wg_count);
+	return emit_cs_dispatch_mode(&s->kern[0], binds, num_args, NULL, 0,
+	                             unif, num_uniforms, wg_count, defer);
 }
 
 int adreno_3d_cl_dispatch(int32_t prog_handle,
@@ -1941,9 +1962,28 @@ int adreno_3d_cl_dispatch(int32_t prog_handle,
 	pthread_mutex_lock(&g_3d_lock);
 	int rc = cl_dispatch_locked(prog_handle, wg_count, wg_size,
 	                            arg_phy, arg_size, num_args,
-	                            unif, num_uniforms);
+	                            unif, num_uniforms, 0);
 	pthread_mutex_unlock(&g_3d_lock);
 	return rc;
+}
+
+int adreno_3d_cl_dispatch_deferred(int32_t prog_handle,
+                                   const uint32_t wg_count[3], uint32_t wg_size,
+                                   const uint64_t *arg_phy, const uint32_t *arg_size,
+                                   uint32_t num_args,
+                                   const uint32_t *unif, uint32_t num_uniforms) {
+	pthread_mutex_lock(&g_3d_lock);
+	int rc = cl_dispatch_locked(prog_handle, wg_count, wg_size,
+	                            arg_phy, arg_size, num_args,
+	                            unif, num_uniforms, 1);
+	pthread_mutex_unlock(&g_3d_lock);
+	return rc;
+}
+
+int adreno_3d_cl_finish(void) {
+	if (!adreno_3d_ready())
+		return ADRENO_OK;
+	return adreno_ring_finish(adreno_dev());
 }
 
 int adreno_3d_program_free(int32_t handle) {

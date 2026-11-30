@@ -43,7 +43,15 @@ typedef struct {
 	uint32_t arg_size[BSP_CL_MAX_ARGS];
 	const void* unif;
 	uint32_t num_uniforms;
+	/* queue the launch and return; bsp_cl_finish() or the next launch
+	   collects it (and reports its failure) */
+	uint32_t defer;
 } bsp_cl_dispatch_t;
+
+/* This back end can queue a launch (bsp_cl_dispatch_t.defer). */
+#define BSP_CL_DEFERRED 1
+/* Wait for the queued launch, if any.  G2D_OK when there is none. */
+int32_t bsp_cl_finish(void);
 
 /* Bring up the compute path before first use (idempotent, on top of the
    2D engine's V3D init).  Returns 0 when the compute path is usable,

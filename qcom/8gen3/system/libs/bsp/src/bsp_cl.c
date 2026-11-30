@@ -127,10 +127,22 @@ int32_t bsp_cl_dispatch(int32_t handle, const bsp_cl_dispatch_t* d) {
 	for (i = 0; i < d->num_args; i++)
 		phy[i] = (uint64_t)d->arg_phy[i];
 
+	if (d->defer)
+		return cl_result(adreno_3d_cl_dispatch_deferred(handle, d->wg_count,
+		                                                d->wg_size, phy,
+		                                                d->arg_size, d->num_args,
+		                                                (const uint32_t*)d->unif,
+		                                                d->num_uniforms));
 	return cl_result(adreno_3d_cl_dispatch(handle, d->wg_count, d->wg_size,
 	                                       phy, d->arg_size, d->num_args,
 	                                       (const uint32_t*)d->unif,
 	                                       d->num_uniforms));
+}
+
+int32_t bsp_cl_finish(void) {
+	if (!cl_ensure())
+		return G2D_OK;
+	return cl_result(adreno_3d_cl_finish());
 }
 
 /* Release a program handle returned by bsp_cl_program (its table slot and
