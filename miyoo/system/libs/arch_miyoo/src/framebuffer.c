@@ -45,9 +45,13 @@ int32_t miyoo_fb_init(uint32_t w, uint32_t h, uint32_t dep) {
         reserved_size -= MIYOO_FB_PLUS_OFFSET;
     }
 
-    _fb_info.pointer = (void*)syscall1(SYS_P2V, phy_base);
-    if(_fb_info.pointer == NULL)
-        return -1;
+    /* The P2V alias of the FB carve-out (0x87c00000) now sits INSIDE the
+       kernel-core VA range [KERNEL_BASE, KMALLOC_END) that sys_mem_map
+       refuses to remap (the kmalloc window spans it since the dynamic
+       kmalloc rework), so SYS_MEM_MAP_NOCACHE at SYS_P2V fails. Map the
+       scan-out window just past the sys_dma window instead - same
+       convention as raspix dsi_fbdisplayd, clear of every kernel window. */
+    _fb_info.pointer = (void*)(sysinfo.sys_dma.v_base + sysinfo.sys_dma.size);
 
     _fb_info.size = _fb_info.width*_fb_info.height*2;
     _fb_info.size_max = reserved_size;

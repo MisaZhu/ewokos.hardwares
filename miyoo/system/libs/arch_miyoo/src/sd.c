@@ -5,6 +5,7 @@
 #include <ewoksys/syscall.h>
 #include <ewoksys/mmio.h>
 #include <ewoksys/klog.h>
+#include <sysinfo.h>
 
 #include <arch/miyoo/sd.h>
 #include "sdmmc.h"
@@ -19,8 +20,13 @@ static uint32_t _active_chunk_sectors = 0;
 #define MIYOO_SD_BOUNCE_SECTORS 128U
 #define MIYOO_SD_BOUNCE_SIZE (MIYOO_SD_BOUNCE_SECTORS * 512U)
 #define MIYOO_SD_BOUNCE_PHY 0x27e00000U
-#define MIYOO_SD_BOUNCE_VIRT 0x87e00000U
-#define MIYOO_SD_DMA_VIRT_OFFSET 0x60000000U
+#define MIYOO_SD_BOUNCE_VA_SLOT 0x100000U
+/* VA->MIU translation offset, fixed at init: bounce VA minus its physical
+   base. The bounce window is mapped in the last 1MB slot below the sys_dma
+   window (see miyoo_sd_init); the old fixed P2V alias 0x87e00000 now falls inside the
+   kernel-core VA range [KERNEL_BASE, KMALLOC_END) that sys_mem_map
+   refuses, so the VA (and this offset) must be derived at runtime. */
+static ewokos_addr_t _sd_dma_virt_offset = 0;
 #define MIYOO_SD_REAL_CLK_HZ 8000000U
 #define MIYOO_SD_ADMA_DESC_SIZE ((uint32_t)sizeof(AdmaDescStruct))
 #define MIYOO_SD_ADMA_MAX_SECTORS (MIYOO_SD_BOUNCE_SECTORS - 1U)
@@ -49,7 +55,7 @@ static int32_t miyoo_sd_write_one(int32_t sector, const uint8_t* src);
 static RspErrEmType miyoo_sd_cmd12(IPEmType eIP);
 
 static inline uint32_t miyoo_sd_dma_addr(volatile uint8_t *buf) {
-    ewokos_addr_t phy = (ewokos_addr_t)buf - (ewokos_addr_t)MIYOO_SD_DMA_VIRT_OFFSET;
+    ewokos_addr_t phy = (ewokos_addr_t)buf - _sd_dma_virt_offset;
     return Hal_CARD_TransMIUAddr((uint32_t)phy);
 }
 
@@ -225,9 +231,19 @@ int32_t miyoo_sd_init(void) {
     _mmio_base = mmio_map();
     if(_mmio_base == 0)
         return -1;
-    _sector_buf = (uint8_t*)MIYOO_SD_BOUNCE_VIRT;
-    _adma_desc = (AdmaDescStruct*)(MIYOO_SD_BOUNCE_VIRT + MIYOO_SD_ADMA_DESC_OFFSET);
-    if(syscall3(SYS_MEM_MAP_NOCACHE, (ewokos_addr_t)_sector_buf, MIYOO_SD_BOUNCE_PHY, MIYOO_SD_BOUNCE_SIZE) == 0)
+    /* Bounce window VA: the last 1MB slot below the sys_dma window, i.e. the
+       top of the MMIO VA window (same slot the kernel SD driver uses). It is
+       outside the kernel-core range [KERNEL_BASE, KMALLOC_END) that
+       sys_mem_map protects (the old fixed P2V alias 0x87e00000 landed inside
+       it after the dynamic kmalloc rework and the mapping was refused), and
+       clear of the page the kernel maps at mmio.v_base + mmio.size. */
+    sys_info_t sysinfo;
+    syscall1(SYS_GET_SYS_INFO, (ewokos_addr_t)&sysinfo);
+    ewokos_addr_t bounce_va = sysinfo.sys_dma.v_base - MIYOO_SD_BOUNCE_VA_SLOT;
+    _sd_dma_virt_offset = bounce_va - MIYOO_SD_BOUNCE_PHY;
+    _sector_buf = (uint8_t*)bounce_va;
+    _adma_desc = (AdmaDescStruct*)(bounce_va + MIYOO_SD_ADMA_DESC_OFFSET);
+    if(syscall3(SYS_MEM_MAP_NOCACHE, bounce_va, MIYOO_SD_BOUNCE_PHY, MIYOO_SD_BOUNCE_SIZE) == 0)
         return -1;
 
     /*
