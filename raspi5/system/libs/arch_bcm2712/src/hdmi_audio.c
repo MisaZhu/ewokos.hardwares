@@ -41,7 +41,7 @@
  * Offsets inside the main MMIO window (relative to _mmio_base). Every HDMI0
  * bank sits below 0x04000000, so all of them are reached through the window
  * the kernel already maps; only the legacy dma32 engine needs its own
- * SYS_MEM_MAP_NOCACHE (see PI5_DMA32_* in mmio.h; capability-checked, no
+ * SYS_MEM_MAP (see PI5_DMA32_* in mmio.h; capability-checked, no
  * kernel whitelist).
  */
 #define PI5_HVS_OFF         0x00580000U
@@ -833,7 +833,7 @@ static int audio_map_windows(void) {
     syscall1(SYS_GET_SYS_INFO, (ewokos_addr_t)&sysinfo);
     _mmio_base = sysinfo.mmio.v_base;
 
-    if (syscall3(SYS_MEM_MAP_NOCACHE, (ewokos_addr_t)sysinfo.mmio.v_base,
+    if (syscall3(SYS_MEM_MAP, (ewokos_addr_t)sysinfo.mmio.v_base,
             (ewokos_addr_t)sysinfo.mmio.phy_base,
             (ewokos_addr_t)sysinfo.mmio.size) != sysinfo.mmio.v_base) {
         slog("hdmi-audio: main MMIO map failed\n");
@@ -847,7 +847,7 @@ static int audio_map_windows(void) {
      * and no kernel-side change.
      */
     ewokos_addr_t dma_vbase = _mmio_base + PI5_DMA32_WIN_OFF;
-    if (syscall3(SYS_MEM_MAP_NOCACHE, dma_vbase, PI5_DMA32_PHY, PI5_DMA32_WIN_SIZE)
+    if (syscall3(SYS_MEM_MAP, dma_vbase, PI5_DMA32_PHY, PI5_DMA32_WIN_SIZE)
             != dma_vbase) {
         slog("hdmi-audio: dma window map failed\n");
         return HDMI_AUDIO_ERR_MAP;

@@ -408,7 +408,7 @@ int main(int argc, char** argv) {
      * unmapped address. Failure is not fatal -- the card power-down is then
      * simply skipped and the PMIC still cuts the board.
      */
-    _emmc_mapped = (syscall3(SYS_MEM_MAP_NOCACHE,
+    _emmc_mapped = (syscall3(SYS_MEM_MAP,
             _mmio_base + PI5_EMMC_WIN_OFF,
             PI5_EMMC_PHY_WIN,
             PI5_EMMC_WIN_SIZE) == _mmio_base + PI5_EMMC_WIN_OFF);

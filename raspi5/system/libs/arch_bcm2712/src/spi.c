@@ -129,11 +129,11 @@ int bcm2712_spi_init(int bus) {
     sys_info_t sysinfo;
     syscall1(SYS_GET_SYS_INFO, (ewokos_addr_t)&sysinfo);
     _mmio_base = sysinfo.mmio.v_base;
-    syscall3(SYS_MEM_MAP_NOCACHE,
+    syscall3(SYS_MEM_MAP,
             (ewokos_addr_t)sysinfo.mmio.v_base,
             (ewokos_addr_t)sysinfo.mmio.phy_base,
             (ewokos_addr_t)sysinfo.mmio.size);
-    syscall3(SYS_MEM_MAP_NOCACHE,
+    syscall3(SYS_MEM_MAP,
             _mmio_base + PI5_RP1_WIN_OFF,
             PI5_RP1_PHY,
             PI5_RP1_WIN_SIZE);

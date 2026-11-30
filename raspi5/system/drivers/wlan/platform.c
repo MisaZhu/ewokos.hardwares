@@ -118,7 +118,7 @@ int pi5_platform_map(void)
     _mmio_base = sysinfo.mmio.v_base;
 
     ewokos_addr_t want = (ewokos_addr_t)_mmio_base + PI5_EMMC_WIN_OFF;
-    ewokos_addr_t mapped = syscall3(SYS_MEM_MAP_NOCACHE, want,
+    ewokos_addr_t mapped = syscall3(SYS_MEM_MAP, want,
             (ewokos_addr_t)PI5_EMMC_PHY_WIN,
             (ewokos_addr_t)PI5_EMMC_WIN_SIZE);
     if (mapped != want) {

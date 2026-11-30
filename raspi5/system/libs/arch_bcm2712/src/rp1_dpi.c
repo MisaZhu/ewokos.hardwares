@@ -142,14 +142,14 @@ static int rp1_dpi_map_windows(void) {
     syscall1(SYS_GET_SYS_INFO, (ewokos_addr_t)&sysinfo);
     _mmio_base = sysinfo.mmio.v_base;
 
-    if (syscall3(SYS_MEM_MAP_NOCACHE,
+    if (syscall3(SYS_MEM_MAP,
             (ewokos_addr_t)sysinfo.mmio.v_base,
             (ewokos_addr_t)sysinfo.mmio.phy_base,
             (ewokos_addr_t)sysinfo.mmio.size) != sysinfo.mmio.v_base) {
         slog("rp1-dpi: main mmio map failed\n");
         return -1;
     }
-    if (syscall3(SYS_MEM_MAP_NOCACHE,
+    if (syscall3(SYS_MEM_MAP,
             _mmio_base + PI5_RP1_WIN_OFF,
             (ewokos_addr_t)PI5_RP1_PHY,
             (ewokos_addr_t)PI5_RP1_WIN_SIZE) != _mmio_base + PI5_RP1_WIN_OFF) {
