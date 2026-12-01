@@ -37,9 +37,10 @@
 typedef struct { uint32_t address, data; } qcom8gen3_rpmh_batch_cmd_t;
 
 /* The kernel maps the RSC window before use (arch_vm or the same fixed
- * high window npu_pas uses).  Exposed as a macro so callers can relocate. */
+ * high window npu_pas uses).  Exposed as a macro so callers can relocate.
+ * Must stay in sync with NPU_RSC_WIN and clear of the BSP MMIO window. */
 #ifndef QCOM8GEN3_RH_RSC_WIN
-#define QCOM8GEN3_RH_RSC_WIN 0x5020300000ull
+#define QCOM8GEN3_RH_RSC_WIN 0x6000300000ull
 #endif
 
 static inline uint32_t rh_reg(unsigned tcs, uint32_t reg) {

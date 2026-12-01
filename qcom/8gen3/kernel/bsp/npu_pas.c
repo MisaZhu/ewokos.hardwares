@@ -77,11 +77,13 @@ static int scm_call(uint32_t fn, uint32_t info, uint64_t a, uint64_t b,
 }
 #endif
 
-/* Kernel-only Normal-NC windows. */
+/* Kernel-only Normal-NC windows.  SMEM/CMDB/RSC live at 0x6000xxxxxx, clear of
+ * the BSP MMIO window: the old 0x5020xxxxxx slots collided with low-MMIO after
+ * MMIO_BASE moved up a KMALLOC_MAX_SIZE slot (see adsp_pas.c). */
 #define QCOM8GEN3_NSP_WIN 0x5000000000ull
 #define QCOM8GEN3_SMEM_PHY 0x80900000ull
 #define QCOM8GEN3_SMEM_SIZE 0x200000ull
-#define QCOM8GEN3_SMEM_WIN 0x5020000000ull
+#define QCOM8GEN3_SMEM_WIN 0x6000000000ull
 
 
 static int probed;
@@ -152,8 +154,8 @@ static int nsp_probe(void) {
 }
 
 /* ---- minimal RPMh power-domain vote (cmd-db + apps RSC TCS) ---------- */
-#define NPU_CMDB_WIN  0x5020200000ull
-#define NPU_RSC_WIN   0x5020300000ull
+#define NPU_CMDB_WIN  0x6000200000ull
+#define NPU_RSC_WIN   0x6000300000ull
 #define NPU_CMDB_PHY  0x80860000ull
 #define NPU_CMDB_SIZE 0x20000u
 #define NPU_RSC_PHY   0x18220000ull
