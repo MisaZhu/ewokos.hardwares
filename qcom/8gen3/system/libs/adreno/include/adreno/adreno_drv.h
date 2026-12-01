@@ -44,6 +44,7 @@ typedef struct {
 	uint64_t     rptr_gpu;    /* last observed GPU read pointer         */
 	adreno_bo_t  scratch;     /* fence/timestamp memory (CACHE_FLUSH_TS)*/
 	adreno_bo_t  ib;          /* reusable indirect-buffer staging       */
+	adreno_bo_t  ib2;         /* staging of a job queued behind another */
 	uint64_t     fence_iova;  /* GPU addr of the fence dword (scratch[0])*/
 } adreno_ring_t;
 

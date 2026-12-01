@@ -85,6 +85,9 @@
 #define RING_SCRATCH_SIZE            4096u   /* fence dword lives at [0]  */
 #define RING_IB_SIZE                 (16u * 1024u)  /* 4096-dword IB max  */
 #define RING_GPU_SAMPLE_OFF          128u
+/* Fence dword of a job staged in ring->ib2 (scratch +0/+16/+32/+64 and
+   +128..159 are taken). */
+#define RING_FENCE2_OFF              48u
 /* a6xx.xml RBBM_PERFCTR_CP[0], configured by adreno_a6xx.c. */
 #define RBBM_PERFCTR_CP_0            0x0400u
 
@@ -131,13 +134,18 @@ static int g_wait_adaptive = 1;
 static uint32_t g_wait_busy = RING_SUBMIT_BUSY_TRIES;
 static uint32_t g_wait_busy_cl = RING_DEFER_BUSY_TRIES;
 /* The one submission whose fence has not been collected yet (deferred compute
-   dispatch).  Guarded by g_submit_lock; every submission collects it first, so
-   the staging IB and the fence word are never reused under a running job. */
+   dispatch).  Guarded by g_submit_lock.  Every submission collects it before
+   it returns, so there is never more than one outside the lock; a deferred
+   one may first queue itself behind it, using the other staging IB and fence
+   word (slot), so the GPU goes from one job to the next without waiting for
+   the CPU (devcmd /dev/g2d submit queue <0|1>). */
 static struct {
 	int active;
+	int slot;
 	uint32_t fence;
 	uint64_t start;
 } g_deferred;
+static int g_queue = 1;
 static int g_profile_enabled;
 static int g_gpu_profile_enabled;
 typedef struct {
@@ -165,6 +173,8 @@ int adreno_ring_cmd(int argc, char **argv, char *buf, uint32_t len) {
 			g_wait_adaptive = value;
 		else if (strcmp(argv[1], "profile") == 0)
 			__atomic_store_n(&g_profile_enabled, value, __ATOMIC_RELAXED);
+		else if (strcmp(argv[1], "queue") == 0)
+			g_queue = value;
 		else if (strcmp(argv[1], "gpu") == 0)
 			g_gpu_profile_enabled = value;
 		else if (strcmp(argv[1], "geom") == 0)
@@ -189,12 +199,12 @@ int adreno_ring_cmd(int argc, char **argv, char *buf, uint32_t len) {
 	else if (argc != 1) rc = -1;
 	if (!rc) {
 		uint64_t n = g_stats.jobs ? g_stats.jobs : 1;
-		snprintf(buf, len, "submit adaptive=%d profile=%d geom=%d bin=%d chain=%d busy=%u clbusy=%u n=%llu err=%llu "
+		snprintf(buf, len, "submit adaptive=%d profile=%d geom=%d bin=%d chain=%d queue=%d busy=%u clbusy=%u n=%llu err=%llu "
 		         "avg_us lock=%llu stage=%llu wait=%llu check=%llu max_wait=%llu "
 		         "spins=%llu parks=%llu short=%llu spin_fail=%llu "
 		         "gpu=%d gpu_n=%llu gpu_ns=%llu cp_khz=%llu",
 		         g_wait_adaptive, g_profile_enabled, adreno_3d_geom_batch(-1),
-		         adreno_3d_geom_bin(-1), adreno_3d_cl_chain(-1),
+		         adreno_3d_geom_bin(-1), adreno_3d_cl_chain(-1), g_queue,
 		         (unsigned)__atomic_load_n(&g_wait_busy, __ATOMIC_RELAXED),
 		         (unsigned)__atomic_load_n(&g_wait_busy_cl, __ATOMIC_RELAXED),
 		         (unsigned long long)g_stats.jobs, (unsigned long long)g_stats.errors,
@@ -511,11 +521,18 @@ int adreno_ring_init(adreno_dev_t *d) {
 		return -3;
 	}
 	ring->ib.iova = ring->ib.pa;
+	/* optional: without it a deferred job waits for the one ahead */
+	if (adreno_bo_alloc(&ring->ib2, RING_IB_SIZE) == 0)
+		ring->ib2.iova = ring->ib2.pa;
+	else
+		memset(&ring->ib2, 0, sizeof(ring->ib2));
 
 	/* The hw_apriv RPTR shadow is allocated before CB0 initialization so its
 	   privileged PTE is present before the SMMU is enabled. */
 	if (!d->rptr_shadow.va || !d->rptr_shadow.iova) {
 		slog("adreno_ring: rptr shadow is not mapped\n");
+		if (ring->ib2.va)
+			adreno_bo_free(&ring->ib2);
 		adreno_bo_free(&ring->ib);
 		adreno_bo_free(&ring->scratch);
 		adreno_bo_free(&ring->bo);
@@ -610,7 +627,9 @@ static int ring_collect_deferred(adreno_dev_t *d, void *sample) {
 	g_deferred.active = 0;
 	if (d->wedged)
 		return ADRENO_E_WEDGED;
-	volatile uint32_t *fence_mem = (volatile uint32_t *)d->ring.scratch.va;
+	volatile uint32_t *fence_mem = (volatile uint32_t *)
+		((uint8_t *)d->ring.scratch.va +
+		 (g_deferred.slot ? RING_FENCE2_OFF : 0u));
 	if (ring_wait_submit(d, g_deferred.start, fence_mem, g_deferred.fence,
 	                     (submit_stats_t *)sample,
 	                     __atomic_load_n(&g_wait_busy_cl, __ATOMIC_RELAXED)) != 0) {
@@ -656,9 +675,12 @@ int adreno_ring_finish(adreno_dev_t *d) {
 static int ring_submit(adreno_dev_t *d, const uint32_t *cmds, uint32_t dwords,
                        int defer) {
 	adreno_ring_t *ring = &d->ring;
+	adreno_bo_t *ib = &ring->ib;
 	volatile uint32_t *fence_mem;
+	uint64_t fence_iova = ring->fence_iova;
 	uint32_t fence;
 	int rc;
+	int queued = 0;
 	uint64_t start;
 	int trace = 0;
 	int gpu_profile;
@@ -679,11 +701,24 @@ static int ring_submit(adreno_dev_t *d, const uint32_t *cmds, uint32_t dwords,
 	}
 	start = kernel_tic_ms(0);
 
-	/* a deferred compute job still owns the staging IB and the fence word */
-	rc = ring_collect_deferred(d, profile ? &sample : NULL);
+	/* a deferred compute job still owns its staging IB and fence word: wait
+	   for it, or queue behind it in the other pair and wait afterwards */
+	if (defer && !gpu_profile && g_queue && g_deferred.active && !d->wedged &&
+	    ring->ib2.va && ring_freewords(d) >= 32) {
+		queued = 1;
+		if (!g_deferred.slot) {
+			ib = &ring->ib2;
+			fence_iova += RING_FENCE2_OFF;
+		}
+	}
+	else {
+		rc = ring_collect_deferred(d, profile ? &sample : NULL);
+		if (rc != ADRENO_OK) {
+			if (profile) collected = profile_ns();
+			goto out;
+		}
+	}
 	if (profile) collected = profile_ns();
-	if (rc != ADRENO_OK)
-		goto out;
 
 	if (d->wedged) {
 		rc = ADRENO_E_WEDGED;
@@ -700,7 +735,7 @@ static int ring_submit(adreno_dev_t *d, const uint32_t *cmds, uint32_t dwords,
 		rc = ADRENO_E_DECLINED;
 		goto out;
 	}
-	if (dwords > ring->ib.size / sizeof(uint32_t)) {
+	if (dwords > ib->size / sizeof(uint32_t)) {
 		rc = ADRENO_E_DECLINED;
 		goto out;
 	}
@@ -711,7 +746,7 @@ static int ring_submit(adreno_dev_t *d, const uint32_t *cmds, uint32_t dwords,
 	   its own wait - the GPU is already stuck, so this is a wedge, not a
 	   decline (the staging IB may still be in flight and must not be
 	   overwritten below). */
-	if (ring_freewords(d) < 32) {
+	if (!queued && ring_freewords(d) < 32) {
 		if (ring_wait_submit(d, start, NULL, 0, profile ? &sample : NULL,
 		                     __atomic_load_n(&g_wait_busy, __ATOMIC_RELAXED)) != 0) {
 			ring_mark_wedged(d, "ring did not drain before submit");
@@ -725,13 +760,14 @@ static int ring_submit(adreno_dev_t *d, const uint32_t *cmds, uint32_t dwords,
 	if (trace)
 		slog("adreno_trace: begin next=%u words=%u shadow=%u wptr=%u\n",
 		     d->fence + 1u, dwords, ((volatile uint32_t *)d->rptr_shadow.va)[0], get_wptr(ring));
-	memcpy(ring->ib.va, cmds, dwords * 4u);
+	memcpy(ib->va, cmds, dwords * 4u);
 	adreno_wmb();
 
 	fence = ++d->fence;
 	if (fence == 0)
 		fence = ++d->fence; /* zero means not completed, including at wrap */
-	fence_mem = (volatile uint32_t*)ring->scratch.va;
+	fence_mem = (volatile uint32_t*)((uint8_t *)ring->scratch.va +
+	                                 (fence_iova - ring->fence_iova));
 	fence_mem[0] = 0;
 	adreno_wmb();
 	if (gpu_profile)
@@ -739,8 +775,8 @@ static int ring_submit(adreno_dev_t *d, const uint32_t *cmds, uint32_t dwords,
 
 	/* CP_INDIRECT_BUFFER_PFE (0x3f): iova_lo, iova_hi, dword count. */
 	rb_pkt7(ring, CP_INDIRECT_BUFFER, 3);
-	rb_emit(ring, (uint32_t)(ring->ib.iova & 0xffffffffu));
-	rb_emit(ring, (uint32_t)(ring->ib.iova >> 32));
+	rb_emit(ring, (uint32_t)(ib->iova & 0xffffffffu));
+	rb_emit(ring, (uint32_t)(ib->iova >> 32));
 	rb_emit(ring, dwords);
 	if (gpu_profile) {
 		/* CP must observe shader completion before the ending sample.
@@ -753,8 +789,8 @@ static int ring_submit(adreno_dev_t *d, const uint32_t *cmds, uint32_t dwords,
 	/* CACHE_FLUSH_TS fence: writes `fence` to fence_iova when flushed. */
 	rb_pkt7(ring, CP_EVENT_WRITE, 4);
 	rb_emit(ring, CP_EVENT_WRITE_0_EVENT(CACHE_FLUSH_TS) | CP_EVENT_WRITE_0_IRQ);
-	rb_emit(ring, (uint32_t)(ring->fence_iova & 0xffffffffu));
-	rb_emit(ring, (uint32_t)(ring->fence_iova >> 32));
+	rb_emit(ring, (uint32_t)(fence_iova & 0xffffffffu));
+	rb_emit(ring, (uint32_t)(fence_iova >> 32));
 	rb_emit(ring, fence);
 
 	if (trace)
@@ -769,11 +805,16 @@ static int ring_submit(adreno_dev_t *d, const uint32_t *cmds, uint32_t dwords,
 	if (defer && !gpu_profile) {
 		/* the fence, the fault check and the caller's buffers stay owned by
 		   this job until the next submission or adreno_ring_finish() */
+		rc = ADRENO_OK;
+		retired = posted;
+		if (queued) {
+			rc = ring_collect_deferred(d, profile ? &sample : NULL);
+			if (profile) retired = profile_ns();
+		}
 		g_deferred.active = 1;
+		g_deferred.slot = ib == &ring->ib2;
 		g_deferred.fence = fence;
 		g_deferred.start = start;
-		retired = posted;
-		rc = ADRENO_OK;
 		goto out;
 	}
 	int wait_rc = ring_wait_submit(d, start, fence_mem, fence, profile ? &sample : NULL,
