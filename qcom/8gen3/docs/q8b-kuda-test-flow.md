@@ -346,6 +346,7 @@ python3 tools/gen_gemv.py q6k3 1 4 shaders/q6k_gemv3.comp 4
 - 小算子在 bench 里每次约 10 µs，其中 GPU 侧很少：把 dispatch 的各段状态重复发一遍都测不出增加，把 `CP_EXEC_CS` 重复一遍（等于多执行一次）vec_add 只多 0.8 µs、rmsnorm 多 6 µs、attention 多 9 µs。其余推断是 CPU 侧每个 launch 的处理和提交之间的空档（未直接测量），所以靠批量、串联和提前构建来压，而不是改 dispatch 的状态。
 - Q4_K 头部表的段长取 2 最好；4 和 8 在 K=8192 的形状上更慢。
 - Q4_K 的时间不是指令条数决定的：把每 pass 的 prologue 少写约 55 条槽（行偏移改增量）反而略慢。用只去掉某一类读取、数值不对的测量镜像分解 32768×2048（0.900 ms）：去掉权重读取省 25%，去掉 x 读取省 9%，去掉块头读取省 3%，去掉 shared 读取省 7%，四类全去掉仍要 0.427 ms（纯运算和 barrier）。把 min 项从内循环挪走最多只值 3%，不值得为它改结构。
+- 小算子里 argmax（128256 项，约 67 µs）和 attention decode（plen=30，约 19 µs）都远超它们的数据量所需，是延迟受限而不是 lane 不够：argmax 每 lane 读 16 个而不是 8 个更慢，attention 把一个位置的点积分给 2/4 个 lane 也略慢。rmsnorm 去掉第二个 barrier（各 lane 冗余求和）或改成 32 lane 单 wave 都更慢。workgroup 线程数在 `kuda/src/image.c`、`bsp_cl.c`、`g2dd.c` 三处都限死 256（驱动本身允许 1024）；三处一起放宽后 512 线程的 argmax 只快 10%（约 0.03%/step），1024 线程更慢，不值得为此改共享驱动。
 - 每次 dispatch 开头的 `CACHE_INVALIDATE` 不能省：只在连续同一 kernel 时去掉，小算子每次快 1.5–3 µs；对所有 dispatch 去掉时 `gemv+rms` 对拍失败，llm 端到端也没有变快。`WAIT_FOR_IDLE`、静态寄存器表、`SET_MARKER`、shader 预载逐项去掉都测不出差别。
 
 ## 13. 其他注意事项
