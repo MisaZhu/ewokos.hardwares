@@ -71,6 +71,28 @@ static uint32_t _esp_start = 0;
 static uint32_t _esp_sectors = 0;
 static int _usb_pid = -1;
 
+/* In-memory trace, flushed to a file ONLY after all MSC I/O is done. Writing
+ * a log file concurrently with MSC reads starves the shared usbhostd and
+ * wedges the box, so we buffer here and write once at the very end. */
+static char _log[8192];
+static int _logpos = 0;
+#define ESP_LOG(...) do { \
+    if (_logpos < (int)sizeof(_log) - 1) \
+        _logpos += snprintf(_log + _logpos, sizeof(_log) - _logpos, __VA_ARGS__); \
+} while (0)
+static void esp_log_flush(void) {
+    int fd = open("/home/root/esp.log", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd >= 0) {
+        ssize_t off = 0;
+        while (off < _logpos) {
+            ssize_t n = write(fd, _log + off, _logpos - off);
+            if (n <= 0) break;
+            off += n;
+        }
+        close(fd);
+    }
+}
+
 /* Use the existing USB owner: opening the SD backend or creating another
  * xHCI owner would disturb a live USB-root system. */
 static int usb_io(int write, int32_t sector, void* buf, uint32_t count) {
@@ -85,8 +107,10 @@ static int usb_io(int write, int32_t sector, void* buf, uint32_t count) {
         PF->init(&in)->addi(&in, sector)->addi(&in, n);
         if (write) PF->add(&in, p, n * SECTOR_SIZE);
         PF->init(&out);
+        ESP_LOG("[esp] msc %s sector=%d n=%u begin\n", write ? "W" : "R", sector, n);
         int ret = dev_cntl_by_pid(_usb_pid,
                 write ? USBMSC_CMD_WRITE : USBMSC_CMD_READ, &in, &out);
+        ESP_LOG("[esp] msc %s sector=%d n=%u ret=%d\n", write ? "W" : "R", sector, n, ret);
         if (ret == 0 && !write) {
             int32_t len = 0;
             void* data = proto_read(&out, &len);
@@ -99,6 +123,13 @@ static int usb_io(int write, int32_t sector, void* buf, uint32_t count) {
         sector += n;
         count -= n;
         p += n * SECTOR_SIZE;
+        /* The ESP and the ext3 rootfs live on the SAME USB MSC disk, served
+         * by one usbhostd. sdfsd rootfs I/O (sshd, vfsd workers) shares that
+         * server; if espwrite fires MSC commands back-to-back it starves
+         * sdfsd, piles up vfsd workers and wedges the whole fork chain.
+         * Yield after EVERY command (FAT reads are mostly single-sector
+         * calls) so rootfs readers keep getting the server. */
+        usleep(5000);
     }
     return 0;
 }
@@ -463,38 +494,51 @@ static int rm_file(const char* name) {
     return ret;
 }
 
+/* Drain stdio to sshd before exiting: the embedded sshd can drop queued
+ * unbuffered output if the process exits immediately after its last write. */
+#define ESP_EXIT(code) do { esp_log_flush(); fflush(stdout); fflush(stderr); usleep(300000); return (code); } while(0)
+
 int main(int argc, char** argv) {
     fat32_t fat;
     int ret = 1;
 
     setbuf(stdout, NULL);
+    setbuf(stderr, NULL);
+    ESP_LOG("[esp] start argc=%d\n", argc);
     if (argc >= 3 && strcmp(argv[1], "-u") == 0) {
         fsinfo_t info;
         if (vfs_get_by_name(argv[2], &info) != 0 || info.mount_pid < 0) {
+            ESP_LOG("[esp] USB device %s not found\n", argv[2]);
             printf("espwrite: USB device not found\n");
-            return 1;
+            ESP_EXIT(1);
         }
         _usb_pid = info.mount_pid;
+        ESP_LOG("[esp] usb_pid=%d\n", _usb_pid);
         argc -= 2;
         argv += 2;
     }
     if (argc < 2) {
         printf("usage: espwrite [-u /dev/usb0] list|get|put|rm|boot ...\n");
-        return 1;
+        ESP_EXIT(1);
     }
     if (_usb_pid < 0 && bsp_sd_init_physical() != 0) {
+        ESP_LOG("[esp] SD init failed\n");
         printf("espwrite: user-space SD init failed\n");
-        return 1;
+        ESP_EXIT(1);
     }
     if (find_esp() != 0) {
+        ESP_LOG("[esp] find_esp failed\n");
         sd_quit();
-        return 1;
+        ESP_EXIT(1);
     }
+    ESP_LOG("[esp] ESP start=%u sectors=%u cmd=%s\n",
+            _esp_start, _esp_sectors, argv[1]);
 
     if (strcmp(argv[1], "list") == 0) {
         if (fat_open(&fat) != 0) {
+            ESP_LOG("[esp] fat_open failed\n");
             sd_quit();
-            return 1;
+            ESP_EXIT(1);
         }
         printf("espwrite: root listing\n");
         fat32_node_t root;
@@ -515,6 +559,7 @@ int main(int argc, char** argv) {
     } else {
         printf("usage: espwrite [-u /dev/usb0] list|get|put|rm|boot ...\n");
     }
+    ESP_LOG("[esp] done ret=%d\n", ret);
     sd_quit();
-    return ret ? 1 : 0;
+    ESP_EXIT(ret ? 1 : 0);
 }
