@@ -53,7 +53,7 @@ extern int q8b_shared_rpmh_bcm_max(const char *name);
 
 #define ADSP_SMEM_PHY     0x80900000ull
 #define ADSP_SMEM_SIZE    0x200000ull
-#define ADSP_SMEM_WIN     0x5020000000ull
+#define ADSP_SMEM_WIN     0x6000000000ull  /* shared SMEM VA with adsp_pas/npu_pas; clear of MMIO */
 
 #define ADSP_SMP2P_IN     443u
 #define ADSP_SMP2P_OUT    429u
