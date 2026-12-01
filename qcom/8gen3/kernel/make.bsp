@@ -1,5 +1,9 @@
 CFLAGS += -I./bsp
 
+# shm virtual window (SHM_MAX_SIZE) follows this default: a 4B-parameter
+# Q4_K_M model needs ~2.5GB of device buffers, well past the 1G default.
+CFLAGS += -DCONTIG_PHY_RANGE_DEFAULT='(4ull*GB)'
+
 ARCH_OBJS += $(BSP_DIR)/hw_info_arch.o \
 	$(BSP_DIR)/start.o \
 	$(BSP_DIR)/dbg.o \

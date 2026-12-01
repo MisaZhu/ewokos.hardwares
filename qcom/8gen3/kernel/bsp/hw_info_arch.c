@@ -415,17 +415,25 @@ ewokos_addr_t arch_allocable_pt_span(void) {
 }
 
 /*
- * DMA-reachable physical range. Board DMA masters (SDCC, USB, Adreno SMMU
- * identity iova=pa) are kept within the 32-bit physical reach, matching the
- * find_memory_pool 4GB clamp. The floor stays at allocable_phy_mem_base (a
- * constraint over the general heap, never the kernel core); firmware regions
- * inside the window are already kept out of the heap by kalloc_arch().
+ * DMA-reachable physical range: all of DRAM. The Adreno SMMU identity map
+ * covers [0, 64GB) with 40-bit output addresses and every GPU address
+ * register is written lo+hi, so shm segments (GPU buffers, CPU-blitted
+ * display canvases) can live above 4GB. The 32-bit masters - SDCC ADMA,
+ * XHCI without AC64, the WLAN arenas, NVMe PRP, the DSI TX buffer - all draw
+ * from sys_dma instead, which arch_reserve_memory_pools() keeps below 4GB.
+ * The floor stays at allocable_phy_mem_base (a constraint over the general
+ * heap, never the kernel core); firmware regions inside the window are
+ * already kept out of the heap by kalloc_arch().
  */
 void arch_dma_range(ewokos_addr_t* base, ewokos_addr_t* top) {
     *base = _sys_info.allocable_phy_mem_base;
     *top = _sys_info.allocable_phy_mem_top;
-    if(*top > (1ULL << 32))
-        *top = (1ULL << 32);
+}
+
+int32_t arch_relocate_dma_high(void) {
+    /* Draw shm runs from above 4GB so the low bank stays one contiguous
+     * region for the 32-bit masters' sys_dma. */
+    return 1;
 }
 
 int32_t arch_reserve_memory_pools(void) {
@@ -440,7 +448,20 @@ int32_t arch_reserve_memory_pools(void) {
     }
     /* sys_dma is a DMA-reachable range over general RAM that dma_alloc draws
        from dynamically - its pages stay in the heap. The BSP-managed layout
-       (allocable_phy_mem_top) was published in sys_info_init_arch. */
+       (allocable_phy_mem_top) was published in sys_info_init_arch.
+       Publish it here rather than letting sys_info_config() derive it from
+       arch_dma_range(): that range now spans all of DRAM for the GPU, while
+       dma_alloc callers (SDCC, XHCI, WLAN, NVMe, DSI) need 32-bit reach. */
+    ewokos_addr_t dbase = ALIGN_UP(_sys_info.allocable_phy_mem_base, PAGE_SIZE);
+    ewokos_addr_t dtop = _sys_info.allocable_phy_mem_top;
+    if(dtop > (1ULL << 32))
+        dtop = 1ULL << 32;
+    dtop = ALIGN_DOWN(dtop, PAGE_SIZE);
+    if(dtop > dbase) {
+        _sys_info.sys_dma.phy_base = dbase;
+        _sys_info.sys_dma.size = dtop - dbase;
+        _sys_info.sys_dma.v_base = DMA_V_BASE;
+    }
     return 1;
 }
 
