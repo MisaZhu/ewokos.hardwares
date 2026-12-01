@@ -27,6 +27,10 @@ $(EXTRA_LIBS_DIR)/xpt2046/src/xpt2046.o: $(EXTRA_LIBS_DIR)/xpt2046/src/xpt2046.c
 $(EXTRA_LIBS_DIR)/xpt2046/src/tp_filter.o: $(EXTRA_LIBS_DIR)/xpt2046/src/tp_filter.c $(EXTRA_LIBS_DIR)/xpt2046/include/xpt2046/tp_filter.h
 	$(CC) $(CFLAGS) -c -o $@ $(EXTRA_LIBS_DIR)/xpt2046/src/tp_filter.c
 
+# Flat objects live outside $(ARCH)/, so make.rule's DEP_FILES find never
+# picks their .d sidecars up: include them here or header changes go unnoticed.
+-include $(TASK_OBJS:.o=.d)
+
 $(TASK): $(TASK_OBJS) \
 		$(SDK_DIR)/lib/libewoksys.a \
 		$(SDK_DIR)/lib/libdisplay.a \
