@@ -6,6 +6,13 @@
 #include <pthread.h>
 #include <time.h>
 #include "../../adrenocompiler/port/mesa_config.h"
+/* Host-only: the shared device config deliberately leaves HAVE_SYSCONF
+ * undefined (no sysconf in the EwokOS userland), but the host oracle runs
+ * on Linux where os_misc.c's sysconf path is the only portable branch.
+ * Without it os_get_total_physical_memory/os_get_page_size #error out. */
+#ifndef HAVE_SYSCONF
+#define HAVE_SYSCONF 1
+#endif
 #if defined(__clang__)
 #undef HAVE___BUILTIN_ADD_OVERFLOW_P
 #undef HAVE___BUILTIN_SUB_OVERFLOW_P

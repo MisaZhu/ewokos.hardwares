@@ -3,7 +3,7 @@ SYS_DIR=$(ewokos)/system
 include $(SYS_DIR)/platform/$(ARCH)/make.rule
 
 BUILD_DIR = $(SYS_DIR)/build_$(ARCH)/$(HW)
-CORE_DIR = $(SYS_DIR)/basic/libs/kuda
+CORE_DIR = $(ewokos)/projects/kuda/libs/kuda
 OPS_DIR = $(ewokos)/projects/kuda/libs/kuda/ops
 KUDA_LIB = $(BUILD_DIR)/lib/libkuda.a
 BSP_LIB = $(BUILD_DIR)/lib/libkudabsp.a
@@ -18,10 +18,19 @@ CFLAGS += -I$(CORE_DIR)/include -I$(CORE_DIR)/src -Iinclude \
 
 BSP_OBJS = $(ARCH)/src/backend.o $(ARCH)/src/image.o
 OPS_CU = $(wildcard $(OPS_DIR)/*.cu)
+# The projects/kuda ops tree is optional: when absent, libkuda.a's weak
+# kuda_sim_module_ops fallback (bsp_default.c) applies and the q8b image
+# path still works, so only pull sim objects whose sources exist.
+OPS_SIM_SRC = $(wildcard $(OPS_DIR)/sim_kernels.c $(OPS_DIR)/sim_perf.c)
 OPS_OBJS = $(patsubst $(OPS_DIR)/%.cu,$(ARCH)/ops/%.o,$(OPS_CU)) \
-	$(ARCH)/ops/sim_kernels.o $(ARCH)/ops/sim_perf.o
+	$(patsubst $(OPS_DIR)/%.c,$(ARCH)/ops/%.o,$(OPS_SIM_SRC))
 
-all: $(KUDA_LIB) $(BSP_LIB) $(IMAGE) $(TEST)
+all: $(KUDA_LIB) $(BSP_LIB) $(IMAGE)
+
+# The test links libg2dclient/libewoksys/libgloss/libopenlibm, which are not
+# staged yet during the basic_sys libs phase on a fresh SDK; the machine
+# gui_sys target builds it after gui/libs installs libg2dclient.
+test: $(TEST)
 
 $(KUDA_LIB):
 	$(MAKE) -C $(CORE_DIR) ARCH=$(ARCH) HW=$(HW)
@@ -64,4 +73,4 @@ clean:
 	rm -f $(BSP_LIB) $(IMAGE) $(TEST)
 	$(MAKE) -C $(CORE_DIR) ARCH=$(ARCH) HW=$(HW) clean
 
-.PHONY: all clean
+.PHONY: all test clean

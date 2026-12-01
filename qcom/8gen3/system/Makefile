@@ -143,6 +143,9 @@ GUI_DRIVERS = displaymand consoled fontd g2dd usbhostd hid_keybd hid_moused \
 gui_sys: basic_sys
 	$(MAKE) -C $(SYS_ROOT_DIR)/gui mkdirs
 	$(MAKE) -C $(SYS_ROOT_DIR)/gui/libs
+	# kuda_vec_add links libg2dclient (staged just above) plus the basic-phase
+	# libc archives, so it can only link here, not in the basic_sys libs phase.
+	$(MAKE) -C libs/kuda test
 	$(MAKE) -C $(SYS_ROOT_DIR)/gui/bin
 	$(MAKE) -C $(SYS_ROOT_DIR)/gui/sbin
 	for d in $(GUI_DRIVERS); do $(MAKE) -C $(SYS_ROOT_DIR)/gui/drivers/$$d || exit 1; done

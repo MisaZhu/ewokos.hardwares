@@ -7,8 +7,9 @@ ADRENO := $(abspath ../adreno)
 HERE := $(abspath tools)
 OUT ?= /tmp/qcom8gen3-kuda
 IMAGE ?= $(OUT)/ops.q8b
-HOST_CC ?= clang
-HOST_CXX ?= clang++
+# Prefer clang; fall back to gcc/g++ when clang is not installed.
+HOST_CC ?= $(shell command -v clang >/dev/null 2>&1 && echo clang || echo gcc)
+HOST_CXX ?= $(shell command -v clang++ >/dev/null 2>&1 && echo clang++ || echo g++)
 HOST_AR ?= ar
 INC := -I$(FE)/include -I$(FE)/mesa/include -I$(FE)/mesa/src \
  -I$(FE)/mesa/src/compiler -I$(FE)/mesa/src/compiler/glsl \
