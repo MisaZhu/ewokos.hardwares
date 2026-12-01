@@ -17,6 +17,7 @@
  *   espwrite boot <kernel.bin> <BOOTAA64.EFI>
  *   espwrite -u /dev/usb0 list|get|put|rm|boot ...
  *   espwrite -n list|get|put|rm|boot ...
+ *   espwrite -n -p 2 list|get|put|rm ...     (GPT partition 2 instead of the ESP)
  *
  * Every put is read back and compared before it reports success.  The tool
  * uses the existing usbhostd in USB mode; the SDCC2 probe in default SD mode
@@ -74,6 +75,10 @@ static uint32_t _esp_start = 0;
 static uint32_t _esp_sectors = 0;
 static int _usb_pid = -1;
 static int _nvme_pid = -1;
+/* -p <n>: use GPT partition n (1-based, any type) instead of the first
+ * partition typed as ESP.  Needed where the loader payload lives on a
+ * separate FAT32 BOOT partition (e.g. tw220: p1 ESP, p2 BOOT with /q8b/). */
+static uint32_t _part_index = 0;
 
 /* Use the existing USB owner: opening the SD backend or creating another
  * xHCI owner would disturb a live USB-root system. */
@@ -245,22 +250,33 @@ static int find_esp(void) {
         return -1;
     }
 
+    static const uint8_t zero_guid[16] = { 0 };
     for (uint32_t i = 0; i < hdr->entry_count; i++) {
         gpt_entry_t* e = (gpt_entry_t*)(entries + i * hdr->entry_size);
-        if (memcmp(e->type_guid, _esp_type, sizeof(_esp_type)) == 0) {
+        int hit;
+        if (_part_index != 0)
+            hit = (i + 1 == _part_index) &&
+                    memcmp(e->type_guid, zero_guid, sizeof(zero_guid)) != 0;
+        else
+            hit = memcmp(e->type_guid, _esp_type, sizeof(_esp_type)) == 0;
+        if (hit) {
             if (e->first_lba > e->last_lba || e->last_lba > 0x7fffffffULL)
                 break;
             _esp_start = (uint32_t)e->first_lba;
             _esp_sectors = (uint32_t)(e->last_lba - e->first_lba + 1);
-            printf("espwrite: ESP partition %u lba=%u..%llu (%u MiB)\n",
-                    i + 1, _esp_start,
+            printf("espwrite: %s partition %u lba=%u..%llu (%u MiB)\n",
+                    _part_index != 0 ? "GPT" : "ESP", i + 1, _esp_start,
                     (unsigned long long)e->last_lba, _esp_sectors / 2048U);
             found = 0;
             break;
         }
     }
-    if (found != 0)
-        printf("espwrite: EFI System Partition not found\n");
+    if (found != 0) {
+        if (_part_index != 0)
+            printf("espwrite: GPT partition %u not found or empty\n", _part_index);
+        else
+            printf("espwrite: EFI System Partition not found\n");
+    }
     free(entries);
     free(sector);
     return found;
@@ -553,8 +569,18 @@ int main(int argc, char** argv) {
         argc -= 1;
         argv += 1;
     }
+    if (argc >= 3 && strcmp(argv[1], "-p") == 0) {
+        _part_index = (uint32_t)atoi(argv[2]);
+        if (_part_index == 0 || _part_index > 128) {
+            printf("espwrite: bad partition index %s\n", argv[2]);
+            return 1;
+        }
+        argc -= 2;
+        argv += 2;
+    }
     if (argc < 2) {
-        printf("usage: espwrite [-u /dev/usb0 | -n] list|get|put|rm|boot ...\n");
+        printf("usage: espwrite [-u /dev/usb0 | -n] [-p <part>] "
+               "list|get|put|rm|boot ...\n");
         return 1;
     }
     if (_usb_pid < 0 && _nvme_pid < 0 && bsp_sd_init_physical() != 0) {
@@ -588,7 +614,8 @@ int main(int argc, char** argv) {
         if (ret == 0)
             ret = put_file(argv[3], "EFI/BOOT/BOOTAA64.EFI");
     } else {
-        printf("usage: espwrite [-u /dev/usb0] list|get|put|rm|boot ...\n");
+        printf("usage: espwrite [-u /dev/usb0 | -n] [-p <part>] "
+               "list|get|put|rm|boot ...\n");
     }
     sd_quit();
     return ret ? 1 : 0;
