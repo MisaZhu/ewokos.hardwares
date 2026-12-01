@@ -4,7 +4,7 @@
 # ksplit lane groups of a workgroup share the same rows and split each row's blocks,
 # which shortens a wave (the per-launch floor) without adding x loads per row.
 # The shipped shaders (W x R x ksplit picked by board measurement; Q4_K takes W=1 only):
-#   q4k 1 4 shaders/q4k_gemv.comp 2      q4k3 1 4 shaders/q4k_gemv3.comp 2
+#   q4k 1 4 shaders/q4k_gemv.comp 2      q4k3 1 8 shaders/q4k_gemv3.comp 1
 #   q6k 1 4 shaders/q6k_gemv.comp 4      q6k3 1 4 shaders/q6k_gemv3.comp 4
 # Q8B_ALIAS=1 makes every row read the first 16 rows (cache-resident bandwidth probe);
 # Q8B_NO_RPG=1 drops the rows-per-group tag so a bench can choose the workgroup count.
@@ -46,11 +46,10 @@ def tail(A, R, LG, S):
         A('        }')
         A('        barrier();')
         part = tree([f'red[sb + {g * LG * R}u]' for g in range(S)])
-    first = 'lane' if S == 1 else f'seg == 0u ? lane : {R}u'
-    A(f'        for (uint r = {first}; r < {R}u; r += {LG}u) {{')
-    A('            uint row = rb + r;')
+    A(f'        if ({"" if S == 1 else "seg == 0u && "}lane < {R}u) {{')
+    A('            uint row = rb + lane;')
     A('            if (row < n) {')
-    A(f'                uint sb = li * {R}u + r;')
+    A(f'                uint sb = li * {R}u + lane;')
     A(f'                y[row] = {part};')
     A('            }')
     A('        }')
@@ -146,7 +145,7 @@ def q4k(W, R, S=1):
     A('        }')
     tail(A, R, LG, S)
     return '\n'.join(s) + '\n'
-def q6k(Wq, R, S=1):
+def q6k(Wq, R, S=1, fused=False):
     LG = 16 // Wq; RPW = (64 // LG // S) * R
     s = [HEAD.rstrip('\n')] + ([] if NO_RPG else [f'// q8b_rows_per_group {RPW}']) + [f'shared float red[{64*R}];', 'void main() {']; A = s.append
     A('    uint li = gl_LocalInvocationID.x;')
@@ -161,10 +160,25 @@ def q6k(Wq, R, S=1):
     A('    uint soff = 48u + g * 2u;')               # words: scales run
     A('    uint ssh = (l0 >> 4) * 8u;')
     A('    uint n = uint(p3);'); A('    uint last = n - 1u;')
-    A(f'    for (uint base = gl_WorkGroupID.x * {RPW}u; base < n; base += groups * {RPW}u) {{')
-    loop, x0, w0off = split(A, S, R, 210)
-    for r in range(R):
-        A(f'        uint o{r} = {rowidx(r)} * unb * 210u;'); A(f'        float a{r} = 0.0;')
+    # the fused shader is faster with the block split computed up front (37.6 against
+    # 32.1 GB/s for q/k/v), the single one is not (44.4 against 45.7 GB/s): measured
+    if fused and S > 1:
+        A(f'    uint b0 = seg * unb / {S}u;'); A(f'    uint b1 = (seg + 1u) * unb / {S}u;')
+        A(f'    uint rbo = (grp / {S}u) * {R}u;'); A('    uint xo0 = xbase + b0 * 256u;'); A('    uint bo0 = b0 * 210u;')
+        A(f'    for (uint base = gl_WorkGroupID.x * {RPW}u; base < n; base += groups * {RPW}u) {{')
+        A('        uint rb = base + rbo;')
+        loop, x0, w0off = 'uint b = b0; b < b1', 'xo0', 'bo0'
+    else:
+        A(f'    for (uint base = gl_WorkGroupID.x * {RPW}u; base < n; base += groups * {RPW}u) {{')
+        loop, x0, w0off = split(A, S, R, 210)
+    if ALIAS:
+        for r in range(R):
+            A(f'        uint o{r} = {rowidx(r)} * unb * 210u;'); A(f'        float a{r} = 0.0;')
+    else:
+        # one 32-bit multiply for the row offsets instead of two per row
+        A('        uint U = unb * 210u;'); A('        uint ob = rb * U;'); A('        uint oL = last * U;')
+        for r in range(R):
+            A(f'        uint o{r} = min(ob + {r}u * U, oL);'); A(f'        float a{r} = 0.0;')
     A(f'        uint xo = {x0};'); A(f'        uint bo = {w0off};')
     A(f'        for ({loop}; b++) {{')
     for sl in range(4):
@@ -251,6 +265,5 @@ def fused3(single):
 if __name__ == '__main__':
     kind, a, b, out = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4]
     ksplit = int(sys.argv[5]) if len(sys.argv) > 5 else 1
-    f = q4k if kind.startswith('q4k') else q6k
-    src = f(a, b, ksplit)
+    src = q4k(a, b, ksplit) if kind.startswith('q4k') else q6k(a, b, ksplit, kind.endswith('3'))
     open(out, 'w').write(fused3(src) if kind.endswith('3') else src)

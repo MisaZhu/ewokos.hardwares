@@ -127,10 +127,10 @@ void main() {
             red[sb] = pg;
         }
         barrier();
-        for (uint r = seg == 0u ? lane : 4u; r < 4u; r += 32u) {
-            uint row = rb + r;
+        if (seg == 0u && lane < 4u) {
+            uint row = rb + lane;
             if (row < n) {
-                uint sb = li * 4u + r;
+                uint sb = li * 4u + lane;
                 y[row] = (red[sb + 0u] + red[sb + 128u]);
             }
         }

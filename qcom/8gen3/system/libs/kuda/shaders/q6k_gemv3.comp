@@ -28,6 +28,11 @@ void main() {
     uint hoff = 32u + g * 8u + (pw & 7u);
     uint soff = 48u + g * 2u;
     uint ssh = (l0 >> 4) * 8u;
+    uint b0 = seg * unb / 4u;
+    uint b1 = (seg + 1u) * unb / 4u;
+    uint rbo = (grp / 4u) * 4u;
+    uint xo0 = xbase + b0 * 256u;
+    uint bo0 = b0 * 210u;
     uint rowsA = (q8b_null_mask & 1) != 0 ? 0u : uint(p2);
     uint rowsB = (q8b_null_mask & 4) != 0 ? 0u : uint(p5);
     uint rowsC = (q8b_null_mask & 16) != 0 ? 0u : uint(p8);
@@ -39,19 +44,20 @@ void main() {
         uint base = gid * 4u;
         if (base < n) {
         uint last = n - 1u;
-        uint rb = base + (grp / 4u) * 4u;
-        uint b0 = seg * unb / 4u;
-        uint b1 = (seg + 1u) * unb / 4u;
-        uint o0 = min(rb + 0u, last) * unb * 210u;
+        uint rb = base + rbo;
+        uint U = unb * 210u;
+        uint ob = rb * U;
+        uint oL = last * U;
+        uint o0 = min(ob + 0u * U, oL);
         float a0 = 0.0;
-        uint o1 = min(rb + 1u, last) * unb * 210u;
+        uint o1 = min(ob + 1u * U, oL);
         float a1 = 0.0;
-        uint o2 = min(rb + 2u, last) * unb * 210u;
+        uint o2 = min(ob + 2u * U, oL);
         float a2 = 0.0;
-        uint o3 = min(rb + 3u, last) * unb * 210u;
+        uint o3 = min(ob + 3u * U, oL);
         float a3 = 0.0;
-        uint xo = xbase + b0 * 256u;
-        uint bo = b0 * 210u;
+        uint xo = xo0;
+        uint bo = bo0;
         for (uint b = b0; b < b1; b++) {
             float x0_0 = x[xo + 0u];
             float x0_1 = x[xo + 1u];
@@ -236,10 +242,10 @@ void main() {
             red[sb] = pg;
         }
         barrier();
-        for (uint r = seg == 0u ? lane : 4u; r < 4u; r += 16u) {
-            uint row = rb + r;
+        if (seg == 0u && lane < 4u) {
+            uint row = rb + lane;
             if (row < n) {
-                uint sb = li * 4u + r;
+                uint sb = li * 4u + lane;
                 ya[row] = ((red[sb + 0u] + red[sb + 64u]) + (red[sb + 128u] + red[sb + 192u]));
             }
         }
@@ -251,19 +257,20 @@ void main() {
         uint base = (gid - grpA) * 4u;
         if (base < n) {
         uint last = n - 1u;
-        uint rb = base + (grp / 4u) * 4u;
-        uint b0 = seg * unb / 4u;
-        uint b1 = (seg + 1u) * unb / 4u;
-        uint o0 = min(rb + 0u, last) * unb * 210u;
+        uint rb = base + rbo;
+        uint U = unb * 210u;
+        uint ob = rb * U;
+        uint oL = last * U;
+        uint o0 = min(ob + 0u * U, oL);
         float a0 = 0.0;
-        uint o1 = min(rb + 1u, last) * unb * 210u;
+        uint o1 = min(ob + 1u * U, oL);
         float a1 = 0.0;
-        uint o2 = min(rb + 2u, last) * unb * 210u;
+        uint o2 = min(ob + 2u * U, oL);
         float a2 = 0.0;
-        uint o3 = min(rb + 3u, last) * unb * 210u;
+        uint o3 = min(ob + 3u * U, oL);
         float a3 = 0.0;
-        uint xo = xbase + b0 * 256u;
-        uint bo = b0 * 210u;
+        uint xo = xo0;
+        uint bo = bo0;
         for (uint b = b0; b < b1; b++) {
             float x0_0 = x[xo + 0u];
             float x0_1 = x[xo + 1u];
@@ -448,10 +455,10 @@ void main() {
             red[sb] = pg;
         }
         barrier();
-        for (uint r = seg == 0u ? lane : 4u; r < 4u; r += 16u) {
-            uint row = rb + r;
+        if (seg == 0u && lane < 4u) {
+            uint row = rb + lane;
             if (row < n) {
-                uint sb = li * 4u + r;
+                uint sb = li * 4u + lane;
                 yb[row] = ((red[sb + 0u] + red[sb + 64u]) + (red[sb + 128u] + red[sb + 192u]));
             }
         }
@@ -463,19 +470,20 @@ void main() {
         uint base = (gid - grpA - grpB) * 4u;
         if (base < n) {
         uint last = n - 1u;
-        uint rb = base + (grp / 4u) * 4u;
-        uint b0 = seg * unb / 4u;
-        uint b1 = (seg + 1u) * unb / 4u;
-        uint o0 = min(rb + 0u, last) * unb * 210u;
+        uint rb = base + rbo;
+        uint U = unb * 210u;
+        uint ob = rb * U;
+        uint oL = last * U;
+        uint o0 = min(ob + 0u * U, oL);
         float a0 = 0.0;
-        uint o1 = min(rb + 1u, last) * unb * 210u;
+        uint o1 = min(ob + 1u * U, oL);
         float a1 = 0.0;
-        uint o2 = min(rb + 2u, last) * unb * 210u;
+        uint o2 = min(ob + 2u * U, oL);
         float a2 = 0.0;
-        uint o3 = min(rb + 3u, last) * unb * 210u;
+        uint o3 = min(ob + 3u * U, oL);
         float a3 = 0.0;
-        uint xo = xbase + b0 * 256u;
-        uint bo = b0 * 210u;
+        uint xo = xo0;
+        uint bo = bo0;
         for (uint b = b0; b < b1; b++) {
             float x0_0 = x[xo + 0u];
             float x0_1 = x[xo + 1u];
@@ -660,10 +668,10 @@ void main() {
             red[sb] = pg;
         }
         barrier();
-        for (uint r = seg == 0u ? lane : 4u; r < 4u; r += 16u) {
-            uint row = rb + r;
+        if (seg == 0u && lane < 4u) {
+            uint row = rb + lane;
             if (row < n) {
-                uint sb = li * 4u + r;
+                uint sb = li * 4u + lane;
                 yc[row] = ((red[sb + 0u] + red[sb + 64u]) + (red[sb + 128u] + red[sb + 192u]));
             }
         }

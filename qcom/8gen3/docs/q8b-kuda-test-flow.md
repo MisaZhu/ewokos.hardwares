@@ -305,10 +305,11 @@ KUDA 的一次 launch 经 g2dclient IPC 到 g2dd，再由 `bsp_cl` 提交到 GPU
 要点：
 
 - 暂存的小 launch 要等到下一个大 launch 或同步点才发出；它们与前后 launch 的相对顺序保持不变。同步点包括上下文/stream/event 同步、主机与设备间的 memcpy 和 memset、释放设备内存、卸载模块、销毁上下文。
-- 三种模式都必须通过完整自检；改动 backend、g2dclient、g2dd 或 ring 之后三种模式各跑一遍。
+- 三种模式都必须通过完整自检；改动 backend、g2dclient、g2dd 或 ring 之后三种模式各跑一遍，默认模式再加跑 `submit chain 0` 和 `submit queue 0`。
 - 延迟回收的等待先忙等再睡眠。忙等次数用 `devcmd /dev/g2d submit clbusy <n>` 调整，默认 `RING_DEFER_BUSY_TRIES`（1000000）。忙等不足时等待落到 1024 Hz 的系统节拍上，耗时被量化到约 1 ms 的整数倍；出现这种台阶状的 bench 值时先查这一项，量化的数值不能用于比较。
 - 一个 KUDA 镜像的 kernel 数不能超过 `ADRENO_3D_MAX_PROGS`（64）。
 - 同一批次的 launch 在驱动里串进同一次 ring 提交（一个门铃、一个 fence），并且在上一次提交还在执行时就开始构建，除非上一次提交里有同一个 kernel。同一个 kernel 在一条链里只出现一次，重复时先把前面的发出去。`devcmd /dev/g2d submit chain <n>` 切换：0 每个 launch 单独提交且等上一个完成后再构建，1 串联（默认），2 串联且链内后续 launch 不再清缓存（与 1 测不出差别）。llm 实测 chain 1 比 chain 0 快约 1.4%。
+- 延迟提交时如果上一次提交还没回收，ring 先把新的一次写进第二个暂存 IB 并敲门铃，再等上一次完成；返回时仍然最多只有一次提交未回收。`devcmd /dev/g2d submit queue <0|1>` 切换（默认 1）。llm 实测 queue 1 比 queue 0 快约 1.1%；小算子 bench 每次都同步，测不出差别。
 
 ## 11. GEMV 生成器
 
@@ -317,7 +318,7 @@ Q4_K/Q6_K 的四个 GEMV shader 由 `tools/gen_gemv.py` 生成，不要手改：
 ```sh
 cd "$KUDA"
 python3 tools/gen_gemv.py q4k  1 4 shaders/q4k_gemv.comp  2
-python3 tools/gen_gemv.py q4k3 1 4 shaders/q4k_gemv3.comp 2
+python3 tools/gen_gemv.py q4k3 1 8 shaders/q4k_gemv3.comp 1
 python3 tools/gen_gemv.py q6k  1 4 shaders/q6k_gemv.comp  4
 python3 tools/gen_gemv.py q6k3 1 4 shaders/q6k_gemv3.comp 4
 ```
@@ -332,16 +333,19 @@ python3 tools/gen_gemv.py q6k3 1 4 shaders/q6k_gemv3.comp 4
 - 编译结果对源码写法敏感：等价的源码改写可能让寄存器数在 12 和 16 之间变化，生成后用反汇编日志核对寄存器数和 `max_waves`，并以板测为准。
 - `Q8B_ALIAS=1` 生成缓存驻留探针（所有行读前 16 行的权重），用来分离内存带宽与指令开销；`Q8B_NO_RPG=1` 去掉行数标记，由 bench 自行指定 workgroup 数。这两种镜像只用于测量，数值自检不适用。
 
-改 W/R/S 后必须重新对拍并用 `KUDA_BENCH_FILTER=scan` 扫描各形状；同一启动内 A/B，候选镜像放 NFS，用 `kuda_vec_add /mnt/nfs/ops-<tag>.q8b --bench` 逐个加载。
+改 W/R/S 后必须重新对拍并用 `KUDA_BENCH_FILTER=scan` 扫描各形状；`scan` 只测单权重 shader，融合版要用 `KUDA_BENCH_FILTER=k3_`（输出单位是 GB/s），两者分开看。同一启动内 A/B，候选镜像放 NFS，用 `kuda_vec_add /mnt/nfs/ops-<tag>.q8b --bench` 逐个加载。
 
 ## 12. shader 性能经验（Adreno 690，已测）
 
 - 一个 wave 对全部 lane 逐条指令执行。只有一个 lane 做事的长串行循环（例如 `if (lane == 0u)` 里对 64 项求和）会让整个 wave 陪跑，应改成分级归约。
 - 每 lane 处理更多权重字（W=2/4）会抬高寄存器数（12 升到 16–32），实测全部更慢。
-- R 取 4 最好；R=1/2/6/8 实测都更慢。
+- R 和 S 要分单权重、融合两种 shader 各测：Q4_K 单权重 4 行分 2 段最好，融合版 8 行不分段更好（gate/up 40.7 → 42.9 GB/s，q/k/v 35.2 → 36.2）；R=1/2/6 和融合版 16 行都更慢。Q6_K 单权重 4 行分 4 段最好，融合版同结构但把分段边界提到 pass 循环外快得多（q/k/v 30.8 → 37.6 GB/s），单权重照做反而更慢。
+- Q6_K 每 pass 的行偏移用一次乘法加增量（`min(ob + r * U, last * U)`）比每行两次乘法快约 1%；Q4_K 照做反而慢约 2%，不要照搬。y 写回只有一个 lane 组的前 R 个 lane 有份，写成 `if` 比写成循环略快。
+- 手工把循环不变量（分段边界、x 起点）提到 pass 循环外，只有融合 Q6_K 有收益；Q4_K 这样做会让块内循环变长、变慢。
 - 把 `mul + add` 合成 `mad` 实测没有收益；减少 `?:`（sel）有收益。
 - 小算子在 bench 里每次约 10 µs，其中 GPU 侧很少：把 dispatch 的各段状态重复发一遍都测不出增加，把 `CP_EXEC_CS` 重复一遍（等于多执行一次）vec_add 只多 0.8 µs、rmsnorm 多 6 µs、attention 多 9 µs。其余推断是 CPU 侧每个 launch 的处理和提交之间的空档（未直接测量），所以靠批量、串联和提前构建来压，而不是改 dispatch 的状态。
 - Q4_K 头部表的段长取 2 最好；4 和 8 在 K=8192 的形状上更慢。
+- Q4_K 的时间不是指令条数决定的：把每 pass 的 prologue 少写约 55 条槽（行偏移改增量）反而略慢。用只去掉某一类读取、数值不对的测量镜像分解 32768×2048（0.900 ms）：去掉权重读取省 25%，去掉 x 读取省 9%，去掉块头读取省 3%，去掉 shared 读取省 7%，四类全去掉仍要 0.427 ms（纯运算和 barrier）。把 min 项从内循环挪走最多只值 3%，不值得为它改结构。
 - 每次 dispatch 开头的 `CACHE_INVALIDATE` 不能省：只在连续同一 kernel 时去掉，小算子每次快 1.5–3 µs；对所有 dispatch 去掉时 `gemv+rms` 对拍失败，llm 端到端也没有变快。`WAIT_FOR_IDLE`、静态寄存器表、`SET_MARKER`、shader 预载逐项去掉都测不出差别。
 
 ## 13. 其他注意事项
