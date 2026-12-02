@@ -6,7 +6,6 @@
 #include <stddef.h>
 
 #define TAG_GET_BOARD_REVISION  0x00010002
-#define TAG_GET_ARM_MEMORY      0x00010005
 #define TAG_GET_CLOCK_RATE      0x00030002
 #define TAG_ALLOCATE_FB         0x00040001
 #define CLOCK_ID_UART           2
@@ -47,31 +46,44 @@ uint32_t bcm2712_board(void) {
         return PI5_UNKNOWN;
 
     uint32_t revision = prop_buf[5];
-    if(revision == 0xb04170 || revision == 0xb04171)
-        return PI5_2G;
-    else if(revision == 0xc04170 || revision == 0xc04171)
-        return PI5_4G;
-    else if(revision == 0xd04170 || revision == 0xd04171)
-        return PI5_8G;
-    else if(revision == 0xe04171)
-        return PI5_16G;
-    else if(revision == 0xa03170)
-        return PI5_CM5_16G;
-    else if(revision == 0xb03170)
-        return PI5_CM5_2G;
-    else if(revision == 0xc03170)
-        return PI5_CM5_4G;
-    else if(revision == 0xd03170)
-        return PI5_CM5_8G;
-    else if(revision == 0xc04181)
-        return PI5_PI500;
-    return PI5_UNKNOWN;
-}
+    if((revision & (1u << 23)) == 0)
+        return PI5_UNKNOWN; /* old-style code, not a BCM2712 board */
 
-uint32_t bcm2712_mem_size(void) {
-    if(prop_call(TAG_GET_ARM_MEMORY, 0, 0, 2) != 0)
-        return 0;
-    return prop_buf[6]; /* prop_buf[5] = base, prop_buf[6] = size */
+    /*
+     * Decode the new-style bit fields (official revision-codes doc):
+     * bits 4-11 = board type, bits 20-22 = memory size. Exact-code
+     * matching missed real CM5 (type 0x18, e.g. c04180 = 4GB) and CM5
+     * Lite (type 0x1a) boards: they fell to PI5_UNKNOWN, whose old
+     * GET_ARM_MEMORY fallback only sees the ~1GB VPU-visible window
+     * on BCM2712 and reported it as total RAM.
+     */
+    uint32_t type = (revision >> 4) & 0xff;
+    uint32_t mem = (revision >> 20) & 0x7;
+
+    switch(type) {
+        case 0x17: /* Pi 5 */
+            switch(mem) {
+                case 2: return PI5_1G;
+                case 3: return PI5_2G;
+                case 4: return PI5_4G;
+                case 5: return PI5_8G;
+                case 6: return PI5_16G;
+            }
+            break;
+        case 0x18: /* CM5 */
+        case 0x1a: /* CM5 Lite */
+            switch(mem) {
+                case 2: return PI5_CM5_1G;
+                case 3: return PI5_CM5_2G;
+                case 4: return PI5_CM5_4G;
+                case 5: return PI5_CM5_8G;
+                case 6: return PI5_CM5_16G;
+            }
+            break;
+        case 0x19: /* Pi 500 (8GB) / 500+ (16GB) */
+            return (mem == 6) ? PI5_PI500_16G : PI5_PI500;
+    }
+    return PI5_UNKNOWN;
 }
 
 uint32_t bcm2712_uart_clock(void) {

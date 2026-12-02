@@ -34,10 +34,13 @@ void sys_info_init_arch(void) {
     memset(&_sys_info, 0, sizeof(sys_info_t));
 
     uint32_t board = bcm2712_board();
-    uint32_t mem_size = bcm2712_mem_size();
     _sys_info.total_phy_mem_size = 2u*GB;
 
     switch(board) {
+        case PI5_1G:
+            strcpy(_sys_info.machine, "raspberry-pi5-1g");
+            _sys_info.total_phy_mem_size = 1u*GB;
+            break;
         case PI5_2G:   
             strcpy(_sys_info.machine, "raspberry-pi5-2g");
             _sys_info.total_phy_mem_size = 2u*GB;
@@ -53,6 +56,10 @@ void sys_info_init_arch(void) {
         case PI5_16G:   
             strcpy(_sys_info.machine, "raspberry-pi5-16g");
             _sys_info.total_phy_mem_size = 16ull*GB;
+            break;
+        case PI5_CM5_1G:
+            strcpy(_sys_info.machine, "raspberry-cm5-1g");
+            _sys_info.total_phy_mem_size = 1u*GB;
             break;
         case PI5_CM5_2G:   
             strcpy(_sys_info.machine, "raspberry-cm5-2g");
@@ -72,17 +79,21 @@ void sys_info_init_arch(void) {
             break;
         case PI5_PI500:
             strcpy(_sys_info.machine, "raspberry-pi500");
+            _sys_info.total_phy_mem_size = 8ull*GB;
+            break;
+        case PI5_PI500_16G:
+            strcpy(_sys_info.machine, "raspberry-pi500-plus");
+            _sys_info.total_phy_mem_size = 16ull*GB;
             break;
         default:   
             strcpy(_sys_info.machine, "raspberry-pi5");
             break;
     }
 
-    if(board == PI5_UNKNOWN)
-        ; /* unknown board revision, assuming Pi5 */
-
-    if(board == PI5_UNKNOWN && mem_size > 64*MB && mem_size <= 2u*GB)
-        _sys_info.total_phy_mem_size = mem_size;
+    /* Unknown revision keeps the 2GB default. Never size RAM from the
+     * mailbox GET_ARM_MEMORY tag here: on BCM2712 it only reports the
+     * ~1GB VPU-visible window, not total DRAM (that is what made CM5
+     * boards show 1G in sysinfo). */
 
     _sys_info.mmio.phy_base = PI5_MMIO_PHY;
     _sys_info.mmio.size = PI5_MMIO_SIZE;
