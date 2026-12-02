@@ -44,6 +44,7 @@ struct q8b_ctx {
     uint32_t *uniform;
     ewokos_addr_t uniform_phy;
     int sync;   /* run every launch to completion */
+    int pool_always;
     int queued; /* a launch may still be running */
     int batch;  /* hold small launches back, see Q8B_BATCH_SMALL_GROUPS */
     uint32_t npending;
@@ -206,6 +207,8 @@ static CUresult q8b_ctx_create(CUcontext ctx)
     /* KUDA_Q8B_BATCH=0: every launch gets its own driver round trip */
     const char *batch = getenv("KUDA_Q8B_BATCH");
     qc->batch = !qc->sync && !(batch && *batch == '0');
+    const char *pool = getenv("KUDA_Q8B_POOL");
+    qc->pool_always = pool && *pool && *pool != '0';
     ctx->be_priv = qc;
     return KUDA_SUCCESS;
 }
@@ -287,7 +290,7 @@ static CUresult q8b_mem_alloc(CUcontext ctx, CUdeviceptr *dptr, size_t bytes)
         return KUDA_ERROR_OUT_OF_MEMORY;
     a->shm_id = -1;
     a->size = bytes;
-    if (qc->pools || bytes >= Q8B_POOL_MIN_ALLOC) {
+    if (qc->pool_always || qc->pools || bytes >= Q8B_POOL_MIN_ALLOC) {
         size_t aligned = (bytes + Q8B_POOL_ALIGN - 1) & ~(Q8B_POOL_ALIGN - 1);
         struct q8b_pool *pool = qc->pools;
         while (pool && aligned > pool->size - pool->used)

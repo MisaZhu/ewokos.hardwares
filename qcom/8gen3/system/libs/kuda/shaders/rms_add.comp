@@ -1,0 +1,64 @@
+#version 310 es
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer X { float x[]; };
+layout(std430, binding = 1) readonly buffer Gamma { float gamma[]; };
+layout(std430, binding = 2) readonly buffer R { float r[]; };
+layout(std430, binding = 3) writeonly buffer Y { float y[]; };
+uniform int p4;
+uniform int p5;
+uniform float p6;
+shared float red[64];
+shared float red2[8];
+/* y = residual + rmsnorm(x) * gamma, one row per workgroup, shared gain */
+void main() {
+    uint row = gl_WorkGroupID.x;
+    if (row >= uint(p4))
+        return;
+    uint lane = gl_LocalInvocationID.x;
+    uint n = uint(p5);
+    uint rb = row * n;
+    float ss = 0.0;
+    for (uint j = lane * 8u; j < n; j += 512u) {
+        if (j + 8u <= n) {
+            uint o = rb + j;
+            float v0 = x[o], v1 = x[o + 1u], v2 = x[o + 2u], v3 = x[o + 3u];
+            float v4 = x[o + 4u], v5 = x[o + 5u], v6 = x[o + 6u], v7 = x[o + 7u];
+            ss += ((v0 * v0 + v1 * v1) + (v2 * v2 + v3 * v3)) +
+                  ((v4 * v4 + v5 * v5) + (v6 * v6 + v7 * v7));
+        } else {
+            for (uint i = j; i < n; i++) {
+                float v = x[rb + i];
+                ss += v * v;
+            }
+        }
+    }
+    red[lane] = ss;
+    barrier();
+    if (lane < 8u) {
+        uint b = lane * 8u;
+        red2[lane] = ((red[b] + red[b + 1u]) + (red[b + 2u] + red[b + 3u])) +
+                     ((red[b + 4u] + red[b + 5u]) + (red[b + 6u] + red[b + 7u]));
+    }
+    barrier();
+    float tot = ((red2[0] + red2[1]) + (red2[2] + red2[3])) +
+                ((red2[4] + red2[5]) + (red2[6] + red2[7]));
+    float inv = inversesqrt(tot / float(p5) + p6);
+    for (uint j = lane * 8u; j < n; j += 512u) {
+        if (j + 8u <= n) {
+            uint o = rb + j;
+            float v0 = x[o], v1 = x[o + 1u], v2 = x[o + 2u], v3 = x[o + 3u];
+            float v4 = x[o + 4u], v5 = x[o + 5u], v6 = x[o + 6u], v7 = x[o + 7u];
+            y[o] = r[o] + gamma[j] * v0 * inv;
+            y[o + 1u] = r[o + 1u] + gamma[j + 1u] * v1 * inv;
+            y[o + 2u] = r[o + 2u] + gamma[j + 2u] * v2 * inv;
+            y[o + 3u] = r[o + 3u] + gamma[j + 3u] * v3 * inv;
+            y[o + 4u] = r[o + 4u] + gamma[j + 4u] * v4 * inv;
+            y[o + 5u] = r[o + 5u] + gamma[j + 5u] * v5 * inv;
+            y[o + 6u] = r[o + 6u] + gamma[j + 6u] * v6 * inv;
+            y[o + 7u] = r[o + 7u] + gamma[j + 7u] * v7 * inv;
+        } else {
+            for (uint i = j; i < n; i++)
+                y[rb + i] = r[rb + i] + gamma[i] * x[rb + i] * inv;
+        }
+    }
+}

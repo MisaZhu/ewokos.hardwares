@@ -1,7 +1,7 @@
 #version 310 es
 layout(local_size_x = 32) in;
-layout(std430, binding = 0) readonly buffer W { float w[]; };
-layout(std430, binding = 1) readonly buffer X { float x[]; };
+layout(std430, binding = 0) readonly buffer W { vec4 w4[]; };
+layout(std430, binding = 1) readonly buffer X { vec4 x4[]; };
 layout(std430, binding = 2) readonly buffer Bias { float bias[]; };
 layout(std430, binding = 3) writeonly buffer Y { float y[]; };
 uniform int p4;
@@ -10,16 +10,20 @@ uniform int q8b_null_mask;
 shared float red[32];
 void main() {
     uint lane = gl_LocalInvocationID.x;
+    int k4n = p5 / 4;
     for (int row = int(gl_WorkGroupID.x); row < p4; row += int(gl_NumWorkGroups.x)) {
-        float acc = 0.0;
-        for (int k = int(lane); k < p5; k += 32)
-            acc += w[row * p5 + k] * x[k];
-        red[lane] = acc;
+        vec4 acc = vec4(0.0);
+        for (int k = int(lane); k < k4n; k += 32)
+            acc += w4[row * k4n + k] * x4[k];
+        red[lane] = acc.x + acc.y + acc.z + acc.w;
         barrier();
+        for (int s = 16; s > 0; s >>= 1) {
+            if (int(lane) < s)
+                red[lane] += red[lane + uint(s)];
+            barrier();
+        }
         if (lane == 0u) {
-            float sum = 0.0;
-            for (int i = 0; i < 32; i++)
-                sum += red[i];
+            float sum = red[0];
             if ((q8b_null_mask & 4) == 0)
                 sum += bias[row];
             y[row] = sum;

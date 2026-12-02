@@ -1,0 +1,40 @@
+#version 310 es
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer W { uint w[]; };
+layout(std430, binding = 1) writeonly buffer Y { float y[]; };
+uniform int p2;
+uniform int p3;
+uint byte_at(uint off) {
+    return (w[off >> 2] >> ((off & 3u) * 8u)) & 255u;
+}
+void scale_min(uint blk, int j, out float s, out float m) {
+    if (j < 4) {
+        s = float(byte_at(blk + 4u + uint(j)) & 63u);
+        m = float(byte_at(blk + 8u + uint(j)) & 63u);
+    } else {
+        uint sj4 = byte_at(blk + 8u + uint(j));
+        s = float((sj4 & 15u) | ((byte_at(blk + uint(j)) >> 6) << 4));
+        m = float((sj4 >> 4) | ((byte_at(blk + 4u + uint(j)) >> 6) << 4));
+    }
+}
+void main() {
+    uint li = gl_LocalInvocationID.x;
+    int nb = p3 / 256;
+    int j = int(li >> 3);
+    uint sel = (j & 1) != 0 ? 4u : 0u;
+    for (uint b = gl_WorkGroupID.x; b < uint(nb); b += gl_NumWorkGroups.x) {
+        uint blk = (uint(p2) * uint(nb) + b) * 176u;
+        uint h0 = w[blk >> 2];
+        float d = unpackHalf2x16(h0 & 65535u).x;
+        float dmin = unpackHalf2x16(h0 >> 16).x;
+        float s, m;
+        scale_min(blk, j, s, m);
+        uint qw = w[(blk + 48u + uint(j >> 1) * 32u + (li & 7u) * 4u) >> 2];
+        uint qh = w[(blk + 16u + (li & 7u) * 4u) >> 2];
+        for (int i = 0; i < 4; i++) {
+            uint v = (qw >> (uint(i) * 8u + sel)) & 15u;
+            v |= ((qh >> (uint(i) * 8u + uint(j))) & 1u) << 4;
+            y[b * 256u + li * 4u + uint(i)] = d * s * float(v) - dmin * m;
+        }
+    }
+}

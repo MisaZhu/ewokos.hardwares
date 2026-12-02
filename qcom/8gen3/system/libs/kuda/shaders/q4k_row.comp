@@ -7,25 +7,6 @@ uniform int p3;
 uint byte_at(uint off) {
     return (w[off >> 2] >> ((off & 3u) * 8u)) & 255u;
 }
-float half_at(uint off) {
-    uint h = byte_at(off) | (byte_at(off + 1u) << 8);
-    uint sign = (h & 0x8000u) << 16;
-    uint exp = (h >> 10) & 31u;
-    uint mant = h & 1023u;
-    if (exp == 0u) {
-        if (mant == 0u)
-            return uintBitsToFloat(sign);
-        exp = 113u;
-        while ((mant & 1024u) == 0u) {
-            mant <<= 1;
-            exp--;
-        }
-        return uintBitsToFloat(sign | (exp << 23) | ((mant & 1023u) << 13));
-    }
-    if (exp == 31u)
-        return uintBitsToFloat(sign | 0x7f800000u | (mant << 13));
-    return uintBitsToFloat(sign | ((exp + 112u) << 23) | (mant << 13));
-}
 void scale_min(uint blk, int j, out float s, out float m) {
     if (j < 4) {
         s = float(byte_at(blk + 4u + uint(j)) & 63u);
@@ -37,19 +18,21 @@ void scale_min(uint blk, int j, out float s, out float m) {
     }
 }
 void main() {
-    int b = int(gl_GlobalInvocationID.x);
+    uint li = gl_LocalInvocationID.x;
     int nb = p3 / 256;
-    if (b >= nb)
-        return;
-    uint blk = (uint(p2) * uint(nb) + uint(b)) * 144u;
-    float d = half_at(blk), dmin = half_at(blk + 2u);
-    for (int k = 0; k < 256; k++) {
-        int j = k / 32;
-        int l = k - j * 32;
+    int j = int(li >> 3);
+    uint sel = (j & 1) != 0 ? 4u : 0u;
+    for (uint b = gl_WorkGroupID.x; b < uint(nb); b += gl_NumWorkGroups.x) {
+        uint blk = (uint(p2) * uint(nb) + b) * 144u;
+        uint h0 = w[blk >> 2];
+        float d = unpackHalf2x16(h0 & 65535u).x;
+        float dmin = unpackHalf2x16(h0 >> 16).x;
         float s, m;
         scale_min(blk, j, s, m);
-        uint q = byte_at(blk + 16u + uint((j / 2) * 32 + l));
-        int v = (j & 1) != 0 ? int(q >> 4) : int(q & 15u);
-        y[b * 256 + k] = d * s * float(v) - dmin * m;
+        uint qw = w[(blk + 16u + uint(j >> 1) * 32u + (li & 7u) * 4u) >> 2];
+        for (int i = 0; i < 4; i++) {
+            uint v = (qw >> (uint(i) * 8u + sel)) & 15u;
+            y[b * 256u + li * 4u + uint(i)] = d * s * float(v) - dmin * m;
+        }
     }
 }

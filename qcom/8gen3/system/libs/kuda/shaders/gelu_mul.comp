@@ -1,0 +1,14 @@
+#version 310 es
+layout(local_size_x = 128) in;
+layout(std430, binding = 0) readonly buffer G { float g[]; };
+layout(std430, binding = 1) readonly buffer U { float u[]; };
+layout(std430, binding = 2) writeonly buffer H { float h[]; };
+uniform int p3;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i < uint(p3)) {
+        float v = g[i];
+        float inner = 0.7978845608 * (v + 0.044715 * v * v * v);
+        h[i] = 0.5 * v * (1.0 + tanh(inner)) * u[i];
+    }
+}
