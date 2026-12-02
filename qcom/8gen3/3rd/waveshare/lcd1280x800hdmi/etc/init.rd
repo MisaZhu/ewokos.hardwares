@@ -30,6 +30,9 @@
 @/bin/splash -m "start /dev/pcie0" -p 20
 @/bin/ipcserv /drivers/8gen3/pcied         /dev/pcie0
 
+@/bin/splash -m "start /dev/power0" -p 21
+@/bin/ipcserv /drivers/8gen3/powerd         /dev/power0
+
 # PCIe3a/TC9563 Ethernet and DHCP network stack.
 #@/bin/splash -m "start /dev/eth0" -p 22
 #@/bin/ipcserv /drivers/8gen3/net           /dev/eth0
