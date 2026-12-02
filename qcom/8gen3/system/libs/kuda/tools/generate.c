@@ -61,6 +61,8 @@ static const struct kernel_spec specs[] = {
     { "add_rmsnorm_rows", { 8, 8, 8, 8, 8, 4, 4 }, 7, { 0, 1, 2, 3, 4 }, 5 },
     { "attention_decode_gqa_rows", { 8, 8, 8, 8, 4, 4, 4, 4, 4, 4 }, 10,
       { 0, 1, 2, 3 }, 4 },
+    { "attention_decode_gqa4_rows", { 8, 8, 8, 8, 4, 4, 4, 4, 4, 4, 4 }, 11,
+      { 0, 1, 2, 3 }, 4 },
 };
 
 static char *read_source(const char *path)

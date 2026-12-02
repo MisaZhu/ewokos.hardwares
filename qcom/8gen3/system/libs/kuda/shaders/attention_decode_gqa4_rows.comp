@@ -1,0 +1,76 @@
+#version 310 es
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer Q { float q[]; };
+layout(std430, binding = 1) readonly buffer K { float k[]; };
+layout(std430, binding = 2) readonly buffer V { float v[]; };
+layout(std430, binding = 3) buffer Out { float outv[]; };
+uniform int p4;
+uniform int p5;
+uniform int p6;
+uniform int p7;
+uniform int p8;
+uniform float p9;
+uniform int p10;
+shared float scores[2048];
+shared float red[64];
+shared float red2[8];
+void main() {
+    /* one workgroup per (query row, head); row t sits at pos0 + t and sees
+       the KV rows [start, pos0 + t], start clipped by the sliding window.
+       K/V are the layer cache base; positions are absolute. */
+    int g = int(gl_WorkGroupID.x);
+    int t = g / p4;
+    int h = g - t * p4;
+    int pos = p7 + t;
+    int start = (p10 > 0 && pos >= p10) ? pos - p10 + 1 : 0;
+    int plen = pos - start + 1;
+    uint lane = gl_LocalInvocationID.x;
+    int kvh = h * p5 / p4;
+    int qb = g * p6;
+    float local_max = -3.402823466e38;
+    for (int i = int(lane); i < plen; i += 64) {
+        int kb = ((start + i) * p5 + kvh) * p6;
+        float s = 0.0;
+        int d = 0;
+        for (; d + 8 <= p6; d += 8)
+            s += (((k[kb + d] * q[qb + d] + k[kb + d + 1] * q[qb + d + 1]) + (k[kb + d + 2] * q[qb + d + 2] + k[kb + d + 3] * q[qb + d + 3])) + ((k[kb + d + 4] * q[qb + d + 4] + k[kb + d + 5] * q[qb + d + 5]) + (k[kb + d + 6] * q[qb + d + 6] + k[kb + d + 7] * q[qb + d + 7])));
+        for (; d < p6; d++)
+            s += k[kb + d] * q[qb + d];
+        s *= p9;
+        scores[i] = s;
+        local_max = max(local_max, s);
+    }
+    red[lane] = local_max;
+    barrier();
+    if (lane < 8u)
+        red2[lane] = max(max(max(red[lane * 8u], red[lane * 8u + 1u]), max(red[lane * 8u + 2u], red[lane * 8u + 3u])), max(max(red[lane * 8u + 4u], red[lane * 8u + 5u]), max(red[lane * 8u + 6u], red[lane * 8u + 7u])));
+    barrier();
+    float m = max(max(max(red2[0u], red2[0u + 1u]), max(red2[0u + 2u], red2[0u + 3u])), max(max(red2[0u + 4u], red2[0u + 5u]), max(red2[0u + 6u], red2[0u + 7u])));
+    float local_sum = 0.0;
+    for (int i = int(lane); i < plen; i += 64) {
+        float e = exp(scores[i] - m);
+        scores[i] = e;
+        local_sum += e;
+    }
+    red[lane] = local_sum;
+    barrier();
+    if (lane < 8u)
+        red2[lane] = (((red[lane * 8u] + red[lane * 8u + 1u]) + (red[lane * 8u + 2u] + red[lane * 8u + 3u])) + ((red[lane * 8u + 4u] + red[lane * 8u + 5u]) + (red[lane * 8u + 6u] + red[lane * 8u + 7u])));
+    barrier();
+    float sum = (((red2[0u] + red2[0u + 1u]) + (red2[0u + 2u] + red2[0u + 3u])) + ((red2[0u + 4u] + red2[0u + 5u]) + (red2[0u + 6u] + red2[0u + 7u])));
+    int vs = p5 * p6;
+    for (int d = int(lane); d < p6; d += 64) {
+        float acc = 0.0;
+        int vb = (start * p5 + kvh) * p6 + d;
+        int i = 0;
+        for (; i + 4 <= plen; i += 4) {
+            acc += ((scores[i] * v[vb] + scores[i + 1] * v[vb + vs]) + (scores[i + 2] * v[vb + 2 * vs] + scores[i + 3] * v[vb + 3 * vs]));
+            vb += 4 * vs;
+        }
+        for (; i < plen; i++) {
+            acc += scores[i] * v[vb];
+            vb += vs;
+        }
+        outv[g * p6 + d] = acc / sum;
+    }
+}
