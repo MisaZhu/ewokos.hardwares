@@ -6,6 +6,13 @@
 # The shipped shaders (W x R x ksplit picked by board measurement; Q4_K takes W=1 only):
 #   q4k 1 4 shaders/q4k_gemv.comp 2      q4k3 1 8 shaders/q4k_gemv3.comp 1
 #   q6k 1 4 shaders/q6k_gemv.comp 4      q6k3 1 4 shaders/q6k_gemv3.comp 4
+# A sixth argument of 2 makes the two-column kernels (x holds 2*K floats, y 2*N):
+#   q4k 1 8 shaders/q4k_gemv2.comp 2 2   q4k3 1 4 shaders/q4k_gemv3x2.comp 1 2
+#   q6k 1 4 shaders/q6k_gemv2.comp 4 2
+#   q4k 1 8 shaders/q4k_gemvc3.comp 2 3
+#   q4k 1 8 shaders/q4k_gemvc3s1.comp 1 3 (large N, K <= 2560)
+# The fused two-column Q4_K kernel pays off for q/k/v only (gate/up is faster as two
+# q4k_gemv2 launches); a fused two-column Q6_K kernel costs 1.5x its single column.
 # Q8B_ALIAS=1 makes every row read the first 16 rows (cache-resident bandwidth probe);
 # Q8B_NO_RPG=1 drops the rows-per-group tag so a bench can choose the workgroup count.
 import sys, os, re
@@ -25,32 +32,52 @@ layout(std430, binding = 2) writeonly buffer Y { float y[]; };
 uniform int p3;
 uniform int p4;
 '''
-def tail(A, R, LG, S):
+def tail(A, R, LG, S, cols=1):
     """row sums in stages (a wave runs one instruction for all lanes at a time, so a
     long single-lane loop stalls the other 63): R entries per lane, then one lane per
     lane group, then one per row"""
     assert R > 1 and LG % R == 0
-    for r in range(R): A(f'        red[li * {R}u + {r}u] = a{r};')
+    # col 0 = a{r}, col 1 = sa{r} (kept for byte-identical two-column output),
+    # col c>=2 = s{c}a{r}
+    acc = [['a%d' % r for r in range(R)]] + \
+          [[('sa%d' % r) if c == 1 else ('s%da%d' % (c, r)) for r in range(R)]
+           for c in range(1, cols)]
+    # single column keeps the original text: equivalent rewrites move registers
+    def ix(c, e):
+        return e if cols == 1 else '%du + %s' % (c * 64 * R, e)
+    for c in range(cols):
+        for r in range(R):
+            A(f'        red[{ix(c, f"li * {R}u + {r}u")}] = {acc[c][r]};')
     A('        barrier();')
     A(f'        uint pr = lane % {R}u;')
     A(f'        uint pb = (li - pr) * {R}u + pr;')
-    A('        float ps = %s;' % tree([f'red[pb + {c * R}u]' for c in range(R)]))
-    A(f'        red[li * {R}u + pr] = ps;')
+    for c in range(cols):
+        nm = 'ps' if cols == 1 else 'ps%d' % c
+        A('        float %s = %s;' % (nm, tree([f'red[{ix(c, f"pb + {j * R}u")}]' for j in range(R)])))
+        A(f'        red[{ix(c, f"li * {R}u + pr")}] = {nm};')
     A('        barrier();')
-    part = tree([f'red[sb + {j * R * R}u]' for j in range(LG // R)])
+    part = [tree([f'red[{ix(c, f"sb + {j * R * R}u")}]' for j in range(LG // R)])
+            for c in range(cols)]
     if S > 1:
         A(f'        if (lane < {R}u) {{')
         A(f'            uint sb = li * {R}u + lane;')
-        A(f'            float pg = {part};')
-        A('            red[sb] = pg;')
+        for c in range(cols):
+            if cols == 1:
+                A(f'            float pg = {part[c]};')
+                A('            red[sb] = pg;')
+            else:
+                A(f'            red[{ix(c, "sb")}] = {part[c]};')
         A('        }')
         A('        barrier();')
-        part = tree([f'red[sb + {g * LG * R}u]' for g in range(S)])
+        part = [tree([f'red[{ix(c, f"sb + {g * LG * R}u")}]' for g in range(S)])
+                for c in range(cols)]
     A(f'        if ({"" if S == 1 else "seg == 0u && "}lane < {R}u) {{')
     A('            uint row = rb + lane;')
     A('            if (row < n) {')
     A(f'                uint sb = li * {R}u + lane;')
-    A(f'                y[row] = {part};')
+    for c in range(cols):
+        off = '' if c == 0 else 'n + ' if c == 1 else '%du * n + ' % c
+        A(f'                y[{off}row] = {part[c]};')
     A('            }')
     A('        }')
     A('        barrier();')
@@ -66,7 +93,7 @@ def split(A, S, R, wstride):
     A(f'        uint b1 = (seg + 1u) * unb / {S}u;')
     return 'uint b = b0; b < b1', 'xbase + b0 * 256u', f'b0 * {wstride}u'
 Q4_CHUNK = 2    # blocks whose headers are decoded together (2 measured best of 2/4/8)
-def q4k(W, R, S=1):
+def q4k(W, R, S=1, cols=1):
     """The scale/min header of a (row, block, sub-block pair) is decoded once by
     one lane into shared memory, a chunk of blocks at a time, and the 8 lanes that
     share the sub-block pair read the four products back."""
@@ -75,7 +102,7 @@ def q4k(W, R, S=1):
     T = R * C * 4                      # header tuples per lane group and chunk
     NT = T // LG                       # tuples one lane decodes per chunk
     assert W == 1 and T % LG == 0 and LG % (4 * C) == 0
-    NSH = max(64 * R, (64 // LG) * T * 4)
+    NSH = max(cols * 64 * R, (64 // LG) * T * 4)
     s = [HEAD.rstrip('\n')] + ([] if NO_RPG else [f'// q8b_rows_per_group {RPW}']) + [f'shared float red[{NSH}];', 'void main() {']; A = s.append
     A('    uint li = gl_LocalInvocationID.x;')
     A(f'    uint lane = li % {LG}u;'); A(f'    uint grp = li / {LG}u;')
@@ -97,6 +124,8 @@ def q4k(W, R, S=1):
     A(f'        uint b1 = (seg + 1u) * unb / {S}u;')
     for r in range(R):
         A(f'        uint o{r} = {rowidx(r)} * unb * 36u;'); A(f'        float a{r} = 0.0;')
+        if cols > 1: A(f'        float sa{r} = 0.0;')
+        for c in range(2, cols): A(f'        float s{c}a{r} = 0.0;')
     for i in range(NT):
         A(f'        uint pt{i} = {rowidx(f"trl + {i * LG // (4 * C)}")} * unb * 36u;')
     A('        uint xo = xbase + b0 * 256u;'); A('        uint bo = b0 * 36u;')
@@ -127,6 +156,18 @@ def q4k(W, R, S=1):
     A('            for (uint b = cb; b < cend; b++) {')
     for i in range(4): A(f'                float xl{i} = x[xo + {i}u];')
     for i in range(4): A(f'                float xh{i} = x[xo + {32+i}u];')
+    if cols > 1:
+        A('                uint xo2 = xo + unb * 256u;')
+        for i in range(4): A(f'                float yl{i} = x[xo2 + {i}u];')
+        for i in range(4): A(f'                float yh{i} = x[xo2 + {32+i}u];')
+        A('                float syl = %s;' % tree([f'yl{i}' for i in range(4)]))
+        A('                float syh = %s;' % tree([f'yh{i}' for i in range(4)]))
+        for c in range(2, cols):
+            A(f'                uint xo{c+1} = xo + {c}u * unb * 256u;')
+            for i in range(4): A(f'                float y{c}l{i} = x[xo{c+1} + {i}u];')
+            for i in range(4): A(f'                float y{c}h{i} = x[xo{c+1} + {32+i}u];')
+            A('                float s%dl = %s;' % (c, tree([f'y{c}l{i}' for i in range(4)])))
+            A('                float s%dh = %s;' % (c, tree([f'y{c}h{i}' for i in range(4)])))
     A('                float sxl = %s;' % tree([f'xl{i}' for i in range(4)]))
     A('                float sxh = %s;' % tree([f'xh{i}' for i in range(4)]))
     for r in range(R):
@@ -138,16 +179,29 @@ def q4k(W, R, S=1):
         A('                    float t0 = %s;' % tree(t0)); A('                    float t1 = %s;' % tree(t1))
         A(f'                    a{r} += (red[tq] * t0 + red[tq + 1u] * t1) -')
         A('                          (red[tq + 2u] * sxl + red[tq + 3u] * sxh);')
+        if cols > 1:
+            u0 = [f'float(int((q >> {8*i}u) & 15u)) * yl{i}' for i in range(4)]
+            u1 = [f'float(int((q >> {8*i+4}u) & 15u)) * yh{i}' for i in range(4)]
+            A('                    float u0 = %s;' % tree(u0)); A('                    float u1 = %s;' % tree(u1))
+            A(f'                    sa{r} += (red[tq] * u0 + red[tq + 1u] * u1) -')
+            A('                          (red[tq + 2u] * syl + red[tq + 3u] * syh);')
+            for c in range(2, cols):
+                v0 = [f'float(int((q >> {8*i}u) & 15u)) * y{c}l{i}' for i in range(4)]
+                v1 = [f'float(int((q >> {8*i+4}u) & 15u)) * y{c}h{i}' for i in range(4)]
+                A('                    float v%d0 = %s;' % (c, tree(v0)))
+                A('                    float v%d1 = %s;' % (c, tree(v1)))
+                A(f'                    s{c}a{r} += (red[tq] * v{c}0 + red[tq + 1u] * v{c}1) -')
+                A('                          (red[tq + 2u] * s%dl + red[tq + 3u] * s%dh);' % (c, c))
         A('                }')
     A('                xo += 256u; bo += 36u; tp += 16u;')
     A('            }')
     A('            barrier();')
     A('        }')
-    tail(A, R, LG, S)
+    tail(A, R, LG, S, cols)
     return '\n'.join(s) + '\n'
-def q6k(Wq, R, S=1, fused=False):
+def q6k(Wq, R, S=1, fused=False, cols=1):
     LG = 16 // Wq; RPW = (64 // LG // S) * R
-    s = [HEAD.rstrip('\n')] + ([] if NO_RPG else [f'// q8b_rows_per_group {RPW}']) + [f'shared float red[{64*R}];', 'void main() {']; A = s.append
+    s = [HEAD.rstrip('\n')] + ([] if NO_RPG else [f'// q8b_rows_per_group {RPW}']) + [f'shared float red[{cols*64*R}];', 'void main() {']; A = s.append
     A('    uint li = gl_LocalInvocationID.x;')
     A(f'    uint lane = li % {LG}u;'); A(f'    uint grp = li / {LG}u;')
     if S > 1: A(f'    uint seg = grp % {S}u;')
@@ -174,16 +228,30 @@ def q6k(Wq, R, S=1, fused=False):
     if ALIAS:
         for r in range(R):
             A(f'        uint o{r} = {rowidx(r)} * unb * 210u;'); A(f'        float a{r} = 0.0;')
+            if cols > 1: A(f'        float sa{r} = 0.0;')
+            for c in range(2, cols): A(f'        float s{c}a{r} = 0.0;')
     else:
         # one 32-bit multiply for the row offsets instead of two per row
         A('        uint U = unb * 210u;'); A('        uint ob = rb * U;'); A('        uint oL = last * U;')
         for r in range(R):
             A(f'        uint o{r} = min(ob + {r}u * U, oL);'); A(f'        float a{r} = 0.0;')
+            if cols > 1: A(f'        float sa{r} = 0.0;')
+            for c in range(2, cols): A(f'        float s{c}a{r} = 0.0;')
     A(f'        uint xo = {x0};'); A(f'        uint bo = {w0off};')
     A(f'        for ({loop}; b++) {{')
     for sl in range(4):
         for i in range(4*Wq): A(f'            float x{sl}_{i} = x[xo + {sl*32+i}u];')
         A(f'            float sx{sl} = %s;' % tree([f'x{sl}_{i}' for i in range(4*Wq)]))
+    if cols > 1:
+        A('            uint xo2 = xo + unb * 256u;')
+        for sl in range(4):
+            for i in range(4*Wq): A(f'            float y{sl}_{i} = x[xo2 + {sl*32+i}u];')
+            A(f'            float sy{sl} = %s;' % tree([f'y{sl}_{i}' for i in range(4*Wq)]))
+        for c in range(2, cols):
+            A(f'            uint xo{c+1} = xo + {c}u * unb * 256u;')
+            for sl in range(4):
+                for i in range(4*Wq): A(f'            float y{c}_{sl}_{i} = x[xo{c+1} + {sl*32+i}u];')
+                A('            float s%d_%d = %s;' % (c, sl, tree([f'y{c}_{sl}_{i}' for i in range(4*Wq)])))
     for r in range(R):
         A('            {'); A(f'                uint blk = o{r} + bo;')
         A('                uint p = blk >> 2;'); A('                bool odd = (blk & 2u) != 0u;')
@@ -209,9 +277,23 @@ def q6k(Wq, R, S=1, fused=False):
             A(f'                float t{sl} = %s;' % tree(t))
         A(f'                a{r} += (f0 * (t0 - 32.0 * sx0) + f1 * (t1 - 32.0 * sx1)) +')
         A('                      (f2 * (t2 - 32.0 * sx2) + f3 * (t3 - 32.0 * sx3));')
+        if cols > 1:
+            for sl in range(4):
+                u = [f'float(int((v{sl}_{k} >> {8*i}u) & 63u)) * y{sl}_{4*k+i}'
+                     for k in range(Wq) for i in range(4)]
+                A(f'                float u{sl} = %s;' % tree(u))
+            A(f'                sa{r} += (f0 * (u0 - 32.0 * sy0) + f1 * (u1 - 32.0 * sy1)) +')
+            A('                      (f2 * (u2 - 32.0 * sy2) + f3 * (u3 - 32.0 * sy3));')
+            for c in range(2, cols):
+                for sl in range(4):
+                    w = [f'float(int((v{sl}_{k} >> {8*i}u) & 63u)) * y{c}_{sl}_{4*k+i}'
+                         for k in range(Wq) for i in range(4)]
+                    A('                float w%d_%d = %s;' % (c, sl, tree(w)))
+                A(f'                s{c}a{r} += (f0 * (w{c}_0 - 32.0 * s{c}_0) + f1 * (w{c}_1 - 32.0 * s{c}_1)) +')
+                A('                      (f2 * (w%d_2 - 32.0 * s%d_2) + f3 * (w%d_3 - 32.0 * s%d_3));' % (c,c,c,c))
         A('            }')
     A('            xo += 256u;'); A('            bo += 210u;'); A('        }')
-    tail(A, R, LG, S)
+    tail(A, R, LG, S, cols)
     return '\n'.join(s) + '\n'
 HEAD3 = '''#version 310 es
 layout(local_size_x = 64) in;
@@ -265,5 +347,7 @@ def fused3(single):
 if __name__ == '__main__':
     kind, a, b, out = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4]
     ksplit = int(sys.argv[5]) if len(sys.argv) > 5 else 1
-    src = q4k(a, b, ksplit) if kind.startswith('q4k') else q6k(a, b, ksplit, kind.endswith('3'))
+    cols = int(sys.argv[6]) if len(sys.argv) > 6 else 1
+    src = q4k(a, b, ksplit, cols) if kind.startswith('q4k') else \
+          q6k(a, b, ksplit, kind.endswith('3'), cols)
     open(out, 'w').write(fused3(src) if kind.endswith('3') else src)

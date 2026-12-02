@@ -782,6 +782,96 @@ static void q4k_reference(const uint8_t *w, const float *x, float *y, float *tol
 	}
 }
 
+static void q6k_reference(const uint8_t *w, const float *x, float *y, float *tol, int n, int k);
+
+/* Every column is checked against an independent double reference. */
+static int run_gemv_cols(CUmodule mod, int kind, int cols, const char *name)
+{
+	static const int cases[][2] = {
+		{ 1, 256 }, { 3, 2048 }, { 17, 2048 }, { 33, 256 },
+		{ 257, 2048 }, { 130, 5632 }, { 3, 8192 },
+		{ 8192, 2048 }, { 9728, 2560 }
+	};
+	int blk = kind ? 210 : 144;
+	CUfunction fn;
+	CHECK(kuModuleGetFunction(&fn, mod, name));
+	int ncases = cols == 2 ? 7 : 9;
+	for (int c = 0; c < ncases; c++) {
+		int n = cases[c][0], k = cases[c][1];
+		size_t wn = (size_t)n * (k / 256) * blk;
+		uint8_t *w = malloc(wn);
+		float *x = malloc((size_t)cols * k * sizeof(*x));
+		float *out = malloc((size_t)cols * n * sizeof(*out));
+		float *ref = malloc((size_t)n * sizeof(*ref));
+		float *tols = malloc((size_t)n * sizeof(*tols));
+		if (!w || !x || !out || !ref || !tols)
+			return 1;
+		for (size_t i = 0; i < wn; i++)
+			w[i] = (uint8_t)(i * 37u + 11u);
+		for (size_t i = 0; i < wn; i += blk) {
+			if (kind) {
+				w[i + 208] = 0x00; w[i + 209] = 0x3c;
+			} else {
+				w[i] = 0x00; w[i + 1] = 0x3c;
+				w[i + 2] = 0x00; w[i + 3] = 0x38;
+			}
+		}
+		for (int i = 0; i < k; i++) {
+			x[i] = (float)(i % 251 - 125) * 0.005f;
+			x[k + i] = (float)((i * 7) % 199 - 99) * 0.004f;
+		}
+		if (cols > 2)
+			for (int i = 0; i < k; i++)
+				x[2 * k + i] = (float)((i * 13) % 223 - 111) * 0.003f;
+		CUdeviceptr dw, dx, dy;
+		CHECK(kuMemAlloc(&dw, (wn + 3) & ~(size_t)3));
+		CHECK(kuMemAlloc(&dx, (size_t)cols * k * sizeof(float)));
+		CHECK(kuMemAlloc(&dy, (size_t)cols * n * sizeof(float)));
+		CHECK(kuMemcpyHtoD(dw, w, wn));
+		CHECK(kuMemcpyHtoD(dx, x, (size_t)cols * k * sizeof(float)));
+		int warps = (n + 15) / 16;
+		if (warps > 128)
+			warps = 128;
+		int logical = warps * 32;
+		void *args[] = { &dw, &dx, &dy, &n, &k };
+		CHECK(kuLaunchKernel(fn, (logical + 255) / 256, 1, 1,
+		                     256, 1, 1, 0, NULL, args, NULL));
+		CHECK(kuMemcpyDtoH(out, dy, (size_t)cols * n * sizeof(float)));
+		for (int col = 0; col < cols; col++) {
+			if (kind)
+				q6k_reference(w, x + (size_t)col * k, ref, tols, n, k);
+			else
+				q4k_reference(w, x + (size_t)col * k, ref, tols, n, k);
+			for (int i = 0; i < n; i++) {
+				float got = out[(size_t)col * n + i];
+				if (fabs(got - ref[i]) > tols[i]) {
+					klog("%s col=%d N=%d K=%d row=%d: got=%f expected=%f tol=%f\n",
+					     name, col, n, k, i, got, ref[i], tols[i]);
+					return 1;
+				}
+			}
+		}
+		kuMemFree(dw); kuMemFree(dx); kuMemFree(dy);
+		free(w); free(x); free(out); free(ref); free(tols);
+		klog("%s N=%d K=%d: OK\n", name, n, k);
+	}
+	return 0;
+}
+
+static int run_gemv2(CUmodule mod)
+{
+	if (run_gemv_cols(mod, 0, 2, "q4k_gemv2") ||
+	    run_gemv_cols(mod, 1, 2, "q6k_gemv2"))
+		return 1;
+	CUfunction fn;
+	if (kuModuleGetFunction(&fn, mod, "q4k_gemvc3") == KUDA_SUCCESS &&
+	    run_gemv_cols(mod, 0, 3, "q4k_gemvc3"))
+		return 1;
+	if (kuModuleGetFunction(&fn, mod, "q4k_gemvc3s1") == KUDA_SUCCESS &&
+	    run_gemv_cols(mod, 0, 3, "q4k_gemvc3s1"))
+		return 1;
+	return 0;
+}
 static int run_q4k_gemv(CUmodule mod)
 {
 	static const int cases[][2] = {
@@ -1518,6 +1608,162 @@ static int run_bench(CUmodule mod)
 }
 
 /* fused multi-weight GEMV at Llama-3.2-1B shapes */
+/* real batched kernels against the single-column one at model shapes:
+ * one weight read feeding two x columns should cost well under 2x */
+/* single-allocation threshold scan: one buffer at a time, GPU-written then
+ * read back, freed before the next size.  Pinpoints where large contiguous
+ * device allocations start failing on a given unit. */
+static int run_bench_alloc(CUmodule mod)
+{
+	static const int mb[] = { 32, 64, 96, 128, 160, 192, 208, 215, 224, 256 };
+	CUfunction fn = NULL;
+	int do_gemv = getenv("KUDA_BENCH_ALLOC_GEMV") != NULL;
+	if (do_gemv)
+		CHECK(kuModuleGetFunction(&fn, mod, "q6k_gemv"));
+	const int k = 2048;
+	for (unsigned i = 0; i < sizeof(mb) / sizeof(mb[0]); i++) {
+		size_t bytes = (size_t)mb[i] * 1024 * 1024;
+		CUdeviceptr d;
+		if (getenv("KUDA_BENCH_ALLOC_HOST")) {
+			klog("host %d MB: malloc\n", mb[i]);
+			uint8_t *h = malloc(bytes);
+			if (!h) { klog("host %d MB: MALLOC FAILED\n", mb[i]); continue; }
+			klog("host %d MB: filling\n", mb[i]);
+			for (size_t j = 0; j < bytes; j++) h[j] = (uint8_t)(j * 37u + 11u);
+			klog("host %d MB: OK h0=%u\n", mb[i], h[0]);
+			if (getenv("KUDA_BENCH_ALLOC_FULL")) {
+				/* exact run_bench sequence, host buffer kept alive */
+				int n = 128256, kk = 2048;
+				size_t wn = (size_t)n * (kk / 256) * 210;
+				if (bytes < wn) { free(h); continue; }
+				CUdeviceptr dd, dxx, dyy;
+				CHECK(kuMemAlloc(&dd, wn));
+				CHECK(kuMemAlloc(&dxx, (size_t)kk * 4));
+				CHECK(kuMemAlloc(&dyy, (size_t)n * 4));
+				klog("full %d MB: h2d\n", mb[i]);
+				CHECK(kuMemcpyHtoD(dd, h, wn));
+				if (getenv("KUDA_BENCH_FULL_CLEANX"))
+					CHECK(kuMemsetD32(dxx, 0x3f000000u, kk));
+				else
+					CHECK(kuMemcpyHtoD(dxx, h, (size_t)kk * 4));
+				CUfunction f2;
+				CHECK(kuModuleGetFunction(&f2, mod, "q6k_gemv"));
+				void *ar[6] = { &dd, &dxx, &dyy, &n, &kk, NULL };
+				int wp = (n + 15) / 16; if (wp > 128) wp = 128;
+				unsigned gr = (wp * 32 + 255) / 256;
+				klog("full %d MB: launch grid=%u\n", mb[i], gr);
+				for (int t = 0; t < 16; t++)
+					CHECK(kuLaunchKernel(f2, gr, 1, 1, 256, 1, 1, 0, NULL, ar, NULL));
+				CHECK(kuCtxSynchronize());
+				klog("full %d MB: OK\n", mb[i]);
+				kuMemFree(dd); kuMemFree(dxx); kuMemFree(dyy);
+				free(h);
+				continue;
+			}
+			if (getenv("KUDA_BENCH_ALLOC_H2D")) {
+				CUdeviceptr dd;
+				klog("h2d %d MB: alloc\n", mb[i]);
+				CHECK(kuMemAlloc(&dd, bytes));
+				klog("h2d %d MB: copying\n", mb[i]);
+				CHECK(kuMemcpyHtoD(dd, h, bytes));
+				CHECK(kuCtxSynchronize());
+				float vv = 0;
+				CHECK(kuMemcpyDtoH(&vv, dd, sizeof(vv)));
+				klog("h2d %d MB: OK\n", mb[i]);
+				kuMemFree(dd);
+			}
+			free(h);
+			continue;
+		}
+		klog("alloc %d MB: requesting\n", mb[i]);
+		if (kuMemAlloc(&d, bytes) != KUDA_SUCCESS) {
+			klog("alloc %d MB: ALLOC FAILED\n", mb[i]);
+			continue;
+		}
+		klog("alloc %d MB: allocated, memset\n", mb[i]);
+		CHECK(kuMemsetD32(d, 0x3f800000u, bytes / 4));
+		CHECK(kuCtxSynchronize());
+		float v = 0;
+		CHECK(kuMemcpyDtoH(&v, d, sizeof(v)));
+		klog("alloc %d MB: OK readback %.1f\n", mb[i], v);
+		if (do_gemv) {
+			int n = (int)(bytes / ((size_t)(k / 256) * 210));
+			CUdeviceptr dx, dy;
+			CHECK(kuMemAlloc(&dx, (size_t)k * sizeof(float)));
+			CHECK(kuMemsetD32(dx, 0x3f000000u, k));
+			CHECK(kuMemAlloc(&dy, (size_t)n * sizeof(float)));
+			int warps = (n + 15) / 16;
+			if (warps > 128) warps = 128;
+			void *args[] = { &d, &dx, &dy, &n, &k };
+			klog("alloc %d MB: gemv n=%d launching\n", mb[i], n);
+			CHECK(kuLaunchKernel(fn, (warps * 32 + 255) / 256, 1, 1,
+			                     256, 1, 1, 0, NULL, args, NULL));
+			CHECK(kuCtxSynchronize());
+			float o = 0;
+			CHECK(kuMemcpyDtoH(&o, dy, sizeof(o)));
+			klog("alloc %d MB: gemv OK y0=%.3f\n", mb[i], o);
+			kuMemFree(dx); kuMemFree(dy);
+		}
+		kuMemFree(d);
+	}
+	return 0;
+}
+static int run_bench_gemv2(CUmodule mod)
+{
+	static const struct {
+		const char *name, *one, *two;
+		int n, k, blk;
+	} specs[] = {
+		{ "g2_q4k_o",    "q4k_gemv", "q4k_gemv2", 2048, 2048, 144 },
+		{ "g2_q4k_gate", "q4k_gemv", "q4k_gemv2", 8192, 2048, 144 },
+		{ "g2_q4k_down", "q4k_gemv", "q4k_gemv2", 2048, 8192, 144 },
+		{ "g2_q6k_o",    "q6k_gemv", "q6k_gemv2", 2048, 2048, 210 },
+		{ "g2_q6k_down", "q6k_gemv", "q6k_gemv2", 2048, 8192, 210 },
+		{ "g2i_q4k_gate", "q4k_gemv", "q4k_gemv2", 8192, 2048, 144 },
+		{ "g2i_q4k_big", "q4k_gemv", "q4k_gemv2", 32768, 2048, 144 }
+	};
+	const char *filter = getenv("KUDA_BENCH_FILTER");
+	const int iters = 16;
+	for (unsigned s = 0; s < sizeof(specs) / sizeof(specs[0]); s++) {
+		if (filter && *filter && !strstr(specs[s].name, filter))
+			continue;
+		CUfunction f1, f2;
+		if (kuModuleGetFunction(&f1, mod, specs[s].one) != KUDA_SUCCESS ||
+		    kuModuleGetFunction(&f2, mod, specs[s].two) != KUDA_SUCCESS)
+			continue;
+		int n = specs[s].n, k = specs[s].k;
+		size_t wn = ((size_t)n * (k / 256) * specs[s].blk + 3) & ~(size_t)3;
+		CUdeviceptr dw, dx, dy;
+		CHECK(kuMemAlloc(&dw, wn));
+		CHECK(kuMemsetD32(dw, 0x3c003c00u, wn / 4));
+		CHECK(kuMemAlloc(&dx, (size_t)2 * k * sizeof(float)));
+		CHECK(kuMemsetD32(dx, 0x3f000000u, 2 * k));
+		CHECK(kuMemAlloc(&dy, (size_t)2 * n * sizeof(float)));
+		int warps = (n + 15) / 16;
+		if (warps > 128)
+			warps = 128;
+		unsigned grid = (warps * 32 + 255) / 256;
+		void *args[] = { &dw, &dx, &dy, &n, &k };
+		double ms[2];
+		for (int which = 0; which < 2; which++) {
+			CUfunction f = which ? f2 : f1;
+			for (int i = 0; i < 2; i++)
+				CHECK(kuLaunchKernel(f, grid, 1, 1, 256, 1, 1, 0, NULL,
+				                     args, NULL));
+			CHECK(kuCtxSynchronize());
+			double t0 = bench_now_ms();
+			for (int i = 0; i < iters; i++)
+				CHECK(kuLaunchKernel(f, grid, 1, 1, 256, 1, 1, 0, NULL,
+				                     args, NULL));
+			CHECK(kuCtxSynchronize());
+			ms[which] = (bench_now_ms() - t0) / iters;
+		}
+		klog("bench %s n=%d k=%d 1col %.4f ms 2col %.4f ms ratio %.3f\n",
+		     specs[s].name, n, k, ms[0], ms[1], ms[1] / ms[0]);
+		kuMemFree(dw); kuMemFree(dx); kuMemFree(dy);
+	}
+	return 0;
+}
 static int run_bench_gemv3(CUmodule mod)
 {
 	static const struct {
@@ -1578,6 +1824,165 @@ static int run_bench_gemv3(CUmodule mod)
 	}
 	return 0;
 }
+/* fused launch, one x column against N; KUDA_GEMV_COLS sets the buffer columns */
+static int run_bench_gemv3x2(CUmodule mod)
+{
+	static const struct {
+		const char *name, *one, *two;
+		int n[3], k, blk;
+	} specs[] = {
+		{ "g3_q4k_qkv", "q4k_gemv3", "q4k_gemv3x2", { 2048, 512, 512 }, 2048, 144 },
+		{ "g3_q4k_qk", "q4k_gemv3", "q4k_gemv3x2", { 2048, 512, 0 }, 2048, 144 },
+		{ "g3_q4k_gateup", "q4k_gemv3", "q4k_gemv3x2", { 8192, 8192, 0 }, 2048, 144 },
+		{ "g3_q4k_gateup4b", "q4k_gemv3", "q4k_gemv3x2", { 9728, 9728, 0 }, 2560, 144 },
+		{ "g3_q6k_qkv", "q6k_gemv3", "q6k_gemv3x2", { 2048, 512, 512 }, 2048, 210 }
+	};
+	const char *filter = getenv("KUDA_BENCH_FILTER");
+	const char *cs = getenv("KUDA_GEMV_COLS");
+	int cols = cs ? atoi(cs) : 2;
+	if (cols < 2 || cols > 8)
+		return 0;
+	const int iters = 16;
+	for (unsigned s = 0; s < sizeof(specs) / sizeof(specs[0]); s++) {
+		CUfunction f[2], fc;
+		if (filter && *filter && !strstr(specs[s].name, filter))
+			continue;
+		if (kuModuleGetFunction(&f[0], mod, specs[s].one) != KUDA_SUCCESS ||
+		    kuModuleGetFunction(&f[1], mod, specs[s].two) != KUDA_SUCCESS)
+			continue;
+		int have_c3 = cols == 3 && !strncmp(specs[s].one, "q4k", 3) &&
+		              kuModuleGetFunction(&fc, mod, "q4k_gemvc3") == KUDA_SUCCESS;
+		int k = specs[s].k, n[3], warps = 0;
+		CUdeviceptr dw[3] = { 0, 0, 0 }, dy[3] = { 0, 0, 0 }, dx;
+		CHECK(kuMemAlloc(&dx, (size_t)cols * k * sizeof(float)));
+		CHECK(kuMemsetD32(dx, 0x3f000000u, cols * k));
+		for (int m = 0; m < 3; m++) {
+			n[m] = specs[s].n[m];
+			warps += (n[m] + 15) / 16;
+			if (!n[m])
+				continue;
+			size_t wn = ((size_t)n[m] * (k / 256) * specs[s].blk + 3) & ~(size_t)3;
+			CHECK(kuMemAlloc(&dw[m], wn));
+			CHECK(kuMemsetD32(dw[m], 0x3c003c00u, wn / 4));
+			CHECK(kuMemAlloc(&dy[m], (size_t)cols * n[m] * sizeof(float)));
+		}
+		void *args[] = { &dw[0], &dy[0], &n[0], &dw[1], &dy[1], &n[1],
+		                 &dw[2], &dy[2], &n[2], &dx, &k };
+		unsigned grid = (warps * 32 + 255) / 256;
+		double ms[2];
+		for (int which = 0; which < 2; which++) {
+			for (int i = 0; i < 2; i++)
+				CHECK(kuLaunchKernel(f[which], grid, 1, 1, 256, 1, 1, 0, NULL,
+				                     args, NULL));
+			CHECK(kuCtxSynchronize());
+			double t0 = bench_now_ms();
+			for (int i = 0; i < iters; i++)
+				CHECK(kuLaunchKernel(f[which], grid, 1, 1, 256, 1, 1, 0, NULL,
+				                     args, NULL));
+			CHECK(kuCtxSynchronize());
+			ms[which] = (bench_now_ms() - t0) / iters;
+		}
+		double independent = 0;
+		if (have_c3) {
+			for (int m = 0; m < 3; m++) {
+				if (!n[m])
+					continue;
+				int mw = (n[m] + 15) / 16;
+				unsigned mg = (mw * 32 + 255) / 256;
+				void *ma[] = { &dw[m], &dx, &dy[m], &n[m], &k };
+				CHECK(kuLaunchKernel(fc, mg, 1, 1, 256, 1, 1, 0, NULL, ma, NULL));
+			}
+			CHECK(kuCtxSynchronize());
+			double t0 = bench_now_ms();
+			for (int i = 0; i < iters; i++) {
+				for (int m = 0; m < 3; m++) {
+					if (!n[m])
+						continue;
+					int mw = (n[m] + 15) / 16;
+					unsigned mg = (mw * 32 + 255) / 256;
+					void *ma[] = { &dw[m], &dx, &dy[m], &n[m], &k };
+					CHECK(kuLaunchKernel(fc, mg, 1, 1, 256, 1, 1, 0, NULL, ma, NULL));
+				}
+			}
+			CHECK(kuCtxSynchronize());
+			independent = (bench_now_ms() - t0) / iters;
+		}
+		klog("bench %s n=%d k=%d 1col %.4f ms %dcol %.4f ms ratio %.3f",
+		     specs[s].name, n[0] + n[1] + n[2], k, ms[0], cols, ms[1], ms[1] / ms[0]);
+		if (have_c3)
+			klog(" independent %.4f ms fused/indep %.3f", independent, ms[1] / independent);
+		klog("\n");
+		for (int m = 0; m < 3; m++) {
+			if (!n[m])
+				continue;
+			kuMemFree(dw[m]);
+			kuMemFree(dy[m]);
+		}
+		kuMemFree(dx);
+	}
+	return 0;
+}
+
+/* one column against N: the multi-column kernel is whatever q4k_gemv2 is in
+ * the image; KUDA_GEMV_COLS sets how many x/y columns to allocate (default 2) */
+static int run_bench_gemvnc(CUmodule mod)
+{
+	static const struct { const char *name, *one, *two; int n, k, blk; } specs[] = {
+		{ "gnc_o", "q4k_gemv", "q4k_gemv2", 2048, 2048, 144 },
+		{ "gnc_gate", "q4k_gemv", "q4k_gemv2", 8192, 2048, 144 },
+		{ "gnc_down", "q4k_gemv", "q4k_gemv2", 2048, 8192, 144 },
+		{ "gnc_big", "q4k_gemv", "q4k_gemv2", 32768, 2048, 144 },
+		{ "gncq_o", "q4k_gemv", "q4k_gemv2", 2560, 2560, 144 },
+		{ "gncq_gate", "q4k_gemv", "q4k_gemv2", 9728, 2560, 144 },
+		{ "gncq_down", "q4k_gemv", "q4k_gemv2", 2560, 9728, 144 },
+		{ "gnc_q6o", "q6k_gemv", "q6k_gemv2", 2048, 2048, 210 },
+		{ "gnc_q6down", "q6k_gemv", "q6k_gemv2", 2048, 8192, 210 }
+	};
+	const char *filter = getenv("KUDA_BENCH_FILTER");
+	const char *cs = getenv("KUDA_GEMV_COLS");
+	int cols = cs ? atoi(cs) : 2;
+	if (cols < 2 || cols > 8)
+		return 0;
+	const int iters = 16;
+	for (unsigned s = 0; s < sizeof(specs) / sizeof(specs[0]); s++) {
+		CUfunction f1, f2;
+		if (filter && *filter && !strstr(specs[s].name, filter))
+			continue;
+		if (kuModuleGetFunction(&f1, mod, specs[s].one) != KUDA_SUCCESS ||
+		    kuModuleGetFunction(&f2, mod, specs[s].two) != KUDA_SUCCESS)
+			continue;
+		int n = specs[s].n, k = specs[s].k;
+		size_t wn = ((size_t)n * (k / 256) * specs[s].blk + 3) & ~(size_t)3;
+		CUdeviceptr dw, dx, dy;
+		CHECK(kuMemAlloc(&dw, wn));
+		CHECK(kuMemsetD32(dw, 0x3c003c00u, wn / 4));
+		CHECK(kuMemAlloc(&dx, (size_t)cols * k * sizeof(float)));
+		CHECK(kuMemsetD32(dx, 0x3f000000u, cols * k));
+		CHECK(kuMemAlloc(&dy, (size_t)cols * n * sizeof(float)));
+		int warps = (n + 15) / 16;
+		if (warps > 128)
+			warps = 128;
+		unsigned grid = (warps * 32 + 255) / 256;
+		void *args[] = { &dw, &dx, &dy, &n, &k };
+		double ms[2];
+		for (int which = 0; which < 2; which++) {
+			CUfunction f = which ? f2 : f1;
+			for (int i = 0; i < 2; i++)
+				CHECK(kuLaunchKernel(f, grid, 1, 1, 256, 1, 1, 0, NULL, args, NULL));
+			CHECK(kuCtxSynchronize());
+			double t0 = bench_now_ms();
+			for (int i = 0; i < iters; i++)
+				CHECK(kuLaunchKernel(f, grid, 1, 1, 256, 1, 1, 0, NULL, args, NULL));
+			CHECK(kuCtxSynchronize());
+			ms[which] = (bench_now_ms() - t0) / iters;
+		}
+		klog("bench %s n=%d k=%d cols=%d 1col %.4f ms %dcol %.4f ms ratio %.3f percol %.3f\n",
+		     specs[s].name, n, k, cols, ms[0], cols, ms[1], ms[1] / ms[0],
+		     ms[1] / ms[0] / cols);
+		kuMemFree(dw); kuMemFree(dx); kuMemFree(dy);
+	}
+	return 0;
+}
 
 int main(int argc, char **argv)
 {
@@ -1600,7 +2005,9 @@ int main(int argc, char **argv)
 		const char *filter = getenv("KUDA_BENCH_FILTER");
 		int small = !filter || !*filter || !strcmp(filter, "op_");
 		int rc = (small ? run_bench_small(mod) : 0) || run_bench(mod) ||
-		         run_bench_gemv3(mod);
+		         run_bench_gemv3(mod) || run_bench_gemv2(mod) ||
+		         run_bench_gemv3x2(mod) || run_bench_gemvnc(mod) ||
+		         (getenv("KUDA_BENCH_ALLOC") ? run_bench_alloc(mod) : 0);
 		CHECK(kuModuleUnload(mod));
 		CHECK(kuCtxDestroy(ctx));
 		return rc;
@@ -1608,7 +2015,7 @@ int main(int argc, char **argv)
 	if (run_gemv_rms(mod) || run_vec_add(mod, 0) || run_vec_add(mod, 4) ||
 	    run_rmsnorm(mod, 4, 64, 0) || run_rmsnorm(mod, 4, 64, 1) ||
 	    run_rmsnorm(mod, 8, 256, 0) || run_rope(mod) ||
-	    run_gemv_offset(mod) || run_rms_gemv(mod) || run_q4k_gemv(mod) ||
+	    run_gemv_offset(mod) || run_rms_gemv(mod) || run_q4k_gemv(mod) || run_gemv2(mod) ||
 	    run_q6k_gemv(mod) ||
 	    run_attention(mod, 0) || run_attention(mod, 1) ||
 	    run_attention_offsets(mod) || run_attention_long(mod) || run_eltwise_chain(mod) ||

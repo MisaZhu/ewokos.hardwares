@@ -1,0 +1,67 @@
+#version 310 es
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer A { float a[]; };
+layout(std430, binding = 1) readonly buffer B { float b[]; };
+layout(std430, binding = 2) writeonly buffer S { float s[]; };
+layout(std430, binding = 3) readonly buffer G { float g[]; };
+layout(std430, binding = 4) writeonly buffer Y { float y[]; };
+uniform int p5;
+uniform float p6;
+shared float red[256];
+shared float red2[16];
+/* add_rmsnorm with one row per workgroup: the caller launches as many
+   workgroups as it has rows, the gain row is shared */
+void main() {
+    uint li = gl_LocalInvocationID.x;
+    uint n = uint(p5);
+    uint o = gl_WorkGroupID.x * n;
+    float ss = 0.0;
+    for (uint j = li * 8u; j < n; j += 2048u) {
+        if (j + 8u <= n) {
+            uint q = o + j;
+            float v0 = a[q] + b[q], v1 = a[q + 1u] + b[q + 1u];
+            float v2 = a[q + 2u] + b[q + 2u], v3 = a[q + 3u] + b[q + 3u];
+            float v4 = a[q + 4u] + b[q + 4u], v5 = a[q + 5u] + b[q + 5u];
+            float v6 = a[q + 6u] + b[q + 6u], v7 = a[q + 7u] + b[q + 7u];
+            s[q] = v0; s[q + 1u] = v1; s[q + 2u] = v2; s[q + 3u] = v3;
+            s[q + 4u] = v4; s[q + 5u] = v5; s[q + 6u] = v6; s[q + 7u] = v7;
+            ss += ((v0 * v0 + v1 * v1) + (v2 * v2 + v3 * v3)) +
+                  ((v4 * v4 + v5 * v5) + (v6 * v6 + v7 * v7));
+        } else {
+            for (uint i = j; i < n; i++) {
+                float v = a[o + i] + b[o + i];
+                s[o + i] = v;
+                ss += v * v;
+            }
+        }
+    }
+    red[li] = ss;
+    barrier();
+    if (li < 16u) {
+        float t = 0.0;
+        for (uint i = 0u; i < 16u; i++)
+            t += red[li * 16u + i];
+        red2[li] = t;
+    }
+    barrier();
+    float tot = 0.0;
+    for (uint i = 0u; i < 16u; i++)
+        tot += red2[i];
+    float inv = inversesqrt(tot / float(p5) + p6);
+    for (uint j = li * 8u; j < n; j += 2048u) {
+        if (j + 8u <= n) {
+            uint q = o + j;
+            y[q] = g[j] * (a[q] + b[q]) * inv;
+            y[q + 1u] = g[j + 1u] * (a[q + 1u] + b[q + 1u]) * inv;
+            y[q + 2u] = g[j + 2u] * (a[q + 2u] + b[q + 2u]) * inv;
+            y[q + 3u] = g[j + 3u] * (a[q + 3u] + b[q + 3u]) * inv;
+            y[q + 4u] = g[j + 4u] * (a[q + 4u] + b[q + 4u]) * inv;
+            y[q + 5u] = g[j + 5u] * (a[q + 5u] + b[q + 5u]) * inv;
+            y[q + 6u] = g[j + 6u] * (a[q + 6u] + b[q + 6u]) * inv;
+            y[q + 7u] = g[j + 7u] * (a[q + 7u] + b[q + 7u]) * inv;
+        } else {
+            for (uint i = j; i < n; i++)
+                y[o + i] = g[i] * (a[o + i] + b[o + i]) * inv;
+        }
+    }
+}

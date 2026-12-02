@@ -26,6 +26,9 @@ static const struct kernel_spec specs[] = {
     { "rope_neox_scaled", { 8, 4, 4, 4, 4, 4, 8 }, 7, { 0, 6 }, 2 },
     { "q4k_gemv", { 8, 8, 8, 4, 4 }, 5, { 0, 1, 2 }, 3, { 3 }, 1 },
     { "q6k_gemv", { 8, 8, 8, 4, 4 }, 5, { 0, 1, 2 }, 3, { 3 }, 1 },
+    /* two x columns against one weight read: x holds 2*K floats, y 2*N */
+    { "q4k_gemv2", { 8, 8, 8, 4, 4 }, 5, { 0, 1, 2 }, 3, { 3 }, 1 },
+    { "q6k_gemv2", { 8, 8, 8, 4, 4 }, 5, { 0, 1, 2 }, 3, { 3 }, 1 },
     { "q4k_row", { 8, 8, 4, 4 }, 4, { 0, 1 }, 2 },
     { "q6k_row", { 8, 8, 4, 4 }, 4, { 0, 1 }, 2 },
     { "attention_decode_gqa", { 8, 8, 8, 8, 4, 4, 4, 4, 4, 4 }, 10,
@@ -40,6 +43,17 @@ static const struct kernel_spec specs[] = {
       { 0, 1, 3, 4, 6, 7, 9 }, 7, { 2, 5, 8 }, 3 },
     { "q6k_gemv3", { 8, 8, 4, 8, 8, 4, 8, 8, 4, 8, 4 }, 11,
       { 0, 1, 3, 4, 6, 7, 9 }, 7, { 2, 5, 8 }, 3 },
+    /* gemv3 with two x columns: x holds 2*K floats, each y 2*N */
+    { "q4k_gemv3x2", { 8, 8, 4, 8, 8, 4, 8, 8, 4, 8, 4 }, 11,
+      { 0, 1, 3, 4, 6, 7, 9 }, 7, { 2, 5, 8 }, 3 },
+    /* three x columns against one weight read: x holds 3*K floats, y 3*N */
+    { "q4k_gemvc3", { 8, 8, 8, 4, 4 }, 5, { 0, 1, 2 }, 3, { 3 }, 1 },
+    { "q4k_gemvc3s1", { 8, 8, 8, 4, 4 }, 5, { 0, 1, 2 }, 3, { 3 }, 1 },
+    { "q6k_gemvc3", { 8, 8, 8, 4, 4 }, 5, { 0, 1, 2 }, 3, { 3 }, 1 },
+    /* one row per workgroup */
+    { "add_rmsnorm_rows", { 8, 8, 8, 8, 8, 4, 4 }, 7, { 0, 1, 2, 3, 4 }, 5 },
+    { "attention_decode_gqa_rows", { 8, 8, 8, 8, 4, 4, 4, 4, 4, 4 }, 10,
+      { 0, 1, 2, 3 }, 4 },
 };
 
 static char *read_source(const char *path)
