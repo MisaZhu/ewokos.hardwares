@@ -42,6 +42,10 @@
 @/bin/ipcserv /drivers/8gen3/hid_keybd     /dev/keyb0  /dev/usb0
 @/bin/ipcserv /drivers/8gen3/hid_moused    /dev/mouse0 /dev/usb0
 @/bin/ipcserv /drivers/8gen3/hid_touchpadd /dev/touchpad0 /dev/usb0
+# USB touch consumer: usbhostd dispatches every touch source (MT digitizer,
+# legacy panel, absolute mouse) to the HID touch queue on /dev/usb0; without
+# this daemon /dev/touch0 never exists and xtouch below waits forever.
+@/bin/ipcserv /drivers/8gen3/hid_touchd    /dev/touch0 /dev/usb0
 
 # btd may be launched concurrently by ipcserv, but the QCOM8GEN3 transport gates
 # UART Bluetooth setup until wlan has completed WCN startup and published MAC.
