@@ -14,6 +14,11 @@
 #@/bin/ipcserv /drivers/8gen3/uartd         /dev/tty0
 # Start the PCIe host owner from the persistent root before endpoint drivers.
 @/bin/ipcserv /drivers/8gen3/pcied         /dev/pcie0
+# Minimal power daemon: root-gated PSCI shutdown/reboot on /dev/power0
+# ("devcmd /dev/power0 shutdown|reboot").  Battery reads report [0,0,0];
+# variant overlays with real battery hardware replace this init.rd and
+# run their own daemon (e.g. /drivers/robokala/powerd).
+@/bin/ipcserv /drivers/8gen3/powerd        /dev/power0
 # QCOM8GEN3 full window system on the UEFI GOP framebuffer.
 
 @/bin/bgrun /sbin/sudod
