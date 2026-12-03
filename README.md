@@ -1,31 +1,37 @@
-# ewokos.machines
+# ewokos.hardwares
 
-Board support and per-target ports of EwokOS. Every directory under `machines/`
+Board support and per-target ports of EwokOS. Every directory under `hardwares/`
 is a self-contained bring-up recipe that pairs a kernel BSP with a rootfs build,
 so a port can be compiled, imaged, and deployed without touching the shared
 `system/` and `kernel/` trees.
 
 The most active hardware work lives here: the two Raspberry Pi families
-(`raspi5/`, `raspix/`) carry the VideoCore GPU 2D engine, the RP1/xHCI/DSI
-device stacks, WLAN, camera, audio, and a large add-on overlay ecosystem. The
-remaining directories are QEMU and embedded-board ports (Rockchip, Allwinner,
-LEGO EV3, RISC-V, x86) at various stages of completeness.
+(`raspi5/`, `raspix/`) carry the VideoCore GPU 2D/3D engine, the RP1/xHCI/DSI
+device stacks, WLAN, camera, audio, and a large add-on overlay ecosystem;
+`qcom/8gen3/` (Adreno 690 GPU + Hexagon NPU) and `nvidia/orin.nano/` (GA10B
+GPU) add two more real-GPU ports. The remaining directories are QEMU and
+embedded-board ports (Rockchip, Allwinner, LEGO EV3, RISC-V, x86) at various
+stages of completeness.
 
 > The recommended starting point for a pure-QEMU development flow is
-> `machine.virt/` at the repository root, not a target under `machines/`. See the
-> top-level `README.md` for that quick start.
+> `porting.qemu/` at the repository root, not a target under `hardwares/`. See
+> the top-level `README.md` for that quick start.
 
 ## Directory Layout
 
 ```text
-machines/
+hardwares/
 ├── README.md               # this file
 ├── LICENSE                 # Apache-2.0
 ├── clockwork/
 │   └── picocalc/           # ClockworkPi PicoCalc (Rockchip RK3506)
 ├── lego.ev3/               # LEGO Mindstorms EV3 (ARM926EJ-S)
 ├── miyoo/                  # Miyoo retro handheld (Allwinner sunxi)
+├── nvidia/
+│   └── orin.nano/          # NVIDIA Jetson Orin Nano (Tegra234, GA10B GPU)
 ├── orangepi/               # Orange Pi (Allwinner)
+├── qcom/
+│   └── 8gen3/              # Radxa Dragon QCOM8GEN3 (SC8280XP, Adreno 690 GPU)
 ├── raspi5/                 # Raspberry Pi 5 (BCM2712, VideoCore VII)
 ├── raspix/                 # Raspberry Pi 1..4 / CM4 (BCM283x, VideoCore IV/VI)
 ├── virt.riscv/             # QEMU RISC-V virt (rv64)
@@ -35,7 +41,7 @@ machines/
 
 Board notes (firmware `config.txt` recipes, panel/overlay revisions, SD layout)
 live **per target** under `<target>/docs/` — e.g. `raspix/docs/`,
-`raspix/3rd/clockwork/uconsole/docs/`, `orangepi/docs/` — not at the `machines/`
+`raspix/3rd/clockwork/uconsole/docs/`, `orangepi/docs/` — not at the `hardwares/`
 root.
 
 ## Anatomy of a Machine Port
@@ -43,16 +49,16 @@ root.
 Most ports follow the same two-directory shape:
 
 ```text
-machines/<target>/
+hardwares/<target>/
 ├── kernel/                 # board support package + boot glue
 │   ├── config.mk           # ARCH, ARCH_VER, SMP, PAGE_SIZE, LOAD_ADDRESS, QEMU_MACHINE
 │   ├── Makefile            # build kernel image, run/debug in QEMU (where supported)
 │   ├── bsp/                # SoC init, MMU/IRQ/timer, mem-map whitelist, boot entry
 │   └── *.lds.S / *.dts     # linker script / device tree (per platform)
 ├── system/                 # rootfs build
-│   ├── make.inc            # HW, ARCH, ARCH_VER, BSP_LFLAGS (link contract)
+│   ├── make.inc            # HW, ARCH, ARCH_VER, BSP_LFLAGS (link contract), PGL_G3D (GPU gate)
 │   ├── Makefile            # basic / network / gui / x / sd targets
-│   ├── libs/               # arch_<soc> (+ videocore on Pi) + bsp static libs
+│   ├── libs/               # arch_<soc> + GPU libs (videocore / adreno / ga10b) + bsp static libs
 │   ├── drivers/            # machine-specific user-space daemons
 │   ├── etc/                # init.rd profiles (basic/gui/network/xwin), display.json ...
 │   └── apps/               # board-specific applications
@@ -84,6 +90,8 @@ validation depth varies by board.
 | `raspi5/` | Raspberry Pi 5 · BCM2712 (Cortex-A76) + RP1 | `aarch64` v8 | **VideoCore VII** (V3D 7.1, 12 QPUs) | yes | Real HW (no upstream QEMU model) | Active, most complete HW stack |
 | `raspix/` | Raspberry Pi 1..4 / CM4 · BCM283x | `arm` v7 + `aarch64` v8 | **VideoCore IV** (V3D 2.1) + **VideoCore VI** (V3D 4.2) | yes | QEMU (`raspi2b`/`raspi3b`) + real HW | Strong, broad add-on ecosystem |
 | `raspix/3rd/clockwork/uconsole/` | ClockworkPi uConsole · Raspberry Pi CM4 (BCM2711) | `aarch64` v8 | VideoCore VI (inherits `raspix`) | yes | Real HW | Overlay on `raspix` |
+| `qcom/8gen3/` | Radxa Dragon QCOM8GEN3 · Qualcomm SC8280XP (8cx Gen3) | `aarch64` v8 | **Adreno 690** (a6xx) 2D/3D + compute; Hexagon NPU | yes | Real HW (UEFI + PXE boot, NVMe rootfs) | Active HW port |
+| `nvidia/orin.nano/` | NVIDIA Jetson Orin Nano · Tegra234 | `aarch64` v8 | **GA10B** (Ampere, sm_87) compute + 3D; VIC 2D | yes | Real HW (UEFI loader) | Bring-up port, GPU board-verified |
 | `clockwork/picocalc/` | ClockworkPi PicoCalc · Rockchip RK3506 | `arm` v7 | none (framebuffer) | yes | QEMU (`raspi2b`) + real HW | Specialized board port |
 | `x2lite.rk3128/` | Rockchip RK3128 board | `arm` v7 | none (framebuffer) | yes | QEMU (`raspi2b`) + real HW | In-tree port |
 | `miyoo/` | Miyoo handheld · Allwinner sunxi | `arm` v7 (Cortex-A7) | none (framebuffer) | yes | Real HW | Active handheld port |
@@ -92,7 +100,8 @@ validation depth varies by board.
 | `virt.riscv/` | QEMU RISC-V `virt` | `rv64` | none | no | QEMU | Kernel + desktop bring-up |
 | `x86/` | x86 / x86_64 PC | `x86` (`x64`) | none (VBE/framebuffer) | yes (4 cores) | QEMU (`pc`) | Machine-local kernel + system |
 
-Only the two Raspberry Pi families use VideoCore; the Rockchip, Allwinner, EV3,
+The Raspberry Pi families use VideoCore, `qcom/8gen3` drives an Adreno 690 and
+`nvidia/orin.nano` a GA10B (+ the VIC 2D engine); the Rockchip, Allwinner, EV3,
 RISC-V, and x86 ports drive a plain framebuffer with the software/NEON/SSE
 `bsp_g2d` paths.
 
@@ -155,6 +164,44 @@ RISC-V, and x86 ports drive a plain framebuffer with the software/NEON/SSE
 - `etc/` ships the firmware `config.txt` overlays: `clockworkpi-uconsole` (Pi 4)
   and `clockworkpi-uconsole-cm5` (Pi 5), with `vc4-kms-v3d` and PCIe/UART params.
 
+### `qcom/8gen3/` — Radxa Dragon QCOM8GEN3 (Qualcomm SC8280XP)
+
+- **Config**: `ARCH=aarch64` v8, `HW=8gen3`; boots through the on-board EDK2
+  **UEFI** firmware (no U-Boot), also PXE-bootable; rootfs on NVMe (ext3).
+  QEMU has no sc8280xp model — a `TEST_QEMU=1` virt smoke-test variant exists
+  for kernel bring-up only.
+- **libs**: `adreno` (Adreno 690 a6xx bring-up: Qualcomm-signed zap/GMU/SQE
+  firmware loaded from `/firmware`, RPMh power domains, CP ring),
+  `adrenocompiler` (mesa freedreno/**ir3** GLSL→NIR→ir3 shader compiler),
+  `adrenonpu` (Hexagon HTP NPU), `kuda` (CUDA-compatible compute BSP driving
+  quantized LLM inference), `bsp`.
+- **GPU**: 2D via `adreno_2d`; GLES2/EGL offload, Vulkan and OpenCL/KUDA
+  compute on the real GPU. Build gate `PGL_G3D=yes` in `system/make.inc`;
+  runtime gate `ADRENO_ENABLE=1` plus a successful `adreno_3d_init`.
+- **drivers**: `fbdisplayd`, `wlan` (WCN6855), `powerd` (TW220 PMIC), `fand`,
+  `pcied`, `uartd`, plus NVMe/SD probe/install helpers.
+- **docs/**: Wi-Fi/Bluetooth/Type-C bring-up notes, NPU results, KUDA test
+  flow and LLM optimization reports.
+
+### `nvidia/orin.nano/` — NVIDIA Jetson Orin Nano (Tegra234)
+
+- **Config**: `ARCH=aarch64` v8, `HW=orin.nano`, `SMP=yes` (6 A78AE cores);
+  boots through a UEFI loader; ramfs rescue shell and Ethernet for bring-up.
+- **libs**: `ga10b` (GA10B Ampere GPU: the full user-space **secure-boot
+  chain** — BPMP → ACR-GSP → PMU RTOS → FECS/GPCCS → golden context — then
+  CE blit and QMD compute launches), `nvcompiler` (hand-written pure-C
+  **NIR → sm_87 SASS** shader compiler, validated bit-exactly against nvcc
+  13.5), `bsp`.
+- **GPU**: compute (real nvcc cubins) and 3D GLES offload are board-verified;
+  the separate **VIC** engine handles 2D (fill/blit/scale/rotate) and is
+  integrated into the xwin desktop. Build gate `PGL_G3D=yes`.
+- **drivers**: `ga10bd`, `gpud`, `fbdisplayd`, `fand`, `gpiod`, `i2cd`,
+  `pcied`, `uartd`, `net`, plus probe/diag tools (`vicprobe`, `dceprobe`,
+  `bpmpdiag`, `g3dtest`, `orinmon`).
+- **docs/**: `ga10b-3d-handover.md`, `nvcompiler-handover.md`,
+  `vic-2d-handover.md`, `display-4k-handover.md` — register-level evidence
+  for the whole bring-up.
+
 ### `clockwork/picocalc/` — ClockworkPi PicoCalc (Rockchip RK3506)
 
 - **Config**: `ARCH=arm` v7, `BSP=rk3506`, `SMP=yes`, QEMU `raspi2b` for
@@ -191,7 +238,7 @@ RISC-V, and x86 ports drive a plain framebuffer with the software/NEON/SSE
 - **Config**: `ARCH=rv64`, `-march=rv64g_zifencei`, `SMP=no`, `DEBUG=yes`; QEMU
   `virt` loads `root.ext2` at `0xe0000000`.
 - **libs**: `arch_virt` (`sd`) + `bsp`. Base, GUI, and X flow are present;
-  network integration is lighter than `machine.virt`.
+  network integration is lighter than `porting.qemu`.
 
 ### `x86/` — x86 / x86_64 PC
 
@@ -280,7 +327,7 @@ g2dd daemon           system/gui/drivers/g2dd/g2dd.c   (stateless /dev/g2d char 
         │                                              shm/dma canvas attach + cache)
         │  bsp_g2d_*()
         ▼
-libbsp  bsp_g2d.c     machines/<hw>/system/libs/bsp/src/g2d/bsp_g2d.c
+libbsp  bsp_g2d.c     hardwares/<hw>/system/libs/bsp/src/g2d/bsp_g2d.c
         │             public bsp_g2d API, arg validation, rect clipping,
         │             scalar CPU + arch NEON/SSE paths, #include <videocore/vc_g2d.h>
         │  gpu_*_op() / gpu_*_surface()
@@ -382,6 +429,19 @@ regenerated in place; the raspi5 kernels are checked in pre-generated.
 | Result model | non-zero = success | three-state `GPU_DONE` / `GPU_UNSUPPORTED` / `GPU_FAILED` |
 | QPU assembler | kernels pre-generated | `src/tools/` (qpuasm.py + generators) in-tree |
 
+### 3. 3D offload (GLES / Vulkan)
+
+Beyond 2D, both Pi ports carry an **on-device shader compiler** for the
+GLES2/EGL stack (`projects/opengl`): `raspi5/system/libs/v3dcompiler` (the
+mesa Broadcom back end, GLSL ES 3.10 → NIR → VIR → **V3D 7.1** QPU) and
+`raspix/system/libs/v3dcompiler` (the same back end built for **V3D 4.2**,
+Pi 4/CM4). The GPU path is gated by `PGL_G3D=yes` in each machine's
+`system/make.inc`; the shared `raspix` image queries the live V3D version at
+init and declines to the CPU/NEON rasterizer on unsupported silicon (Pi 3's
+V3D 2.1 has no CSD compute; Pi 5 boards use the `raspi5` image). The same
+compiler contract serves the Vulkan GPU device. See the top-level README and
+wiki ch.27 for the full GPU story, including Adreno and GA10B.
+
 ---
 
 ## Building a Machine Port
@@ -391,7 +451,7 @@ the kernel dir):
 
 ```bash
 # 1. build the root filesystem (stages into system/build_<ARCH>/<HW>/rootfs)
-cd machines/<target>/system
+cd hardwares/<target>/system
 make x          # basic -> network -> gui -> x  (or: make basic / network / gui)
 
 # 2. pack the SD/eMMC image (ext3 by default; FS=ext2 supported)
@@ -412,8 +472,8 @@ SD card, then apply the matching firmware `config.txt` overlays (see
 - Board-specific Makefiles under `<target>/system/drivers/` are maintained by the
   port owner; when a driver directory lacks a Makefile it is simply not wired
   into the build.
-- If a directory referenced here is missing locally, the `machines/` tree may be
-  a submodule in your checkout — initialize submodules before building.
+- If a directory referenced here is missing locally, the `hardwares/` tree may
+  be a submodule in your checkout — initialize submodules before building.
 - The `3rd/` overlay trees (Pi only) integrate Waveshare/SunFounder LCD+touch
   HATs, the ClockworkPi uConsole/DevTerm panel+power stack and other add-ons;
   each carries its own display config and driver glue.
