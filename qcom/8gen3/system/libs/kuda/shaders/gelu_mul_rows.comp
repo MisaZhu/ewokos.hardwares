@@ -1,0 +1,20 @@
+#version 310 es
+layout(local_size_x = 128) in;
+layout(std430, binding = 0) readonly buffer A { float a[]; };
+layout(std430, binding = 1) readonly buffer B { float b[]; };
+layout(std430, binding = 2) writeonly buffer Y { float y[]; };
+uniform int p3;
+uniform int p4;
+uniform int p5;
+/* y[t*cols+c] = gelu(a[t*cols+c]) * b[t*bstride+c] */
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    uint n = uint(p3) * uint(p4);
+    if (i >= n)
+        return;
+    uint t = i / uint(p4);
+    uint c = i - t * uint(p4);
+    float v = a[i];
+    float inner = 0.7978845608 * (v + 0.044715 * v * v * v);
+    y[i] = 0.5 * v * (1.0 + tanh(inner)) * b[t * uint(p5) + c];
+}
