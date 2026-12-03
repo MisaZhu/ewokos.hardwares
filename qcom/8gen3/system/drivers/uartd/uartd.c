@@ -316,7 +316,7 @@ static void drain_rx(vdevice_t* dev) {
     ipc_enable();
 
     if (push)
-        vfs_wakeup(dev->mnt_info.node, VFS_EVT_RD);
+        vdevice_wakeup(dev, VFS_EVT_RD);
 }
 
 static int loop(vdevice_t* dev, void* p) {
