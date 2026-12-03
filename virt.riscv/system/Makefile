@@ -52,10 +52,13 @@ x_sys: $(DIRS)
 
 CLEAN_DIRS = libs drivers $(SYS_ROOT_DIR)/xwin $(SYS_ROOT_DIR)/gui $(SYS_ROOT_DIR)/basic
 clean:
+ifneq ($(CLEAN_PROJS_ONLY),)
+	@$(MAKE) projs_clean PROJ_CLEAN_DIRS="$(PROJ_GOALS)"
+else
 	@for dir in $(CLEAN_DIRS); do \
 		$(MAKE) -C $$dir clean; \
 	done
-	$(MAKE) -C $(EWOKOS_ROOT_DIR)/sw.extra HW=$(HW) clean
 	$(MAKE) -C $(EWOKOS_ROOT_DIR)/projects HW=$(HW) clean
 	rm -fr $(BUILD_DIR)
 	rm -fr $(FINAL_DIR)
+endif

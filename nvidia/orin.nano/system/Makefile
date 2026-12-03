@@ -104,13 +104,16 @@ x_sys: gui_sys
 
 CLEAN_DIRS = libs drivers $(SYS_ROOT_DIR)/basic $(SYS_ROOT_DIR)/gui $(SYS_ROOT_DIR)/xwin
 clean:
+ifneq ($(CLEAN_PROJS_ONLY),)
+	@$(MAKE) projs_clean PROJ_CLEAN_DIRS="$(PROJ_GOALS)"
+else
 	@for dir in $(CLEAN_DIRS); do \
 		$(MAKE) -C $$dir clean; \
 	done
-	$(MAKE) -C $(EWOKOS_ROOT_DIR)/sw.extra HW=$(HW) clean
 	$(MAKE) -C $(EWOKOS_ROOT_DIR)/projects HW=$(HW) clean
 	rm -fr $(BUILD_DIR)
 	rm -fr $(FINAL_DIR)
+endif
 
 ifeq ($(FS),)
 FS=ext3
