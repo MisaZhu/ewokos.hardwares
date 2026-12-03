@@ -171,10 +171,11 @@ int main(int argc, char** argv) {
     /* Panel-side power knobs (DCS sleep-in/out over the DSI command DMA
        engine) ride dev.cmd; powerd drives them on the TW220. */
     fbdisplayd_set_dev_cmd(dsi_panel_dev_cmd);
-    /* No flush-rect hook on x86: partial dirty-rect pushes into the UC-
-       mapped scan-out leave the bottom-anchored regions (statusbar, dock
-       label strip) showing stale pixels. Always do a full-frame flush so
-       the whole panel is rewritten every repaint. */
+    /* No CPU flush-rect hook: partial dirty-rect pushes by the CPU into
+       the UC-mapped scan-out leave stale pixels (bottom-anchored regions
+       like the statusbar). Partial updates instead ride the library's g2d
+       blit-to-phy rect path (the A2D engine writes the panel physically);
+       the full-frame flush below stays the universal fallback. */
 
     int ret = fbdisplayd_run(&fbdisplayd, mnt_point, 1024, 768,
             _conf_file, _display_index);
