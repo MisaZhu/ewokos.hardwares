@@ -50,11 +50,18 @@ extern void arm_smccc_smc(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3,
 /* A core that keeps getting PSCI errors stops trying until the next enable
  * request, and idles in WFI like before. */
 #define CS_MAX_FAILS    8u
-/* Period of the core-0 sweep that pushes halt-loop idlers into the hook.
+/* Period of the core-0 sweep that pushes idle-loop idlers into the hook.
  * A secondary that returns to idle via schedule() (a blocking syscall, not an
- * IRQ) sits in plain WFI until the next sweep IPI, so this period bounds the
- * warm-WFI window.  Keep it short: once every core is parked the sweep skips
- * them all and costs nothing, so a fast period only shortens the transition. */
+ * IRQ) sits in the idle loop until the next sweep IPI, so this period bounds
+ * the warm window.  The per-core idle proc is the forked init idle() EL0
+ * while(1) spin, so that window is full-speed hot execution, not clock-gated
+ * WFI: shrinking the period both raises the parked duty cycle and cuts the
+ * hot-spin time per wake.  20ms is the verified-safe period: once every core
+ * is parked the sweep skips them all and costs nothing.  Do NOT shorten below
+ * 20ms for duty cycle - at 5ms/2ms idle cores suspend/resume so often that the
+ * GIC redistributor re-init on resume perturbs HID interrupt/report handling
+ * and injects phantom pointer frames (idle cursor drift, even with the
+ * keyboard/touchpad detached). */
 #define CS_SWEEP_USEC   20000u
 
 typedef struct {
@@ -67,6 +74,12 @@ typedef struct {
     volatile uint32_t fail_streak;
     volatile uint32_t resumed;      /* powered down and came back, ever */
     volatile int32_t last_ret;      /* last PSCI CPU_SUSPEND result (diag) */
+    volatile uint32_t n_ipi;        /* IPI IRQs taken on this core (diag) */
+    volatile uint32_t n_hook;       /* idle-hook entries on this core (diag) */
+    volatile uint32_t n_try;        /* CPU_SUSPEND attempts (diag) */
+    volatile uint32_t n_ret0;       /* PSCI returned 0: woke without power-down */
+    volatile uint32_t n_resumed;    /* PSCI powered down and resumed */
+    volatile uint32_t n_err;        /* PSCI returned a negative error */
 } __attribute__((aligned(64))) cs_core_t;
 
 static cs_core_t _cs[QCOM8GEN3_CORES];
@@ -174,6 +187,66 @@ uint64_t qcom8gen3_cpu_sleep_stat(uint32_t arg) {
         return (uint64_t)(int64_t)_cs[c].last_ret;
     }
 
+    /* Per-core current proc: arg = 0x20 | core.  Returns (pid << 1) | idle,
+     * so a probe can see which task keeps a core from parking (idle=1 means
+     * the sweep may suspend it; idle=0 means a runnable task pins it awake). */
+    if ((arg & 0xfffffff0u) == 0x20u) {
+        uint32_t c = arg & 0xfu;
+        if (c >= QCOM8GEN3_CORES)
+            return (uint64_t)QCOM8GEN3_NPU_PAS_INVALID;
+        proc_t* p = get_current_core_proc(c);
+        if (p == NULL)
+            return 0;
+        return ((uint64_t)(uint32_t)p->info.pid << 1) |
+                (p->is_core_idle_proc ? 1u : 0u);
+    }
+
+    /* Per-core path counters: arg = 0x40 | core.  Returns
+     * (n_try << 32) | (n_hook << 16) | n_ipi, each 16-bit saturating.
+     * Tells apart: IPI never arrives (n_ipi stuck) vs hook never entered
+     * (n_hook stuck) vs suspend never attempted (n_try stuck). */
+    if ((arg & 0xfffffff0u) == 0x40u) {
+        uint32_t c = arg & 0xfu;
+        if (c == 0 || c >= QCOM8GEN3_CORES)
+            return (uint64_t)QCOM8GEN3_NPU_PAS_INVALID;
+        cs_core_t* cc = &_cs[c];
+        uint32_t ipi = cc->n_ipi > 0xffffu ? 0xffffu : cc->n_ipi;
+        uint32_t hook = cc->n_hook > 0xffffu ? 0xffffu : cc->n_hook;
+        uint32_t try = cc->n_try > 0xffffu ? 0xffffu : cc->n_try;
+        return ((uint64_t)try << 32) | ((uint64_t)hook << 16) | ipi;
+    }
+
+    /* Per-core PSCI result mix: arg = 0x50 | core.  Returns
+     * (n_err << 32) | (n_resumed << 16) | n_ret0, 16-bit saturating.
+     * n_ret0 >> n_resumed means suspend keeps returning immediately
+     * (pending wake IRQ) instead of powering the core down. */
+    if ((arg & 0xfffffff0u) == 0x50u) {
+        uint32_t c = arg & 0xfu;
+        if (c == 0 || c >= QCOM8GEN3_CORES)
+            return (uint64_t)QCOM8GEN3_NPU_PAS_INVALID;
+        cs_core_t* cc = &_cs[c];
+        uint32_t r0 = cc->n_ret0 > 0xffffu ? 0xffffu : cc->n_ret0;
+        uint32_t rs = cc->n_resumed > 0xffffu ? 0xffffu : cc->n_resumed;
+        uint32_t er = cc->n_err > 0xffffu ? 0xffffu : cc->n_err;
+        return ((uint64_t)er << 32) | ((uint64_t)rs << 16) | r0;
+    }
+
+    /* Per-core sweep-control state: arg = 0x30 | core.  bit0=on, bit1=pending
+     * (cs_core_pending), bit2=gave-up this epoch, bit3=actived, bit4=parked.
+     * Lets a probe see why the sweep skips a core that looks idle. */
+    if ((arg & 0xfffffff0u) == 0x30u) {
+        uint32_t c = arg & 0xfu;
+        if (c == 0 || c >= QCOM8GEN3_CORES)
+            return (uint64_t)QCOM8GEN3_NPU_PAS_INVALID;
+        cs_core_t* cc = &_cs[c];
+        uint32_t st = (cc->on ? 1u : 0u) |
+                (cs_core_pending(c, NULL) ? 2u : 0u) |
+                ((cc->on && cc->giveup_epoch == cc->epoch) ? 4u : 0u) |
+                (_cpu_cores[c].actived ? 8u : 0u) |
+                (cc->parked ? 16u : 0u);
+        return st;
+    }
+
     if (arg != QCOM8GEN3_CPU_SLEEP_STATS_RESUMED &&
             arg != QCOM8GEN3_CPU_SLEEP_STATS_PARKED &&
             arg != QCOM8GEN3_CPU_SLEEP_STATS_GIVEUP)
@@ -190,6 +263,12 @@ uint64_t qcom8gen3_cpu_sleep_stat(uint32_t arg) {
             mask |= 1u << c;
     }
     return mask;
+}
+
+/* Diag: count an IPI IRQ taken on this core (called from ipi_clear). */
+void qcom8gen3_cpu_sleep_note_ipi(uint32_t core) {
+    if (core > 0 && core < QCOM8GEN3_CORES)
+        _cs[core].n_ipi++;
 }
 
 void qcom8gen3_cpu_sleep_tick(void) {
@@ -273,6 +352,9 @@ void qcom8gen3_arch_irq_idle(void) {
     uint32_t core = get_core_id();
     uint32_t epoch = 0;
 
+    if (core > 0 && core < QCOM8GEN3_CORES)
+        _cs[core].n_hook++;
+
     /* Core 0 carries the tick and the polled wake sources: never suspend. */
     if (core == 0 || core >= QCOM8GEN3_CORES || !cs_core_pending(core, &epoch)) {
         wfi();
@@ -281,6 +363,7 @@ void qcom8gen3_arch_irq_idle(void) {
 
     cs_core_t* c = &_cs[core];
     c->parked = 1;
+    c->n_try++;
     int32_t ret = qcom8gen3_cpu_suspend(core);
     c->parked = 0;
     c->last_ret = ret;
@@ -288,13 +371,18 @@ void qcom8gen3_arch_irq_idle(void) {
     if (ret == CS_RESUMED) {
         c->resumed = 1;
         c->fail_streak = 0;
+        c->n_resumed++;
         return;
     }
     if (ret == 0) {
         c->fail_streak = 0;
+        c->n_ret0++;
     } else if (++c->fail_streak >= CS_MAX_FAILS) {
         c->fail_streak = 0;
         c->giveup_epoch = epoch;
+        c->n_err++;
+    } else {
+        c->n_err++;
     }
     /* The core never powered down and its registers are intact: idle the
      * old way.  A wake interrupt that is already pending falls through. */

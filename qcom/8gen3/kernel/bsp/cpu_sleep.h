@@ -74,6 +74,9 @@ void qcom8gen3_cpu_sleep_tick(void);
 /* Idle hook replacement used by arch_irq_idle() on QCOM8GEN3_BOARD builds. */
 void qcom8gen3_arch_irq_idle(void);
 
+/* Diag: count an IPI IRQ taken on a core (called from ipi_clear). */
+void qcom8gen3_cpu_sleep_note_ipi(uint32_t core);
+
 /* Resume trampoline entry (cpu_sleep_a.S).  Entered with the MMU off at its
  * physical address, x0 = save-area PA (the PSCI context_id).  Its page is
  * identity-mapped in arch_vm() so re-enabling the MMU does not break the
