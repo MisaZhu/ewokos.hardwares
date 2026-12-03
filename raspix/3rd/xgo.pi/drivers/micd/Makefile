@@ -8,8 +8,15 @@ BUILD_DIR = $(MF_ROOT_DIR)/build/drivers/$(MF)
 
 all: $(TASK)
 
+micd.o: micd.c
+	$(CC) $(CFLAGS) -c $< -o $@
+
 wm8960_shared.o: ../soundd/wm8960.c ../soundd/wm8960.h
 	$(CC) $(CFLAGS) -c ../soundd/wm8960.c -o $@
+
+# Flat objects live outside $(ARCH)/, so make.rule's DEP_FILES find never
+# picks their .d sidecars up: include them here or header changes go unnoticed.
+-include $(TASK_OBJS:.o=.d)
 
 $(TASK): $(TASK_OBJS) \
 		$(SDK_DIR)/lib/libewoksys.a \

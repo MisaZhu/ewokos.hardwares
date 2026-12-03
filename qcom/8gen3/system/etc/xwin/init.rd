@@ -14,6 +14,11 @@
 #@/bin/ipcserv /drivers/8gen3/uartd         /dev/tty0
 # Start the PCIe host owner from the persistent root before endpoint drivers.
 @/bin/ipcserv /drivers/8gen3/pcied         /dev/pcie0
+# Minimal power daemon: root-gated PSCI shutdown/reboot on /dev/power0
+# ("devcmd /dev/power0 shutdown|reboot").  Battery reads report [0,0,0];
+# variant overlays with real battery hardware replace this init.rd and
+# run their own daemon (e.g. /drivers/robokala/powerd).
+@/bin/ipcserv /drivers/8gen3/powerd        /dev/power0
 # QCOM8GEN3 full window system on the UEFI GOP framebuffer.
 
 @/bin/bgrun /sbin/sudod
@@ -42,6 +47,10 @@
 @/bin/ipcserv /drivers/8gen3/hid_keybd     /dev/keyb0  /dev/usb0
 @/bin/ipcserv /drivers/8gen3/hid_moused    /dev/mouse0 /dev/usb0
 @/bin/ipcserv /drivers/8gen3/hid_touchpadd /dev/touchpad0 /dev/usb0
+# USB touch consumer: usbhostd dispatches every touch source (MT digitizer,
+# legacy panel, absolute mouse) to the HID touch queue on /dev/usb0; without
+# this daemon /dev/touch0 never exists and xtouch below waits forever.
+@/bin/ipcserv /drivers/8gen3/hid_touchd    /dev/touch0 /dev/usb0
 
 # btd may be launched concurrently by ipcserv, but the QCOM8GEN3 transport gates
 # UART Bluetooth setup until wlan has completed WCN startup and published MAC.

@@ -17,6 +17,10 @@ all: $(TASK)
 $(EXTRA_LIBS_DIR)/st77xx/src/st77xx.o: $(EXTRA_LIBS_DIR)/st77xx/src/st77xx.c $(EXTRA_LIBS_DIR)/st77xx/include/st77xx/st77xx.h
 	$(CC) $(CFLAGS) -c -o $@ $(EXTRA_LIBS_DIR)/st77xx/src/st77xx.c
 
+# Flat objects live outside $(ARCH)/, so make.rule's DEP_FILES find never
+# picks their .d sidecars up: include them here or header changes go unnoticed.
+-include $(TASK_OBJS:.o=.d)
+
 $(TASK): $(TASK_OBJS) \
 		$(SDK_DIR)/lib/libewoksys.a \
 		$(SDK_DIR)/lib/libdisplay.a \

@@ -72,8 +72,21 @@ static int scm_call(uint32_t fn, uint32_t info, uint64_t a, uint64_t b,
 #endif
 
 /* Kernel-only Normal-NC window. VERIFY: must not collide with the NPU staging
- * window (0x5000000000..0x501e00000) or SMEM (0x5020000000). */
+ * window (0x5000000000..0x501e00000) or SMEM (0x6000000000).  Sits in the free
+ * gap below MMIO_BASE; the span end must stay under MMIO_BASE (checked below). */
 #define QCOM8GEN3_ADSP_WIN 0x5010000000ull
+
+/* Private windows must stay OUT of the BSP MMIO window [MMIO_BASE, MMIO_END)
+ * and the sys_dma identity window [DMA_V_BASE, +sys_dma.size).  The old
+ * 0x5020xxxxxx slots were chosen before MMIO_BASE moved up a KMALLOC_MAX_SIZE
+ * slot (kmalloc dynamic alloc): they landed inside the live low-MMIO map
+ * (IPCC @ MMIO_BASE+0x408000, GCC), so mapping them silently retargeted
+ * device registers to RAM and wedged the board at adspas.  0x6000000000 is
+ * clear of MMIO_END and of any DMA span up to the whole 16GB DRAM. */
+#define QCOM8GEN3_ADSP_WIN_HIGH_BASE 0x6000000000ull
+typedef char adsp_win_mmio_check[
+    ((QCOM8GEN3_ADSP_WIN + QCOM8GEN3_ADSP_SPAN <= MMIO_BASE) &&
+     (QCOM8GEN3_ADSP_WIN_HIGH_BASE >= MMIO_END)) ? 1 : -1];
 
 static int probed;
 static int probe_rc;
@@ -133,7 +146,7 @@ typedef qcom8gen3_mdt_phdr adsp_elf32_phdr;
  * table (ptable) 4 KiB before the end of the SMEM region (Linux smem.c). */
 #define QCOM8GEN3_ADSP_SMEM_PHY       0x80900000ull  /* VERIFY: shared SMEM base */
 #define QCOM8GEN3_ADSP_SMEM_SIZE      0x200000ull
-#define QCOM8GEN3_ADSP_SMEM_WIN       0x5020000000ull
+#define QCOM8GEN3_ADSP_SMEM_WIN       (QCOM8GEN3_ADSP_WIN_HIGH_BASE + 0x000000ull)
 #define QCOM8GEN3_ADSP_SMEM_PTABLE_MAGIC 0x434f5424U  /* "$TOC" little-endian u32 */
 #define QCOM8GEN3_ADSP_SMEM_HOST_ADSP    2U        /* SMEM_HOST_ADSP */
 #define QCOM8GEN3_ADSP_SMEM_PRIV_OFF  0x1af000u      /* fallback if ptable unreadable */
@@ -141,10 +154,10 @@ typedef qcom8gen3_mdt_phdr adsp_elf32_phdr;
 /* cmd-db / apps RSC physical windows (shared with cDSP, mapped to ADSP-specific VA windows). */
 #define QCOM8GEN3_ADSP_CMDB_PHY       0x80860000ull  /* VERIFY: shared cmd-db */
 #define QCOM8GEN3_ADSP_CMDB_SIZE      0x20000u
-#define QCOM8GEN3_ADSP_CMDB_WIN       0x5020400000ull
+#define QCOM8GEN3_ADSP_CMDB_WIN       (QCOM8GEN3_ADSP_WIN_HIGH_BASE + 0x400000ull)
 #define QCOM8GEN3_ADSP_RSC_PHY        0x18220000ull  /* VERIFY: apps RSC */
 #define QCOM8GEN3_ADSP_RSC_SIZE       0x10000u
-#define QCOM8GEN3_ADSP_RSC_WIN        0x5020500000ull
+#define QCOM8GEN3_ADSP_RSC_WIN        (QCOM8GEN3_ADSP_WIN_HIGH_BASE + 0x500000ull)
 #define QCOM8GEN3_ADSP_TCS_OFF        QCOM8GEN3_RSC_TCS_OFFSET
 #define QCOM8GEN3_ADSP_TCS_STRIDE     672u
 #define QCOM8GEN3_ADSP_IRQ_ENABLE     QCOM8GEN3_RSC_IRQ_ENABLE

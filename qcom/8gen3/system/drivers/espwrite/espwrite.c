@@ -1,10 +1,12 @@
 /*
- * espwrite - update files on the QCOM8GEN3 SD/USB EFI System Partition (FAT32).
+ * espwrite - update files on the QCOM8GEN3 SD/USB/NVMe EFI System Partition (FAT32).
  *
  * The board boots BOOTAA64.EFI / KERNEL.BIN from the FAT32 ESP; the ext3
  * rootfs updater (sdupdate) cannot touch it. This tool uses the user-space
- * SDCC2 block backend by default, or the existing USB owner with -u. It
- * locates the EFI
+ * SDCC2 block backend by default, the existing USB owner with -u, or the
+ * NVMe rootfs daemon's raw block service with -n (the disk the rootfs was
+ * mounted from; sdfsd -n owns the controller, so this never brings up a
+ * second NVMe driver). It locates the EFI
  * System Partition in the GPT, and uses the shared FAT32 library (the same
  * one behind usbfat32fsd) to read/write files there.
  *
@@ -14,6 +16,8 @@
  *   espwrite rm <name>
  *   espwrite boot <kernel.bin> <BOOTAA64.EFI>
  *   espwrite -u /dev/usb0 list|get|put|rm|boot ...
+ *   espwrite -n list|get|put|rm|boot ...
+ *   espwrite -n -p 2 list|get|put|rm ...     (GPT partition 2 instead of the ESP)
  *
  * Every put is read back and compared before it reports success.  The tool
  * uses the existing usbhostd in USB mode; the SDCC2 probe in default SD mode
@@ -70,6 +74,11 @@ static const uint8_t _esp_type[16] = {
 static uint32_t _esp_start = 0;
 static uint32_t _esp_sectors = 0;
 static int _usb_pid = -1;
+static int _nvme_pid = -1;
+/* -p <n>: use GPT partition n (1-based, any type) instead of the first
+ * partition typed as ESP.  Needed where the loader payload lives on a
+ * separate FAT32 BOOT partition (e.g. tw220: p1 ESP, p2 BOOT with /q8b/). */
+static uint32_t _part_index = 0;
 
 /* Use the existing USB owner: opening the SD backend or creating another
  * xHCI owner would disturb a live USB-root system. */
@@ -103,13 +112,79 @@ static int usb_io(int write, int32_t sector, void* buf, uint32_t count) {
     return 0;
 }
 
+/* NVMe: the rootfs daemon (sdfsd -n) is the controller owner and serves
+ * raw LBAs on its "/" node.  The FAT32 library works in 512-byte sectors,
+ * so the disk's LBA size must be 512 (checked once in nvme_attach). */
+static int nvme_io(int write, int32_t sector, void* buf, uint32_t count) {
+    uint8_t* p = buf;
+    if (sector < 0)
+        return -1;
+    while (count != 0) {
+        uint32_t n = count > SDFSD_BLK_MAX_LBAS ? SDFSD_BLK_MAX_LBAS : count;
+        proto_t in, out;
+        PF->init(&in)->addi64(&in, (int64_t)sector)->addi(&in, n);
+        if (write) PF->add(&in, p, n * SECTOR_SIZE);
+        PF->init(&out);
+        int ret = dev_cntl_by_pid(_nvme_pid,
+                write ? SDFSD_CMD_BLK_WRITE : SDFSD_CMD_BLK_READ, &in, &out);
+        if (ret == 0 && !write) {
+            int32_t len = 0;
+            void* data = proto_read(&out, &len);
+            if (data == NULL || len != (int32_t)(n * SECTOR_SIZE)) ret = -1;
+            else memcpy(p, data, len);
+        }
+        PF->clear(&in);
+        PF->clear(&out);
+        if (ret != 0) return -1;
+        sector += n;
+        count -= n;
+        p += n * SECTOR_SIZE;
+    }
+    return 0;
+}
+
+static int nvme_attach(void) {
+    fsinfo_t info;
+    proto_t in, out;
+    int ret = -1;
+
+    if (vfs_get_by_name("/", &info) != 0 || info.mount_pid < 0) {
+        printf("espwrite: rootfs daemon not found\n");
+        return -1;
+    }
+    PF->init(&in);
+    PF->init(&out);
+    if (dev_cntl_by_pid(info.mount_pid, SDFSD_CMD_BLK_INFO, &in, &out) == 0) {
+        int32_t lba_size = proto_read_int(&out);
+        int64_t lbas = proto_read_int64(&out);
+        int64_t pstart = proto_read_int64(&out);
+        int64_t pend = proto_read_int64(&out);
+        if (lba_size == SECTOR_SIZE && lbas > 0) {
+            printf("espwrite: nvme disk lbas=%lld rootfs lba=%lld..%lld\n",
+                    (long long)lbas, (long long)pstart, (long long)pend);
+            _nvme_pid = info.mount_pid;
+            ret = 0;
+        } else {
+            printf("espwrite: nvme lba_size %d unsupported\n", lba_size);
+        }
+    } else {
+        printf("espwrite: rootfs daemon has no raw block service "
+               "(not sdfsd -n, or an old sdfsd)\n");
+    }
+    PF->clear(&in);
+    PF->clear(&out);
+    return ret;
+}
+
 static int raw_read(int32_t sector, void* buf, uint32_t count) {
+    if (_nvme_pid >= 0) return nvme_io(0, sector, buf, count);
     if (_usb_pid >= 0) return usb_io(0, sector, buf, count);
     return sd_read_sectors(sector, buf, count) ==
             (int32_t)(count * SECTOR_SIZE) ? 0 : -1;
 }
 
 static int raw_write(int32_t sector, const void* buf, uint32_t count) {
+    if (_nvme_pid >= 0) return nvme_io(1, sector, (void*)buf, count);
     if (_usb_pid >= 0) return usb_io(1, sector, (void*)buf, count);
     return sd_write_sectors(sector, buf, count) ==
             (int32_t)(count * SECTOR_SIZE) ? 0 : -1;
@@ -175,22 +250,33 @@ static int find_esp(void) {
         return -1;
     }
 
+    static const uint8_t zero_guid[16] = { 0 };
     for (uint32_t i = 0; i < hdr->entry_count; i++) {
         gpt_entry_t* e = (gpt_entry_t*)(entries + i * hdr->entry_size);
-        if (memcmp(e->type_guid, _esp_type, sizeof(_esp_type)) == 0) {
+        int hit;
+        if (_part_index != 0)
+            hit = (i + 1 == _part_index) &&
+                    memcmp(e->type_guid, zero_guid, sizeof(zero_guid)) != 0;
+        else
+            hit = memcmp(e->type_guid, _esp_type, sizeof(_esp_type)) == 0;
+        if (hit) {
             if (e->first_lba > e->last_lba || e->last_lba > 0x7fffffffULL)
                 break;
             _esp_start = (uint32_t)e->first_lba;
             _esp_sectors = (uint32_t)(e->last_lba - e->first_lba + 1);
-            printf("espwrite: ESP partition %u lba=%u..%llu (%u MiB)\n",
-                    i + 1, _esp_start,
+            printf("espwrite: %s partition %u lba=%u..%llu (%u MiB)\n",
+                    _part_index != 0 ? "GPT" : "ESP", i + 1, _esp_start,
                     (unsigned long long)e->last_lba, _esp_sectors / 2048U);
             found = 0;
             break;
         }
     }
-    if (found != 0)
-        printf("espwrite: EFI System Partition not found\n");
+    if (found != 0) {
+        if (_part_index != 0)
+            printf("espwrite: GPT partition %u not found or empty\n", _part_index);
+        else
+            printf("espwrite: EFI System Partition not found\n");
+    }
     free(entries);
     free(sector);
     return found;
@@ -477,12 +563,27 @@ int main(int argc, char** argv) {
         _usb_pid = info.mount_pid;
         argc -= 2;
         argv += 2;
+    } else if (argc >= 2 && strcmp(argv[1], "-n") == 0) {
+        if (nvme_attach() != 0)
+            return 1;
+        argc -= 1;
+        argv += 1;
+    }
+    if (argc >= 3 && strcmp(argv[1], "-p") == 0) {
+        _part_index = (uint32_t)atoi(argv[2]);
+        if (_part_index == 0 || _part_index > 128) {
+            printf("espwrite: bad partition index %s\n", argv[2]);
+            return 1;
+        }
+        argc -= 2;
+        argv += 2;
     }
     if (argc < 2) {
-        printf("usage: espwrite [-u /dev/usb0] list|get|put|rm|boot ...\n");
+        printf("usage: espwrite [-u /dev/usb0 | -n] [-p <part>] "
+               "list|get|put|rm|boot ...\n");
         return 1;
     }
-    if (_usb_pid < 0 && bsp_sd_init_physical() != 0) {
+    if (_usb_pid < 0 && _nvme_pid < 0 && bsp_sd_init_physical() != 0) {
         printf("espwrite: user-space SD init failed\n");
         return 1;
     }
@@ -513,7 +614,8 @@ int main(int argc, char** argv) {
         if (ret == 0)
             ret = put_file(argv[3], "EFI/BOOT/BOOTAA64.EFI");
     } else {
-        printf("usage: espwrite [-u /dev/usb0] list|get|put|rm|boot ...\n");
+        printf("usage: espwrite [-u /dev/usb0 | -n] [-p <part>] "
+               "list|get|put|rm|boot ...\n");
     }
     sd_quit();
     return ret ? 1 : 0;
