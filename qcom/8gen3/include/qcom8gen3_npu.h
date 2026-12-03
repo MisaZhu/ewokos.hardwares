@@ -48,6 +48,9 @@
 #define QCOM8GEN3_NPU_CPU_SLEEP_STATS (QCOM8GEN3_NPU_ABI_BASE + 0x7cu)
 #define QCOM8GEN3_CPU_SLEEP_STATS_RESUMED 0u /* completed a power-down/resume cycle */
 #define QCOM8GEN3_CPU_SLEEP_STATS_PARKED  1u /* inside CPU_SUSPEND right now */
+#define QCOM8GEN3_CPU_SLEEP_STATS_GIVEUP  2u /* hit CS_MAX_FAILS, idling in WFI this epoch */
+/* arg = 0x10 | core: that core's last PSCI CPU_SUSPEND return code (int64,
+ * sign-extended; 1 = CS_RESUMED, 0 = woke w/o power-down, <0 = PSCI error). */
 
 /* Nonblocking calls retain owned DMA until POLL consumes the response or
  * PAS_STOP has successfully quiesced the DSP.  Required for reverse RPC. */

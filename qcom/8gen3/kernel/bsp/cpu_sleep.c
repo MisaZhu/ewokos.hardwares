@@ -50,8 +50,12 @@ extern void arm_smccc_smc(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3,
 /* A core that keeps getting PSCI errors stops trying until the next enable
  * request, and idles in WFI like before. */
 #define CS_MAX_FAILS    8u
-/* Period of the core-0 sweep that pushes halt-loop idlers into the hook. */
-#define CS_SWEEP_USEC   200000u
+/* Period of the core-0 sweep that pushes halt-loop idlers into the hook.
+ * A secondary that returns to idle via schedule() (a blocking syscall, not an
+ * IRQ) sits in plain WFI until the next sweep IPI, so this period bounds the
+ * warm-WFI window.  Keep it short: once every core is parked the sweep skips
+ * them all and costs nothing, so a fast period only shortens the transition. */
+#define CS_SWEEP_USEC   20000u
 
 typedef struct {
     /* written by the controlling core */
@@ -62,6 +66,7 @@ typedef struct {
     volatile uint32_t parked;       /* inside the suspend call */
     volatile uint32_t fail_streak;
     volatile uint32_t resumed;      /* powered down and came back, ever */
+    volatile int32_t last_ret;      /* last PSCI CPU_SUSPEND result (diag) */
 } __attribute__((aligned(64))) cs_core_t;
 
 static cs_core_t _cs[QCOM8GEN3_CORES];
@@ -160,12 +165,28 @@ int qcom8gen3_cpu_sleep_ctl(uint32_t arg) {
 uint64_t qcom8gen3_cpu_sleep_stat(uint32_t arg) {
     uint32_t mask = 0;
 
+    /* Per-core last PSCI return code: arg = 0x10 | core.  Sign-extended so a
+     * negative PSCI error reads back as a negative int64. */
+    if ((arg & 0xfffffff0u) == 0x10u) {
+        uint32_t c = arg & 0xfu;
+        if (c == 0 || c >= QCOM8GEN3_CORES)
+            return (uint64_t)QCOM8GEN3_NPU_PAS_INVALID;
+        return (uint64_t)(int64_t)_cs[c].last_ret;
+    }
+
     if (arg != QCOM8GEN3_CPU_SLEEP_STATS_RESUMED &&
-            arg != QCOM8GEN3_CPU_SLEEP_STATS_PARKED)
+            arg != QCOM8GEN3_CPU_SLEEP_STATS_PARKED &&
+            arg != QCOM8GEN3_CPU_SLEEP_STATS_GIVEUP)
         return (uint64_t)QCOM8GEN3_NPU_PAS_INVALID;
     for (uint32_t c = 1; c < QCOM8GEN3_CORES; c++) {
-        if (arg == QCOM8GEN3_CPU_SLEEP_STATS_PARKED ?
-                _cs[c].parked : _cs[c].resumed)
+        int hit;
+        if (arg == QCOM8GEN3_CPU_SLEEP_STATS_PARKED)
+            hit = _cs[c].parked;
+        else if (arg == QCOM8GEN3_CPU_SLEEP_STATS_GIVEUP)
+            hit = _cs[c].on && _cs[c].giveup_epoch == _cs[c].epoch;
+        else
+            hit = _cs[c].resumed;
+        if (hit)
             mask |= 1u << c;
     }
     return mask;
@@ -262,6 +283,7 @@ void qcom8gen3_arch_irq_idle(void) {
     c->parked = 1;
     int32_t ret = qcom8gen3_cpu_suspend(core);
     c->parked = 0;
+    c->last_ret = ret;
 
     if (ret == CS_RESUMED) {
         c->resumed = 1;
