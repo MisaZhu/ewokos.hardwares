@@ -1,5 +1,7 @@
 # ewokos.hardwares
 
+> Language: **English** | [中文](README.zh.md)
+
 Board support and per-target ports of EwokOS. Every directory under `hardwares/`
 is a self-contained bring-up recipe that pairs a kernel BSP with a rootfs build,
 so a port can be compiled, imaged, and deployed without touching the shared
@@ -22,6 +24,7 @@ stages of completeness.
 ```text
 hardwares/
 ├── README.md               # this file
+├── README.zh.md            # Chinese version
 ├── LICENSE                 # Apache-2.0
 ├── clockwork/
 │   └── picocalc/           # ClockworkPi PicoCalc (Rockchip RK3506)
