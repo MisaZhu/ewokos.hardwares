@@ -25,11 +25,13 @@
  * xserverd pauses compositing/input, the AMOLED panel enters DSI sleep-in,
  * the GPU drops into GMU IFPC, Wi-Fi enables STA power-save (link kept),
  * the touch IC is powered off, the NVMe disk is commanded into its sleep
- * state, and (unless disarmed, see _cpu_sleep_armed)
+ * state, both CPU clusters drop to their lowest EPSS frequency/voltage
+ * row (power_cpufreq.c), and (unless disarmed, see _cpu_sleep_armed)
  * the secondary CPU cores power down via PSCI CPU_SUSPEND.  There is no
  * suspend-to-RAM door on this WoA firmware, so
  * core 0 keeps running the tick and the polled wake sources while the
- * screen is dark.  Both wake sources are polled independently of xserverd,
+ * screen is dark - at the floor frequency.  Both wake sources are polled
+ * independently of xserverd,
  * so they always wake; they share one sleep state, so a power-key press can
  * wake a lid-closed device and only a real lid transition changes the state
  * afterwards.
@@ -56,6 +58,7 @@
 
 #include <qcom8gen3_npu.h>
 
+#include "power_cpufreq.h"
 #include "power_key.h"
 #include "power_lid.h"
 #include "power_pmu.h"
@@ -203,6 +206,10 @@ static void power_set_sleep(bool sleep, const char* why) {
          * is the only thing that takes it out of PS0.  Sent after every
          * other leg so their sleep handlers cannot wake it again. */
         power_send_cmd("/", cmd, why);
+        /* Floor the CPU frequency once the fan-out has run at full speed
+         * and while every core is still online: core 0 never powers down,
+         * so this is what it idles at for the whole sleep. */
+        power_cpufreq_sleep();
         /* Open the CPU gate LAST, once the fan-out above has gone quiet,
          * so the cores are not bounced in and out of power-down by it.
          * Disarmed (`cpusleep off`) leaves them in plain WFI idle. */
@@ -220,6 +227,9 @@ static void power_set_sleep(bool sleep, const char* why) {
         parked = _cpu_sleep;
         if (_cpu_sleep)
             power_cpu_sleep(false, why);
+        /* Back to the pre-sleep frequency before any leg runs, so the
+         * wake fan-out is not served at the sleep floor. */
+        power_cpufreq_wake();
         power_send_cmd_wake("/dev/disp0", why);
         power_send_cmd_wake("/dev/x", why);
         power_send_cmd_wake("/", why);
@@ -392,8 +402,8 @@ static char* power_help(void) {
         "  sleep|wake       manual full sleep/wake cycle (root only)\n"
         "  gpusleep|gpuwake GPU-only power hint to g2dd (root only)\n"
         "sleep/wake fans out to /dev/x, /dev/disp0, /dev/g2d, /dev/wl0,\n"
-        "  /dev/net0, /dev/bt0, /dev/usb0, /dev/tty0, /dev/touch0 and the\n"
-        "  kernel CPU-sleep gate (best-effort)\n"
+        "  /dev/net0, /dev/bt0, /dev/usb0, /dev/tty0, /dev/touch0, the CPU\n"
+        "  frequency floor and the kernel CPU-sleep gate (best-effort)\n"
         "power key: short press toggles display sleep/wake,\n"
         "           hold 3s requests PSCI SYSTEM_OFF\n"
         "keyboard lid: closed (hall sensor) sleeps the display,\n"
@@ -464,6 +474,8 @@ static char* power_status(void) {
         uint64_t resumed = syscall3(SYS_PLATFORM_CTL,
                 QCOM8GEN3_NPU_CPU_SLEEP_STATS, QCOM8GEN3_CPU_SLEEP_STATS_RESUMED, 0);
         char resumed_txt[16];
+        char freq_txt[24];
+        power_cpufreq_status(freq_txt, sizeof(freq_txt));
         if (resumed <= 0xffu)
             snprintf(resumed_txt, sizeof(resumed_txt), "0x%02x",
                     (unsigned)resumed);
@@ -471,13 +483,13 @@ static char* power_status(void) {
             snprintf(resumed_txt, sizeof(resumed_txt), "n/a");
         snprintf(buf + off, sizeof(buf) - (size_t)off,
                 "key=%s lid=%s sleeping=%s cpu_sleep=%s armed=%s "
-                "cpu_resumed=%s\n",
+                "cpu_resumed=%s cpufreq=%s\n",
                 k < 0 ? "none" : (k ? "down" : "up"),
                 lid < 0 ? "none" : (lid ? "closed" : "open"),
                 _sleeping ? "yes" : "no",
                 _cpu_sleep ? "yes" : "no",
                 _cpu_sleep_armed ? "yes" : "no",
-                resumed_txt);
+                resumed_txt, freq_txt);
     }
     return dup_text(buf);
 }
@@ -700,7 +712,7 @@ static int lid_mode(int n, char** args) {
 
 int main(int argc, char** argv) {
     const char* mount = "/dev/power0";
-    bool bat_ok, key_ok, lid_ok;
+    bool bat_ok, key_ok, lid_ok, freq_ok;
     vdevice_t dev;
 
     if (argc > 1 && strcmp(argv[1], "--key") == 0)
@@ -711,6 +723,12 @@ int main(int argc, char** argv) {
         return read_mode(argc - 2, (const char* const*)&argv[2]);
     if (argc > 1 && strcmp(argv[1], "--seed") == 0)
         return power_pmu_seed_args(argc - 2, (const char* const*)&argv[2]);
+    if (argc > 1 && strcmp(argv[1], "--cpufreq") == 0) {
+        if (power_cpufreq_init() != 0)
+            printf("cpufreq: no usable EPSS domain\n");
+        power_cpufreq_dump();
+        return 0;
+    }
     if (argc > 1 &&
             (strcmp(argv[1], "--dump") == 0 ||
              strcmp(argv[1], "--probe") == 0 ||
@@ -721,6 +739,7 @@ int main(int argc, char** argv) {
         fprintf(stderr, "usage: powerd [/dev/power0] | "
                 "--key [seconds] | --lid [seconds] | "
                 "--dump | --probe | --sample | --mapall | "
+                "--cpufreq | "
                 "--seed <chg_sid> <cap> | "
                 "--read <apid> <reg> <len> ...\n");
         return -1;
@@ -739,9 +758,16 @@ int main(int argc, char** argv) {
                 "sensor; not started\n");
         return -1;
     }
-    slog("qcom8gen3 powerd: battery=%s key=%s lid=%s\n",
+    /* Optional: without the EPSS block the board simply sleeps at its
+     * awake frequency, as it did before. */
+    freq_ok = power_cpufreq_init() == 0;
+    /* Pin both clusters to the requested awake operating point; sleep
+     * floors them to LUT row 0 and wake votes them back here. */
+    if (freq_ok && power_cpufreq_awake() != 0)
+        slog("qcom8gen3 powerd: cpufreq awake vote not applied\n");
+    slog("qcom8gen3 powerd: battery=%s key=%s lid=%s cpufreq=%s\n",
             bat_ok ? "yes" : "no", key_ok ? "yes" : "no",
-            lid_ok ? "yes" : "no");
+            lid_ok ? "yes" : "no", freq_ok ? "yes" : "no");
 
     /* A warm reset (PSCI SYSTEM_RESET) can leave the AMOLED panel in DCS
      * sleep-in from the previous session: the screen then stays black

@@ -38,7 +38,7 @@ the tick and the polled wake sources while the screen is dark.
 Sleep parks each subsystem best-effort, in order: `/dev/x` (compositor
 pause), `/dev/disp0` (DSI sleep-in), `/dev/g2d` (GPU), `/dev/wl0` (Wi-Fi
 STA power-save, link kept), `/dev/touch0` (rails off), `/` (NVMe disk
-into its sleep power state), and LAST the
+into its sleep power state), the CPU frequency floor, and LAST the
 kernel secondary-core gate — it opens once the fan-out has gone quiet.
 
 - **Disk**: the NVMe driver keeps APST off, so the disk sits in PS0 and
@@ -66,6 +66,23 @@ kernel secondary-core gate — it opens once the fan-out has gone quiet.
   - On wake the gate closes first (the kernel IPIs every secondary), a
     wake leg that hits the 10 s IPC timeout is re-kicked and retried once,
     and a core still down after the fan-out is re-kicked.
+- **CPU frequency** (`power_cpufreq.c`): the CPU clocks belong to the
+  EPSS block (Linux's `qcom,cpufreq-epss`, domains at `0x18591000` for
+  cores 0..3 and `0x18592000` for cores 4..7).  UEFI leaves them at
+  1440 MHz / 740 mV and 1747 MHz / 720 mV.  Awake, powerd votes the
+  highest LUT row that does not exceed the requested rate - 2000 MHz on
+  cores 0..3, 2300 MHz on cores 4..7 - which lands 1996.8 MHz / 876 mV
+  (row 16) and 2284.8 MHz / 840 mV (row 13); a row is `L * 19.2 MHz`, so
+  no exact row exists for either target.  Sleep votes LUT row 0 on both
+  domains (300 MHz / 592 mV and 825.6 MHz / 576 mV) before the core gate
+  opens; wake votes the awake rows back right after the gate closes,
+  before any wake leg runs.  Row 0 is what core 0 - which never powers
+  down - idles at for the whole sleep.  A vote is one MMIO store; the
+  hardware sequences PLL and rail itself (no SPMI access).  The awake vote
+  is a fixed pin: nothing in EwokOS scales it down.  `status` shows the
+  live `cpufreq=<dom0>/<dom1>MHz` read back from the hardware, and
+  `--cpufreq` dumps both LUTs (frequency rows, paired voltage rows, the
+  per-core votes and the live state) read-only.
 - **GPU**: `sleep` to `/dev/g2d` quiesces the CP ring, drops the DCVS
   vote to the lowest perf level over the GMU HFI channel (the firmware
   lowers its DDR/LLC/GFX RPMh votes to match) and enables inter-frame
@@ -218,7 +235,7 @@ PMIC the battery protocol reports [0,0,0], which hides the widget.
 ## Commands and bring-up verification
 
 ```
-dev.cmd /dev/power0 status    # battery line + key= lid= sleeping= cpu_resumed=
+dev.cmd /dev/power0 status    # battery line + key= lid= sleeping= cpu_resumed= cpufreq=
 dev.cmd /dev/power0 help
 dev.cmd /dev/power0 reboot    # root only: PSCI SYSTEM_RESET
 dev.cmd /dev/power0 shutdown  # root only: PSCI SYSTEM_OFF
@@ -235,6 +252,7 @@ dev.cmd /dev/power0 gpuwake   # root only: GPU-only wake + selftest
 /drivers/robokala/powerd --read <apid> <reg> <len> ...
 /drivers/robokala/powerd --key 20   # live PON monitor (read-only)
 /drivers/robokala/powerd --lid 20   # live hall monitor (TLMM only)
+/drivers/robokala/powerd --cpufreq  # EPSS LUT / votes / live frequency (read-only)
 ```
 
 `--key` prints the PON candidates, the selected key (apid/sid/subtype)
