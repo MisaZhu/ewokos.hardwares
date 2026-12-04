@@ -53,15 +53,17 @@ extern void arm_smccc_smc(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3,
 /* Period of the core-0 sweep that pushes idle-loop idlers into the hook.
  * A secondary that returns to idle via schedule() (a blocking syscall, not an
  * IRQ) sits in the idle loop until the next sweep IPI, so this period bounds
- * the warm window.  The per-core idle proc is the forked init idle() EL0
- * while(1) spin, so that window is full-speed hot execution, not clock-gated
- * WFI: shrinking the period both raises the parked duty cycle and cuts the
- * hot-spin time per wake.  20ms is the verified-safe period: once every core
- * is parked the sweep skips them all and costs nothing.  Do NOT shorten below
- * 20ms for duty cycle - at 5ms/2ms idle cores suspend/resume so often that the
- * GIC redistributor re-init on resume perturbs HID interrupt/report handling
- * and injects phantom pointer frames (idle cursor drift, even with the
- * keyboard/touchpad detached). */
+ * the warm window.  Since the idle-WFI fix the per-core idle proc waits in
+ * clock-gated WFI (SYS_IDLE_WFI), not a full-speed spin, so the sweep's job is
+ * to convert that WFI into a deeper PSCI power-down: a SHORTER period raises
+ * the parked duty cycle.  20ms is the verified-safe floor: once every core is
+ * parked the sweep skips them all and costs nothing.  Do NOT shorten below
+ * 20ms - at 5ms/2ms idle cores suspend/resume so often that the GIC
+ * redistributor re-init on resume perturbs HID interrupt/report handling and
+ * injects phantom pointer frames (idle cursor drift, even with the
+ * keyboard/touchpad detached).  Do NOT lengthen it either: a longer period
+ * leaves idlers in shallow WFI longer before parking, lowering the parked
+ * duty cycle and raising sleep power.  20ms is the optimum, not a compromise. */
 #define CS_SWEEP_USEC   20000u
 
 typedef struct {

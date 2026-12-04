@@ -1382,27 +1382,43 @@ static void* rd_ptr(int32_t sector, uint32_t count) {
     return (void*)P2V(qcom8gen3_ramdisk_base + off);
 }
 
+/* Filesystem block size in 512-byte sectors, discovered from the superblock
+ * on the first block-1 read of each filesystem init.  File-scope so the boot
+ * reader can reset it between read_fs() calls (kernel.conf, then /sbin/init):
+ * the ext3 reader reads block 1 twice per init (superblock, then the group
+ * descriptor table), and the size must only be latched on the superblock
+ * probe, never re-derived from GDT data. */
+static uint32_t _rd_block_sectors = 2U;
+
+void qcom8gen3_ramdisk_read_reset(void) {
+    _rd_block_sectors = 2U;
+}
+
 /* Kernel boot reader hook used by kernel/lib/src/readfs.c.  The firmware
  * image is a standalone ext3 filesystem, so its first filesystem block is
  * also the first block of the image (there is no SD partition offset). */
 int32_t qcom8gen3_ramdisk_read_block(int32_t block, void* buf) {
-    static uint32_t block_sectors = 2U;
     uint8_t* src;
     if (block < 0 || buf == NULL || qcom8gen3_ramdisk_size == 0)
         return -1;
-    if (block == 1 && block_sectors == 2U)
+    if (block == 1 && _rd_block_sectors == 2U)
         src = (uint8_t*)rd_ptr(2, 8U);
     else
-        src = (uint8_t*)rd_ptr(block * (int32_t)block_sectors, block_sectors);
+        src = (uint8_t*)rd_ptr(block * (int32_t)_rd_block_sectors, _rd_block_sectors);
     if (src == NULL)
         return -1;
     /* The reader's buffers are EXT3_MAX_BLOCK_SIZE bytes.  Copy a full
      * maximum-sized block so the initial superblock probe can reveal the
      * real block size; then use that size for subsequent calls. */
-    memcpy(buf, src, (block == 1 && block_sectors == 2U) ? 4096U :
-            block_sectors * 512U);
-    if (block == 1 && ((uint32_t)((uint8_t*)buf)[24] <= 2U))
-        block_sectors = 2U << ((uint32_t)((uint8_t*)buf)[24]);
+    memcpy(buf, src, (block == 1 && _rd_block_sectors == 2U) ? 4096U :
+            _rd_block_sectors * 512U);
+    /* Latch the block size only on the superblock probe (block 1 while still
+     * at the 1024-byte default).  The GDT is also read as block 1 once the
+     * real size is known; re-deriving from its byte 24 would corrupt the
+     * size and misalign every later read. */
+    if (block == 1 && _rd_block_sectors == 2U &&
+            ((uint32_t)((uint8_t*)buf)[24] <= 2U))
+        _rd_block_sectors = 2U << ((uint32_t)((uint8_t*)buf)[24]);
     return 0;
 }
 

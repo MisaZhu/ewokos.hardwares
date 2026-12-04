@@ -64,7 +64,7 @@
  * short press is recognized within one tick of the release. */
 #define KEY_POLL_US        50000U
 /* Asleep, the key/hall poll drops to 200ms so this core can stay PSCI-parked
- * between polls (the kernel re-park sweep is 200ms; a 50ms poll keeps it
+ * between polls (the kernel re-park sweep is 20ms; a 50ms poll keeps it
  * powered in WFI). The power key and lid are the wake sources, so they are
  * still polled -- a press is just recognized up to 200ms later. */
 #define KEY_POLL_SLEEP_US  200000U
@@ -78,6 +78,11 @@
 #define LID_DEBOUNCE_MS    200U
 /* Battery sampling period in loop ticks (20 * 50 ms = 1 s). */
 #define BATTERY_TICKS      20U
+/* Asleep nobody reads the gauge, so stretch the battery period to 10 s
+ * (200 * 50 ms) to cut the ADSP battmgr door wakes on core 0.  A fresh
+ * sample is forced on wake (see power_set_sleep) so the capacity shown
+ * after opening the lid is never stale. */
+#define BATTERY_SLEEP_TICKS 200U
 
 static power_sample_t _sample;
 static unsigned _tick;
@@ -188,6 +193,11 @@ static void power_set_sleep(bool sleep, const char* why) {
         power_send_cmd("/dev/net0", cmd, why);
         power_send_cmd("/dev/bt0", cmd, why);
         power_send_cmd("/dev/usb0", cmd, why);
+        /* The serial console daemon polls the RX FIFO at a 20ms ceiling,
+         * which bounces its core out of PSCI park every sweep window; its
+         * sleep leg drops to 500ms. Best-effort: boards without uartd just
+         * log no-reply. */
+        power_send_cmd("/dev/tty0", cmd, why);
         power_send_cmd("/dev/touch0", cmd, why);
         /* The NVMe disk has no power management of its own: this command
          * is the only thing that takes it out of PS0.  Sent after every
@@ -217,10 +227,16 @@ static void power_set_sleep(bool sleep, const char* why) {
         power_send_cmd_wake("/dev/touch0", why);
         power_send_cmd_wake("/dev/wl0", why);
         power_send_cmd_wake("/dev/usb0", why);
+        power_send_cmd_wake("/dev/tty0", why);
         power_send_cmd_wake("/dev/bt0", why);
         power_send_cmd_wake("/dev/net0", why);
     }
     _sleeping = sleep;
+    /* Force a fresh battery sample on the first awake tick: the sleep
+     * period stretches the gauge to 10 s, so without this the capacity
+     * shown right after opening the lid could be up to 10 s stale. */
+    if (!sleep)
+        _tick = 0;
     /* The gate has been off since the first step of the wake, so a core
      * that is still inside the suspend call now did not come back on its
      * kick.  Kick again. */
@@ -323,15 +339,16 @@ static int power_step(vdevice_t* dev, void* p) {
 
     power_key_step();
     lid_step();
-    /* Battery once a second; tick 0 samples immediately at start.
-     * power_pmu_sample() is safe even when the SPMI init failed (it
-     * still tries the ADSP battmgr door and zero-fills the rest).
-     * _tick counts 50ms units so the 1s battery period holds at either
-     * poll cadence. */
+    /* Battery once a second awake, once every 10 s asleep; tick 0 samples
+     * immediately at start and on wake.  power_pmu_sample() is safe even
+     * when the SPMI init failed (it still tries the ADSP battmgr door and
+     * zero-fills the rest).  _tick counts 50ms units so the battery period
+     * holds at either poll cadence. */
     uint32_t poll_us = _sleeping ? KEY_POLL_SLEEP_US : KEY_POLL_US;
+    uint32_t battery_ticks = _sleeping ? BATTERY_SLEEP_TICKS : BATTERY_TICKS;
     if (_tick == 0)
         (void)power_pmu_sample(&_sample);
-    _tick = (_tick + poll_us / KEY_POLL_US) % BATTERY_TICKS;
+    _tick = (_tick + poll_us / KEY_POLL_US) % battery_ticks;
     usleep(poll_us);
     return 0;
 }
@@ -375,8 +392,8 @@ static char* power_help(void) {
         "  sleep|wake       manual full sleep/wake cycle (root only)\n"
         "  gpusleep|gpuwake GPU-only power hint to g2dd (root only)\n"
         "sleep/wake fans out to /dev/x, /dev/disp0, /dev/g2d, /dev/wl0,\n"
-        "  /dev/net0, /dev/bt0, /dev/usb0, /dev/touch0 and the kernel\n"
-        "  CPU-sleep gate (best-effort)\n"
+        "  /dev/net0, /dev/bt0, /dev/usb0, /dev/tty0, /dev/touch0 and the\n"
+        "  kernel CPU-sleep gate (best-effort)\n"
         "power key: short press toggles display sleep/wake,\n"
         "           hold 3s requests PSCI SYSTEM_OFF\n"
         "keyboard lid: closed (hall sensor) sleeps the display,\n"

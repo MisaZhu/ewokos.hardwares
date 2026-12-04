@@ -10,6 +10,7 @@ int wcn_net_writable(void);
 int wcn_net_read(void *buf,unsigned bytes);
 int wcn_net_read_batch(void *buf,unsigned bytes);
 unsigned wcn_net_activity(void);
+unsigned wcn_net_unicast_activity(void);
 int wcn_net_write(const void *buf,unsigned bytes);
 void wcn_net_status(char *out,size_t size);
 #endif

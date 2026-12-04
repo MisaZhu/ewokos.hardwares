@@ -41,6 +41,11 @@ void wcn_net_receive(const uint8_t *frame,unsigned bytes) {
 int wcn_net_pending(void) { return wcn_sta_link_ready() ? (int)n.count:0; }
 int wcn_net_writable(void) { return wcn_sta_link_ready() && wcn_dp_can_transmit(); }
 unsigned wcn_net_activity(void) { return n.received+n.transmitted; }
+/* Sleep fast-path criterion: only frames addressed to us plus our own TX.
+ * received also counts broadcast (ARP etc.), and a noisy LAN keeps that
+ * counter moving forever, collapsing the 500ms sleep poll into the 400us
+ * fast path and holding this core out of PSCI power-down. */
+unsigned wcn_net_unicast_activity(void) { return n.unicast_us+n.transmitted; }
 int wcn_net_read(void *buf,unsigned bytes) {
     if (!bytes) return 0;
     if (!wcn_sta_link_ready() || !n.count) return VFS_ERR_RETRY;

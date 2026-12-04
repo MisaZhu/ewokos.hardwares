@@ -95,6 +95,13 @@
 
 static charbuf_t* _RxBuf;
 static uint32_t _idle_sleep_us;
+/* powerd sleep fan-out flag: while the board sleeps the idle poll ceiling
+ * drops to 500ms so this core can stay PSCI-parked (the 20ms awake ceiling
+ * bounces it out of power-down every sweep window). RX data still drains on
+ * the next poll, so the console only loses latency, never bytes. */
+static int _uart_sleeping;
+#define UART_IDLE_MAX_US 20000u
+#define UART_SLEEP_IDLE_US 500000u
 static ewokos_addr_t _mmio;
 static ewokos_addr_t _uart;
 
@@ -327,9 +334,13 @@ static int loop(vdevice_t* dev, void* p) {
          * quiet to keep the console daemon cheap. */
         uint32_t status = rd(SE_GENI_RX_FIFO_STATUS);
         if ((status & RX_FIFO_WC_MSK) == 0) {
+            uint32_t cap = _uart_sleeping ? UART_SLEEP_IDLE_US :
+                UART_IDLE_MAX_US;
             usleep(_idle_sleep_us);
-            if (_idle_sleep_us < 20000)
+            if (_idle_sleep_us < cap)
                 _idle_sleep_us <<= 1;
+            if (_idle_sleep_us > cap)
+                _idle_sleep_us = cap;
             return 0;
         }
     }
@@ -337,6 +348,21 @@ static int loop(vdevice_t* dev, void* p) {
     drain_rx(dev);
     _idle_sleep_us = 1000;
     return 0;
+}
+
+static char* uart_cmd(vdevice_t* dev, int from_pid, int argc, char** argv,
+        void* p) {
+    (void)dev; (void)from_pid; (void)p;
+
+    /* powerd sleep/wake fan-out: relax the idle poll ceiling while the board
+       sleeps; wake restores the tight console cadence at once. */
+    if (argc > 0 && (!strcmp(argv[0], "sleep") || !strcmp(argv[0], "wake"))) {
+        _uart_sleeping = !strcmp(argv[0], "sleep");
+        if (!_uart_sleeping)
+            _idle_sleep_us = 1000;
+        return strdup(argv[0]);
+    }
+    return strdup("ok");
 }
 
 int main(int argc, char** argv) {
@@ -369,6 +395,7 @@ int main(int argc, char** argv) {
     dev.write = uart_write;
     dev.loop_step = loop;
     dev.check_poll_events = uart_check_poll_events;
+    dev.cmd = uart_cmd;
 
     device_run(&dev, mnt_point, FS_TYPE_CHAR, 0666, false);
 

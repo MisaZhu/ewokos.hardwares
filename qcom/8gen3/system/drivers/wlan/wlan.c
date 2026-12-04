@@ -862,7 +862,7 @@ static int wlan_loop(vdevice_t *dev, void *p) {
     unsigned rd=wcn_net_pending()>0,wr=wcn_net_writable();
     unsigned events=(rd && !rx_ready ? VFS_EVT_RD:0)|(wr && !tx_ready ? VFS_EVT_WR:0);
     rx_ready=rd;tx_ready=wr;
-    unsigned current=wcn_net_activity();
+    unsigned current=wlan_sleeping ? wcn_net_unicast_activity():wcn_net_activity();
     uint64_t now=kernel_tic_ms(0);
     if (current!=activity) { activity=current;active_until=now+100; }
     ipc_enable();
@@ -871,7 +871,9 @@ static int wlan_loop(vdevice_t *dev, void *p) {
      * tick so completions and TCP ACKs do not wait an extra tick per burst.
      * While powerd has the board asleep, idle stretches drop to
      * WLAN_SLEEP_IDLE_US so this core can stay PSCI-parked (a 1 ms poll would
-     * keep it powered in WFI); real traffic still takes the 400us fast path. */
+     * keep it powered in WFI); real traffic still takes the 400us fast path.
+     * Asleep the fast path keys off unicast-only activity: broadcast/multicast
+     * LAN noise must not hold the core awake (see wcn_net_unicast_activity). */
     usleep(now<active_until ? 400:(wlan_sleeping ? WLAN_SLEEP_IDLE_US:1000));
     return 0;
 }
