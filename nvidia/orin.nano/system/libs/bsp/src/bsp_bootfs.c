@@ -1,5 +1,6 @@
 #include <stdint.h>
 #include <string.h>
+#include <unistd.h>
 #include <bsp/bsp_bootfs.h>
 #include <ewoksys/syscall.h>
 #include <sysinfo.h>
@@ -20,10 +21,17 @@
 static uint8_t* _bootfs_va;
 static uint32_t _bootfs_size;
 static uint32_t _bootfs_block_size = 1024;
+/* SYS_MEM_MAP_NOCACHE windows are not inherited across fork, but the
+ * statics above are: track the mapping owner so a forked child (init's
+ * exec_from_storage) re-maps instead of reading an absent window. */
+static int32_t _bootfs_pid = -1;
 
 int bsp_bootfs_map(void) {
     sys_info_t info;
     const qcom8gen3_platform_data_t* pd;
+    int32_t pid = (int32_t)getpid();
+    if (_bootfs_va != NULL && _bootfs_pid == pid)
+        return 0;
     if (sys_get_sys_info(&info) != 0)
         return -1;
     pd = (const qcom8gen3_platform_data_t*)info.platform_data;
@@ -37,6 +45,7 @@ int bsp_bootfs_map(void) {
     _bootfs_va = (uint8_t*)(uintptr_t)QCOM8GEN3_BOOTFS_VA;
     _bootfs_size = pd->rd.size;
     _bootfs_block_size = 1024;
+    _bootfs_pid = pid;
     return 0;
 }
 
@@ -47,6 +56,7 @@ void bsp_bootfs_unmap(void) {
     _bootfs_va = NULL;
     _bootfs_size = 0;
     _bootfs_block_size = 1024;
+    _bootfs_pid = -1;
 }
 
 int32_t bsp_bootfs_read_block(int32_t block, void* buf) {

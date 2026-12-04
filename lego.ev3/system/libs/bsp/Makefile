@@ -33,7 +33,7 @@ CFLAGS += -I $(SYS_DIR)/basic/libc/libewoksys/ewoksys/include \
 
 G2D_ARCH_OBJ = $(ARCH)/g2d_arch.o
 
-LIB_BSP_OBJS = $(ARCH)/src/bsp_sd.o $(ARCH)/src/bsp_fb.o $(ARCH)/src/bsp_gpio.o $(ARCH)/src/bsp_i2c.o $(ARCH)/src/bsp_usb.o $(ARCH)/src/bsp_bt.o $(ARCH)/src/bsp_bootfs.o \
+LIB_BSP_OBJS = $(ARCH)/src/bsp_sd.o $(ARCH)/src/bsp_fb.o $(ARCH)/src/bsp_gpio.o $(ARCH)/src/bsp_i2c.o $(ARCH)/src/bsp_usb.o $(ARCH)/src/bsp_bt.o $(ARCH)/src/bsp_bootfs.o $(ARCH)/src/bsp_init.o $(ARCH)/src/bsp_nvme.o \
 	$(ARCH)/src/bsp_g2d.o $(G2D_ARCH_OBJ) $(ARCH)/src/bsp_g3d.o $(ARCH)/src/bsp_cl.o
 
 BSP = $(TARGET_DIR)/lib/libbsp.a 

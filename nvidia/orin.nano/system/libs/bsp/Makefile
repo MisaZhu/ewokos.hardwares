@@ -21,7 +21,7 @@ CFLAGS += -I $(SYS_DIR)/basic/libc/libewoksys/ewoksys/include \
 	-I $(MAKEINC_DIR)/../include \
 	-I include -I $(TARGET_DIR)/include
 
-LIB_BSP_OBJS = $(ARCH)/src/bsp_sd.o $(ARCH)/src/bsp_bootfs.o \
+LIB_BSP_OBJS = $(ARCH)/src/bsp_sd.o $(ARCH)/src/bsp_bootfs.o $(ARCH)/src/bsp_init.o $(ARCH)/src/bsp_nvme.o \
 	$(ARCH)/src/bsp_gpio.o $(ARCH)/src/bsp_pcie.o $(ARCH)/src/bsp_eth.o \
 	$(ARCH)/src/bsp_bpmp.o $(ARCH)/src/bsp_i2c.o $(ARCH)/src/bsp_sdmmc.o \
 	$(ARCH)/src/bsp_xusb.o $(ARCH)/src/xhci.o $(ARCH)/src/bsp_usb.o \
