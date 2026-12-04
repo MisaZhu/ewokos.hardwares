@@ -15,6 +15,8 @@ BUILD_DIR = $(SYS_ROOT_DIR)/build_$(ARCH)/$(HW)
 MACHINE_BUILD_DIR = build
 TARGET_DIR = $(BUILD_DIR)/rootfs
 
+HW_KERNEL_DIR = ../kernel
+
 EXTRA_APPS_DIR = $(EWOKOS_ROOT_DIR)/extra.apps
 
 export BSP_LFLAGS = -lbsp
@@ -127,3 +129,10 @@ sd:
 SD_ISO = root_$(ARCH).img
 sd-iso:
 	@$(MAKE) --no-print-directory sd SD=${SD_ISO} ROOTFS_MB=128
+
+# Forward to the kernel run target, mirroring porting.qemu.  The x86
+# kernel run depends on $(OS_HDD), and kernel.hdd needs root_$(ARCH).img
+# produced by this dir's sd target (the kernel side has no rule for that
+# image), so run sd first, then forward.
+run: sd
+	$(MAKE) -C $(HW_KERNEL_DIR) run
