@@ -1427,6 +1427,17 @@ static const char* path_name(int which, int i) {
     return 0;
 }
 
+/* Local compressed (.LZ4) candidates, tried before the plain images.
+ * Separate table so the plain path_name indices (used by the legacy
+ * LoadFile/PXE pairing in read_network) stay unchanged. */
+static const char* sfs_lz4_name(int which, int i) {
+    if (which == 1 && i == 0)   /* legacy full rootfs */
+        return "\\8gen3\\ROOTFS.IMG.LZ4";
+    if (which == 2 && i == 0)   /* boot-only ramfs */
+        return "\\8gen3\\INITRAMFS.IMG.LZ4";
+    return 0;
+}
+
 /* Fetch a file with the firmware's EFI_MTFTP4 protocol.  Unlike the PXE
  * LoadFile/PXE-BC Mtftp paths on this firmware, MTFTP4 takes a plain CHAR8
  * filename and is the reliable way to pull extra files in a PXE NBP. */
@@ -1935,16 +1946,16 @@ static void* lz4_unwrap(void* buf, uint64_t* size, uint64_t max_size) {
 static const char* pxe_lz4_name(int which, int i) {
     if (which == 1) {           /* legacy full rootfs */
         switch (i) {
-        case 0: return "q8b/ROOTFS.IMG.LZ4";
+        case 0: return "8gen3/ROOTFS.IMG.LZ4";
         case 1: return "ROOTFS.IMG.LZ4";
-        case 2: return "q8b/rootfs.img.lz4";
+        case 2: return "8gen3/rootfs.img.lz4";
         case 3: return "rootfs.img.lz4";
         }
     } else if (which == 2) {    /* boot-only ramfs */
         switch (i) {
-        case 0: return "q8b/INITRAMFS.IMG.LZ4";
+        case 0: return "8gen3/INITRAMFS.IMG.LZ4";
         case 1: return "INITRAMFS.IMG.LZ4";
-        case 2: return "q8b/initramfs.img.lz4";
+        case 2: return "8gen3/initramfs.img.lz4";
         case 3: return "initramfs.img.lz4";
         }
     }
@@ -2348,6 +2359,25 @@ static void* read_first(int which, uint64_t* size) {
         void* p = read_network(which, size);
         if (p)
             return p;
+    }
+
+    /* Local compressed candidates first (same OLZ4 packing as the network
+     * path); a bad/missing .LZ4 falls through to the plain image. */
+    uint64_t max_size = which == 0 ? QCOM8GEN3_KERNEL_MTFTP_MAX :
+            (which == 2 ? QCOM8GEN3_INITRAMFS_MTFTP_MAX : QCOM8GEN3_ROOTFS_MTFTP_MAX);
+    for (int i = 0; ; i++) {
+        const char* path = sfs_lz4_name(which, i);
+        if (path == 0)
+            break;
+        con_puts("[uefi] try local ");
+        con_puts(path);
+        con_puts("\n");
+        void* p = read_file_sfs(path, size);
+        if (!p)
+            continue;
+        void* u = lz4_unwrap(p, size, max_size);
+        if (u)
+            return u;
     }
 
     for (int i = 0; i < 1; i++) {

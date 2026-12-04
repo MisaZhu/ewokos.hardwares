@@ -38,10 +38,6 @@ static int scm_call(uint32_t fn, uint32_t info, uint64_t a, uint64_t b,
         input[0] = 1;
         input[6] = regs[6];
     }
-    printf("qcom8gen3 SCM fn=%x arg=%llx a0=%llx a1=%llx a2=%llx\n", fn,
-            (unsigned long long)a,
-            (unsigned long long)regs[0], (unsigned long long)regs[1],
-            (unsigned long long)regs[2]);
     if((int64_t)regs[0] == -12) return QCOM8GEN3_GPU_PAS_BUSY;
     if(regs[0] == 2) return QCOM8GEN3_GPU_PAS_WAITQ;
     if(regs[0] != 0) return QCOM8GEN3_GPU_PAS_FAILED;

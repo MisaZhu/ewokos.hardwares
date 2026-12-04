@@ -8,6 +8,8 @@
 #   EFI/BOOT/BOOTAA64.EFI   <- BOOTAA64.EFI
 #   orin/KERNEL.BIN         <- kernel.bin
 #   orin/INITRAMFS.IMG      <- initramfs.img
+# The loader also accepts orin/INITRAMFS.IMG.LZ4 (<- initramfs.img.lz4,
+# tried before the plain image); deploy either one, not both.
 
 KERNEL_INPUT = ../kernel/kernel.bin
 SYSTEM_ROOT = ../system/build_aarch64

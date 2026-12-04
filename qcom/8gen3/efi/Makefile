@@ -3,6 +3,10 @@
 # Build kernel/ and system/ first.  This Makefile only validates those build
 # products and packages them with the EFI application; it does not invoke
 # either source tree's build targets.
+#
+# Deploy to the ESP (FAT32): \8gen3\KERNEL.BIN plus \8gen3\INITRAMFS.IMG
+# (<- initramfs.img) or \8gen3\INITRAMFS.IMG.LZ4 (<- initramfs.img.lz4,
+# tried before the plain image); deploy either one, not both.
 
 KERNEL_INPUT = ../kernel/kernel.bin
 SYSTEM_ROOT = ../system/build_aarch64

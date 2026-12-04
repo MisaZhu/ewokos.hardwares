@@ -391,4 +391,8 @@ void qcom8gen3_arch_irq_idle(void) {
     wfi();
 }
 
+#else
+void qcom8gen3_arch_irq_idle(void) {
+    wfi();
+}
 #endif /* KERNEL_SMP */

@@ -800,6 +800,18 @@ static const char* path_name(int which, int i) {
     }
 }
 
+/* Local compressed (.LZ4) candidates, tried before the plain images. */
+static const char* sfs_lz4_name(int which, int i) {
+    if (which != 1)
+        return 0;
+    switch (i) {
+    case 0: return "\\orin\\INITRAMFS.IMG.LZ4";
+    case 1: return "\\INITRAMFS.IMG.LZ4";
+    case 2: return "\\EFI\\BOOT\\INITRAMFS.IMG.LZ4";
+    default: return 0;
+    }
+}
+
 /* TFTP paths (forward slashes) for the network fallback.  When the board
  * PXE-boots there is no local ESP, so the kernel/ramfs come from the same
  * TFTP server that delivered this NBP (192.168.8.1). */
@@ -1322,6 +1334,20 @@ static void* net_try(const char* path, uint64_t max_size, uint64_t* size) {
 }
 
 static void* read_first(int which, uint64_t* size) {
+    /* Local compressed candidates first (same OLZ4 packing as the network
+     * path); a bad/missing .LZ4 falls through to the plain image. */
+    for (int i = 0; sfs_lz4_name(which, i); i++) {
+        const char* path = sfs_lz4_name(which, i);
+        con_puts("[uefi] try ");
+        con_puts(path);
+        con_puts("\n");
+        void* p = read_file_sfs(path, size);
+        if (!p)
+            continue;
+        void* u = lz4_unwrap(p, size);
+        if (u)
+            return u;
+    }
     for (int i = 0; path_name(which, i); i++) {
         const char* path = path_name(which, i);
         con_puts("[uefi] try ");
