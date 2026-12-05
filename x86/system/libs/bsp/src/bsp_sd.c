@@ -5,8 +5,10 @@
 #include <sysinfo.h>
 #include <x86_platform.h>
 #include <ewoksys/syscall.h>
+#include <ewoksys/kernel_tic.h>
 #include <string.h>
 #include <stdint.h>
+#include <unistd.h>
 
 /* legacy IDE: primary/secondary × master/slave, LBA48 (与内核 bsp/sd.c 一致) */
 static const uint16_t _ata_bases[2] = { 0x1F0, 0x170 };
@@ -31,8 +33,29 @@ static uint8_t _ata_drvsel = 0xA0;
 #define ATA_SR_DRQ 0x08
 #define ATA_SR_ERR 0x01
 
-static int ata_wait_ready(void) {
-    for (int i = 0; i < 100000; ++i) {
+/* 按时间而不是按轮询次数限时: 读一次状态要多久随 CPU 和虚拟化方式而变,
+ * 而写扇区后的 FLUSH CACHE 可能要几百 ms. FLUSH 要等写缓存落盘, 给 30 s,
+ * 其余命令 5 s. 忙等一两毫秒后, 每次读状态前 usleep(500) 让出 CPU,
+ * 和 nvme.c 的轮询一样. */
+#define ATA_TIMEOUT_MS        5000
+#define ATA_FLUSH_TIMEOUT_MS  30000
+#define ATA_SPIN_MS           2
+
+static int ata_wait_pace(uint64_t waited, uint32_t timeout_ms) {
+    if (waited >= timeout_ms) {
+        return -1;
+    }
+    if (waited >= ATA_SPIN_MS) {
+        usleep(500);
+    }
+    return 0;
+}
+
+static int ata_wait_ready(uint32_t timeout_ms) {
+    uint64_t start = kernel_tic_ms(0);
+    for (;;) {
+        /* 先取时间再读状态: 到期之后读到的状态仍忙才算超时 */
+        uint64_t waited = kernel_tic_ms(0) - start;
         uint8_t status = x86_inb(_ata_base + ATA_STATUS);
         if (status == 0xFF) {
             return -1;  /* 浮空总线: 无 legacy IDE (q35) */
@@ -40,8 +63,10 @@ static int ata_wait_ready(void) {
         if ((status & ATA_SR_BSY) == 0) {
             return (status & ATA_SR_ERR) ? -1 : 0;
         }
+        if (ata_wait_pace(waited, timeout_ms) != 0) {
+            return -1;
+        }
     }
-    return -1;
 }
 
 static void ata_400ns_wait(void) {
@@ -101,7 +126,9 @@ static void ata_tf_lba48(int32_t sector, uint16_t nsect) {
 }
 
 static int ata_wait_drq(void) {
-    for (int i = 0; i < 100000; ++i) {
+    uint64_t start = kernel_tic_ms(0);
+    for (;;) {
+        uint64_t waited = kernel_tic_ms(0) - start;
         uint8_t status = x86_inb(_ata_base + ATA_STATUS);
         if ((status & ATA_SR_BSY) == 0 && (status & ATA_SR_DRQ) != 0) {
             return 0;
@@ -109,8 +136,10 @@ static int ata_wait_drq(void) {
         if (status & ATA_SR_ERR) {
             return -1;
         }
+        if (ata_wait_pace(waited, ATA_TIMEOUT_MS) != 0) {
+            return -1;
+        }
     }
-    return -1;
 }
 
 static void ata_select_lba28(uint32_t sector) {
@@ -178,7 +207,7 @@ static int32_t x86_sd_init(void) {
 }
 
 static int32_t x86_sd_read_sector(int32_t sector, void* buf) {
-    if (ata_wait_ready() != 0) {
+    if (ata_wait_ready(ATA_TIMEOUT_MS) != 0) {
         return -1;
     }
     ata_tf_lba48(sector, 1);
@@ -193,7 +222,7 @@ static int32_t x86_sd_read_sector(int32_t sector, void* buf) {
 }
 
 static int32_t x86_sd_write_sector(int32_t sector, const void* buf) {
-    if (ata_wait_ready() != 0) {
+    if (ata_wait_ready(ATA_TIMEOUT_MS) != 0) {
         return -1;
     }
     ata_tf_lba48(sector, 1);
@@ -205,7 +234,7 @@ static int32_t x86_sd_write_sector(int32_t sector, const void* buf) {
         x86_outw(_ata_base + ATA_DATA, ((const uint16_t*)buf)[i]);
     }
     x86_outb(_ata_base + ATA_COMMAND, 0xE7);
-    return ata_wait_ready();
+    return ata_wait_ready(ATA_FLUSH_TIMEOUT_MS);
 }
 
 int bsp_sd_init(void) {
