@@ -714,6 +714,47 @@ int power_pmu_sample(power_sample_t* out) {
     return 0;
 }
 
+/* One BATTMGR_TELEMETRY door call, unpacked into the high/low 32-bit halves
+ * the door packs (high = first field name in qcom8gen3_adsp_pas.h). */
+static int batt_telem(uint64_t sel, uint64_t refresh, uint32_t* hi,
+        uint32_t* lo) {
+    int64_t ret = (int64_t)syscall3(SYS_PLATFORM_CTL,
+            QCOM8GEN3_ADSP_BATTMGR_TELEMETRY, sel, refresh);
+
+    if (ret < 0)
+        return -1;
+    *hi = (uint32_t)((uint64_t)ret >> 32);
+    *lo = (uint32_t)((uint64_t)ret & 0xffffffffu);
+    return 0;
+}
+
+int power_pmu_batt_telemetry(power_batt_telemetry_t* out, bool force) {
+    /* Only the first selector may force a round trip; the other three then
+     * read the cache it filled, so the whole struct costs at most one
+     * BAT_STATUS transaction. */
+    uint64_t refresh = force ? QCOM8GEN3_ADSP_BATT_TELEM_REFRESH : 0U;
+    uint32_t rate_raw = 0;
+
+    memset(out, 0, sizeof(*out));
+    /* POWER packs voltage high / rate low (rate is the only signed field, so
+     * it must stay out of the high half - see qcom8gen3_adsp_pas.h). */
+    if (batt_telem(QCOM8GEN3_ADSP_BATT_TELEM_POWER, refresh,
+                &out->voltage_mv, &rate_raw) != 0)
+        return -1;
+    out->rate_mw = (int32_t)rate_raw;
+    if (batt_telem(QCOM8GEN3_ADSP_BATT_TELEM_CAPACITY, 0U,
+                &out->capacity, &out->last_full) != 0)
+        return -1;
+    if (batt_telem(QCOM8GEN3_ADSP_BATT_TELEM_THERMAL, 0U,
+                &out->temperature, &out->power_unit) != 0)
+        return -1;
+    if (batt_telem(QCOM8GEN3_ADSP_BATT_TELEM_STATE, 0U,
+                &out->batt_state, &out->chg_source) != 0)
+        return -1;
+    out->valid = true;
+    return 0;
+}
+
 /* Stage 1: map summary - pure core-register reads and in-memory state,
  * proven safe on the TW220. */
 int power_pmu_dump_map(void) {

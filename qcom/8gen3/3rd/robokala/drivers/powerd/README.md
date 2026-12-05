@@ -47,6 +47,19 @@ kernel secondary-core gate — it opens once the fan-out has gone quiet.
   round-trip budget; `wake`, or the first disk access while asleep,
   returns it to PS0, where it stays until the next `sleep`.
   `dev.cmd / apst` shows the policy and whether the disk is asleep.
+  One access would otherwise strand the disk in PS0 for the rest of a long
+  sleep (its sleep state is PS4 at 3 mW), so powerd re-issues the `sleep`
+  leg on every 10 s sleep tick.  That costs nothing while the disk is
+  quiet: the `apst` report is a pure in-memory format, so the query cannot
+  wake the disk, and `nvme_sleep()` returns early when it is already
+  asleep, so no admin command is issued.  A re-sleep is logged once per
+  awake episode (`disk was awake while asleep, re-commanded sleep`) - an
+  ssh probe always wakes the disk again, so that line is the only proof it
+  happened.  The 10 s period is unconditional: `power_set_sleep` resets the
+  tick counter on BOTH transitions, because the asleep cadence advances it
+  by 4 and wraps at 200, so its residue mod 4 is invariant and an
+  unnormalized residue would never reach the sampling tick again (that also
+  silently froze the sleep-time battery sample, not just this leg).
 
 - **CPU**: on by default.  While the board is asleep, cores 1..7 power
   down via PSCI CPU_SUSPEND (core-level state `0x40000004`, the one
@@ -245,6 +258,9 @@ dev.cmd /dev/power0 sleep     # root only: manual full sleep cycle (key/lid path
 dev.cmd /dev/power0 wake      # root only: manual full wake cycle
 dev.cmd /dev/power0 gpusleep  # root only: GPU-only hint (no display/CPU fan-out)
 dev.cmd /dev/power0 gpuwake   # root only: GPU-only wake + selftest
+dev.cmd /dev/power0 telemetry # raw ADSP battmgr BAT_STATUS/BAT_INFO fields (fresh read)
+dev.cmd /dev/power0 battlog on  # root only: one telemetry line per 10 s sleep window
+dev.cmd /dev/power0 battlog off # root only: stop logging (the default)
 /drivers/robokala/powerd --dump     # SPMI map summary (read-only)
 /drivers/robokala/powerd --probe    # + observer-read sweep
 /drivers/robokala/powerd --sample   # + one live battery sample

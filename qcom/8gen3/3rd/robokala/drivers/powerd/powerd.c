@@ -27,7 +27,10 @@
  * the touch IC is powered off, the NVMe disk is commanded into its sleep
  * state, both CPU clusters drop to their lowest EPSS frequency/voltage
  * row (power_cpufreq.c), and (unless disarmed, see _cpu_sleep_armed)
- * the secondary CPU cores power down via PSCI CPU_SUSPEND.  There is no
+ * the secondary CPU cores power down via PSCI CPU_SUSPEND.  The disk is
+ * re-commanded into that state on every 10 s sleep tick, because any I/O
+ * wakes it and it would otherwise sit in PS0 for the rest of the sleep
+ * (see disk_resleep_step).  There is no
  * suspend-to-RAM door on this WoA firmware, so
  * core 0 keeps running the tick and the polled wake sources while the
  * screen is dark - at the floor frequency.  Both wake sources are polled
@@ -109,6 +112,38 @@ static bool _cpu_sleep;   /* kernel secondary-core PSCI CPU_SUSPEND gate */
  * boot. */
 static bool _cpu_sleep_armed = true;
 
+/* Sleep-leg attribution mask.  A set bit means that leg is SKIPPED
+ * entirely: it is neither put to sleep nor woken, so it stays in whatever
+ * state it was already in for the whole cycle.  This exists only to
+ * attribute standby drain one leg at a time - with every bit clear (the
+ * default) the fan-out behaves exactly as before.  See the `legs` verb. */
+#define LEG_X        (1u << 0)   /* /dev/x     compositor + input pause */
+#define LEG_DISP     (1u << 1)   /* /dev/disp0 panel DSI sleep-in      */
+#define LEG_GPU      (1u << 2)   /* /dev/g2d   GMU IFPC hint           */
+#define LEG_WLAN     (1u << 3)   /* /dev/wl0   STA power-save          */
+#define LEG_NET      (1u << 4)   /* /dev/net0  poll throttle           */
+#define LEG_BT       (1u << 5)   /* /dev/bt0   scan stop + throttle    */
+#define LEG_USB      (1u << 6)   /* /dev/usb0  poll throttle           */
+#define LEG_TTY      (1u << 7)   /* /dev/tty0  poll throttle           */
+#define LEG_TOUCH    (1u << 8)   /* /dev/touch0 goodix IC rails off    */
+#define LEG_DISK     (1u << 9)   /* "/"        NVMe PS4 + re-sleep leg  */
+#define LEG_CPUFREQ  (1u << 10)  /* EPSS frequency floor               */
+#define LEG_CPUSLEEP (1u << 11)  /* secondary-core PSCI CPU_SUSPEND    */
+#define LEG_ALL      0x0fffu
+static unsigned _leg_skip;
+
+/* Disk re-sleep bookkeeping (see disk_resleep_step): both gate their log
+ * line to the rising edge, so a disk that stays awake or a daemon that
+ * stops replying cannot flood /dev/log. */
+static bool _disk_awake_logged;
+static bool _disk_err;
+
+/* Opt-in sleep-drain logger (devcmd: battlog on|off, off by default).  Its
+ * failure line is edge-gated like the disk ones above, so a missing ADSP door
+ * cannot flood /dev/log. */
+static bool _batt_log;
+static bool _batt_log_err;
+
 /* Lid (hall sensor) state machine.  _lid_closed is the last debounced
  * state; a level that differs from it must persist for LID_DEBOUNCE_MS
  * (_lid_pending/_lid_pending_ms) before it commits.  The first valid
@@ -177,6 +212,25 @@ static void power_send_cmd_wake(const char* node, const char* why) {
     power_send_cmd(node, "wake", why);
 }
 
+/* Masked variants of the two fan-out primitives.  A skipped leg is left
+ * completely alone in BOTH directions, so the sleep and wake halves of a
+ * cycle can never disagree about which state that subsystem is in. */
+static void power_leg_cmd(unsigned bit, const char* node, const char* cmd,
+        const char* why) {
+    if (_leg_skip & bit) {
+        slog("qcom8gen3 powerd: %s %s: skipped (legs mask)\n", why, node);
+        return;
+    }
+    power_send_cmd(node, cmd, why);
+}
+
+static void power_leg_cmd_wake(unsigned bit, const char* node,
+        const char* why) {
+    if (_leg_skip & bit)
+        return;
+    power_send_cmd_wake(node, why);
+}
+
 static void power_set_sleep(bool sleep, const char* why) {
     const char* cmd = sleep ? "sleep" : "wake";
     bool parked = false;
@@ -184,36 +238,37 @@ static void power_set_sleep(bool sleep, const char* why) {
     if (sleep == _sleeping)
         return;
     if (sleep) {
-        power_send_cmd("/dev/x", cmd, why);
-        power_send_cmd("/dev/disp0", cmd, why);
-        power_send_cmd("/dev/g2d", cmd, why);
-        power_send_cmd("/dev/wl0", cmd, why);
+        power_leg_cmd(LEG_X, "/dev/x", cmd, why);
+        power_leg_cmd(LEG_DISP, "/dev/disp0", cmd, why);
+        power_leg_cmd(LEG_GPU, "/dev/g2d", cmd, why);
+        power_leg_cmd(LEG_WLAN, "/dev/wl0", cmd, why);
         /* Host-side poll throttles: wlan's sleep only parks the radio, so
          * netd/btd/usbhostd must also drop their idle cadence (500ms) or
          * their 1-8ms polls keep bouncing their cores out of PSCI park.
          * Best-effort: an old initramfs usbhostd without the command just
          * logs no-reply. */
-        power_send_cmd("/dev/net0", cmd, why);
-        power_send_cmd("/dev/bt0", cmd, why);
-        power_send_cmd("/dev/usb0", cmd, why);
+        power_leg_cmd(LEG_NET, "/dev/net0", cmd, why);
+        power_leg_cmd(LEG_BT, "/dev/bt0", cmd, why);
+        power_leg_cmd(LEG_USB, "/dev/usb0", cmd, why);
         /* The serial console daemon polls the RX FIFO at a 20ms ceiling,
          * which bounces its core out of PSCI park every sweep window; its
          * sleep leg drops to 500ms. Best-effort: boards without uartd just
          * log no-reply. */
-        power_send_cmd("/dev/tty0", cmd, why);
-        power_send_cmd("/dev/touch0", cmd, why);
+        power_leg_cmd(LEG_TTY, "/dev/tty0", cmd, why);
+        power_leg_cmd(LEG_TOUCH, "/dev/touch0", cmd, why);
         /* The NVMe disk has no power management of its own: this command
          * is the only thing that takes it out of PS0.  Sent after every
          * other leg so their sleep handlers cannot wake it again. */
-        power_send_cmd("/", cmd, why);
+        power_leg_cmd(LEG_DISK, "/", cmd, why);
         /* Floor the CPU frequency once the fan-out has run at full speed
          * and while every core is still online: core 0 never powers down,
          * so this is what it idles at for the whole sleep. */
-        power_cpufreq_sleep();
+        if (!(_leg_skip & LEG_CPUFREQ))
+            power_cpufreq_sleep();
         /* Open the CPU gate LAST, once the fan-out above has gone quiet,
          * so the cores are not bounced in and out of power-down by it.
          * Disarmed (`cpusleep off`) leaves them in plain WFI idle. */
-        if (_cpu_sleep_armed)
+        if (_cpu_sleep_armed && !(_leg_skip & LEG_CPUSLEEP))
             power_cpu_sleep(true, why);
     } else {
         /* Wake the display FIRST: the panel and the compositor are the only
@@ -229,24 +284,32 @@ static void power_set_sleep(bool sleep, const char* why) {
             power_cpu_sleep(false, why);
         /* Back to the pre-sleep frequency before any leg runs, so the
          * wake fan-out is not served at the sleep floor. */
-        power_cpufreq_wake();
-        power_send_cmd_wake("/dev/disp0", why);
-        power_send_cmd_wake("/dev/x", why);
-        power_send_cmd_wake("/", why);
-        power_send_cmd_wake("/dev/g2d", why);
-        power_send_cmd_wake("/dev/touch0", why);
-        power_send_cmd_wake("/dev/wl0", why);
-        power_send_cmd_wake("/dev/usb0", why);
-        power_send_cmd_wake("/dev/tty0", why);
-        power_send_cmd_wake("/dev/bt0", why);
-        power_send_cmd_wake("/dev/net0", why);
+        if (!(_leg_skip & LEG_CPUFREQ))
+            power_cpufreq_wake();
+        power_leg_cmd_wake(LEG_DISP, "/dev/disp0", why);
+        power_leg_cmd_wake(LEG_X, "/dev/x", why);
+        power_leg_cmd_wake(LEG_DISK, "/", why);
+        power_leg_cmd_wake(LEG_GPU, "/dev/g2d", why);
+        power_leg_cmd_wake(LEG_TOUCH, "/dev/touch0", why);
+        power_leg_cmd_wake(LEG_WLAN, "/dev/wl0", why);
+        power_leg_cmd_wake(LEG_USB, "/dev/usb0", why);
+        power_leg_cmd_wake(LEG_TTY, "/dev/tty0", why);
+        power_leg_cmd_wake(LEG_BT, "/dev/bt0", why);
+        power_leg_cmd_wake(LEG_NET, "/dev/net0", why);
     }
     _sleeping = sleep;
-    /* Force a fresh battery sample on the first awake tick: the sleep
-     * period stretches the gauge to 10 s, so without this the capacity
-     * shown right after opening the lid could be up to 10 s stale. */
-    if (!sleep)
-        _tick = 0;
+    /* Force a fresh battery sample on the first tick after EITHER
+     * transition.  On wake the sleep period stretches the gauge to 10 s, so
+     * without this the capacity shown right after opening the lid could be
+     * up to 10 s stale.  On sleep it is a correctness requirement, not just
+     * freshness: the asleep cadence advances _tick by 4 (200 ms / 50 ms) and
+     * wraps at 200, so _tick's residue mod 4 is invariant for the whole
+     * sleep.  Entering sleep on any of the 15 awake values that are not a
+     * multiple of 4 would never reach 0 again, and neither the gauge nor
+     * disk_resleep_step() would run until the next wake.  _sleeping only
+     * ever changes here, so normalizing the counter at the transition makes
+     * the 10 s period unconditional. */
+    _tick = 0;
     /* The gate has been off since the first step of the wake, so a core
      * that is still inside the suspend call now did not come back on its
      * kick.  Kick again. */
@@ -343,6 +406,78 @@ static void lid_step(void) {
     }
 }
 
+/* Keep the NVMe disk in its sleep state for the whole board sleep.  The
+ * disk never changes power state by itself and nvme_wake() runs on every
+ * I/O entry point, so a single access (an ssh login, a file write) leaves
+ * it in PS0 - its sleep state is PS4 at 3 mW - until the next explicit
+ * sleep command, i.e. for the rest of a long sleep.  Re-command it on the
+ * 10 s sleep tick, which costs nothing while the disk is quiet: the report
+ * is a pure in-memory format (no I/O, so the query itself cannot wake the
+ * disk) and nvme_sleep() returns early when the disk is already asleep, so
+ * no admin command is issued.  An ssh probe still wakes the disk again,
+ * which is why the log line below is the only proof of a re-sleep. */
+static void disk_resleep_step(void) {
+    char* rep = dev_cmd("/", "apst");
+    bool awake;
+
+    if (rep == NULL) {
+        if (!_disk_err) {
+            slog("qcom8gen3 powerd: disk re-sleep: no reply from /\n");
+            _disk_err = true;
+        }
+        return;
+    }
+    awake = strstr(rep, "disk awake") != NULL;
+    free(rep);
+    if (!awake) {
+        _disk_err = false;
+        _disk_awake_logged = false;
+        return;
+    }
+    rep = dev_cmd("/", "sleep");
+    if (rep == NULL || strstr(rep, "sleep: ok") == NULL) {
+        if (!_disk_err) {
+            slog("qcom8gen3 powerd: disk re-sleep failed\n");
+            _disk_err = true;
+        }
+        free(rep);
+        return;
+    }
+    free(rep);
+    _disk_err = false;
+    if (!_disk_awake_logged) {
+        slog("qcom8gen3 powerd: disk was awake while asleep, re-commanded "
+                "sleep\n");
+        _disk_awake_logged = true;
+    }
+}
+
+/* Log one battery telemetry sample per sleep window.  Deliberately reads the
+ * kernel CACHE (force == false): power_pmu_sample() above already refreshed it
+ * through the capacity door on this same tick, so this adds no ADSP round trip
+ * and cannot perturb the very drain it is measuring.  What it does add is one
+ * /dev/log line per 10 s window, which is why it is opt-in and off by
+ * default. */
+static void batt_log_step(void) {
+    power_batt_telemetry_t t;
+
+    if (power_pmu_batt_telemetry(&t, false) != 0) {
+        if (!_batt_log_err) {
+            slog("qcom8gen3 powerd: battlog: telemetry unavailable\n");
+            _batt_log_err = true;
+        }
+        return;
+    }
+    _batt_log_err = false;
+    slog("qcom8gen3 powerd: battlog rate=%dmW voltage=%umV temp=%u(0.01C) "
+            "capacity=%u last_full=%u unit=%s state=0x%x source=%u\n",
+            (int)t.rate_mw, (unsigned)t.voltage_mv,
+            (unsigned)t.temperature, (unsigned)t.capacity,
+            (unsigned)t.last_full,
+            t.power_unit == 1U ? "mAh" : "mWh",
+            (unsigned)t.batt_state, (unsigned)t.chg_source);
+}
+
 static int power_step(vdevice_t* dev, void* p) {
     (void)dev;
     (void)p;
@@ -356,8 +491,17 @@ static int power_step(vdevice_t* dev, void* p) {
      * holds at either poll cadence. */
     uint32_t poll_us = _sleeping ? KEY_POLL_SLEEP_US : KEY_POLL_US;
     uint32_t battery_ticks = _sleeping ? BATTERY_SLEEP_TICKS : BATTERY_TICKS;
-    if (_tick == 0)
+    if (_tick == 0) {
         (void)power_pmu_sample(&_sample);
+        /* Same 10 s window as the gauge, so this adds no core-0 wake of its
+         * own and re-commands the disk at most once per window. */
+        if (_sleeping) {
+            if (!(_leg_skip & LEG_DISK))
+                disk_resleep_step();
+            if (_batt_log)
+                batt_log_step();
+        }
+    }
     _tick = (_tick + poll_us / KEY_POLL_US) % battery_ticks;
     usleep(poll_us);
     return 0;
@@ -401,6 +545,14 @@ static char* power_help(void) {
         "                   board sleep (root only, default on)\n"
         "  sleep|wake       manual full sleep/wake cycle (root only)\n"
         "  gpusleep|gpuwake GPU-only power hint to g2dd (root only)\n"
+        "  telemetry raw ADSP battmgr BAT_STATUS/BAT_INFO fields, fresh read\n"
+        "  battlog on|off    log one telemetry sample per 10 s sleep window\n"
+        "                   (root only, default off)\n"
+        "  legs [name...]    skip the named sleep legs entirely, so a\n"
+        "                   standby-drain window can isolate them (root\n"
+        "                   only; x disp gpu wlan net bt usb tty touch\n"
+        "                   disk cpufreq cpusleep; off clears, no arg\n"
+        "                   reports the current mask)\n"
         "sleep/wake fans out to /dev/x, /dev/disp0, /dev/g2d, /dev/wl0,\n"
         "  /dev/net0, /dev/bt0, /dev/usb0, /dev/tty0, /dev/touch0, the CPU\n"
         "  frequency floor and the kernel CPU-sleep gate (best-effort)\n"
@@ -408,6 +560,38 @@ static char* power_help(void) {
         "           hold 3s requests PSCI SYSTEM_OFF\n"
         "keyboard lid: closed (hall sensor) sleeps the display,\n"
         "              opened wakes it\n");
+}
+
+/* Print the raw ADSP battmgr telemetry with every unit spelled out, so no
+ * rescale has to be trusted.  rate is POWER (mW), not current, and is signed;
+ * the one derived figure is labelled as derived.  Which sign means
+ * discharging must be established on device, not assumed here. */
+static char* power_telemetry(void) {
+    power_batt_telemetry_t t;
+    char buf[320];
+    int off;
+
+    if (power_pmu_batt_telemetry(&t, true) != 0)
+        return dup_text("telemetry: unavailable (no ADSP battmgr door)\n");
+
+    off = snprintf(buf, sizeof(buf),
+            "rate=%dmW voltage=%umV temp=%u(0.01C) capacity=%u "
+            "last_full=%u unit=%s state=0x%x source=%u",
+            (int)t.rate_mw, (unsigned)t.voltage_mv,
+            (unsigned)t.temperature, (unsigned)t.capacity,
+            (unsigned)t.last_full,
+            t.power_unit == 1U ? "mAh" : "mWh",
+            (unsigned)t.batt_state, (unsigned)t.chg_source);
+    if (off > 0 && (size_t)off < sizeof(buf)) {
+        if (t.voltage_mv > 0U)
+            snprintf(buf + off, sizeof(buf) - (size_t)off,
+                    " derived_current=%dmA\n",
+                    (int)((long long)t.rate_mw * 1000 /
+                            (long long)t.voltage_mv));
+        else
+            snprintf(buf + off, sizeof(buf) - (size_t)off, "\n");
+    }
+    return dup_text(buf);
 }
 
 static char* power_status(void) {
@@ -522,6 +706,85 @@ static bool power_caller_is_root(int from_pid) {
     return pinfo.uid == 0;
 }
 
+/* Sleep-leg names accepted by the `legs` verb, in bit order. */
+static const struct {
+    const char* name;
+    unsigned bit;
+} _leg_names[] = {
+    { "x",        LEG_X },
+    { "disp",     LEG_DISP },
+    { "gpu",      LEG_GPU },
+    { "wlan",     LEG_WLAN },
+    { "net",      LEG_NET },
+    { "bt",       LEG_BT },
+    { "usb",      LEG_USB },
+    { "tty",      LEG_TTY },
+    { "touch",    LEG_TOUCH },
+    { "disk",     LEG_DISK },
+    { "cpufreq",  LEG_CPUFREQ },
+    { "cpusleep", LEG_CPUSLEEP },
+};
+#define LEG_NAME_COUNT (sizeof(_leg_names) / sizeof(_leg_names[0]))
+
+/* Parse "disp", "disp,gpu" and "disp gpu" alike; "off"/"none" clears.  An
+ * unknown name is logged and ignored rather than widening the mask, so a
+ * typo can never quietly disable a leg during a measurement. */
+static unsigned power_legs_parse(int n, const char* const* args) {
+    unsigned mask = 0;
+    bool clear = false;
+    int i;
+
+    for (i = 0; i < n; i++) {
+        const char* p = args[i];
+        while (*p != '\0') {
+            char name[16];
+            unsigned len = 0;
+            unsigned j;
+            bool found = false;
+
+            while (*p == ',' || *p == ' ')
+                p++;
+            while (*p != '\0' && *p != ',' && *p != ' ' &&
+                    len + 1 < sizeof(name))
+                name[len++] = *p++;
+            if (len == 0)
+                break;
+            name[len] = '\0';
+            if (strcmp(name, "off") == 0 || strcmp(name, "none") == 0) {
+                clear = true;
+                continue;
+            }
+            for (j = 0; j < LEG_NAME_COUNT; j++) {
+                if (strcmp(name, _leg_names[j].name) == 0) {
+                    mask |= _leg_names[j].bit;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found)
+                slog("qcom8gen3 powerd: legs: unknown leg '%s'\n", name);
+        }
+    }
+    return clear ? 0u : mask;
+}
+
+static char* power_legs_report(void) {
+    char buf[320];
+    int off = snprintf(buf, sizeof(buf), "legs_skip=0x%03x", _leg_skip);
+    unsigned j;
+
+    for (j = 0; j < LEG_NAME_COUNT && off > 0 &&
+            (size_t)off < sizeof(buf); j++) {
+        if (_leg_skip & _leg_names[j].bit)
+            off += snprintf(buf + off, sizeof(buf) - (size_t)off, " %s",
+                    _leg_names[j].name);
+    }
+    if (off > 0 && (size_t)off < sizeof(buf))
+        snprintf(buf + off, sizeof(buf) - (size_t)off, "%s\n",
+                _leg_skip ? "" : " (none: full fan-out)");
+    return dup_text(buf);
+}
+
 static char* power_dev_cmd(vdevice_t* dev, int from_pid, int argc,
         char** argv, void* p) {
     (void)dev;
@@ -533,6 +796,8 @@ static char* power_dev_cmd(vdevice_t* dev, int from_pid, int argc,
         return power_help();
     if (strcmp(argv[0], "status") == 0)
         return power_status();
+    if (strcmp(argv[0], "telemetry") == 0)
+        return power_telemetry();
     if (strcmp(argv[0], "reboot") == 0) {
         if (!power_caller_is_root(from_pid))
             return dup_text("reboot: permission denied\n");
@@ -570,6 +835,33 @@ static char* power_dev_cmd(vdevice_t* dev, int from_pid, int argc,
         int want = strcmp(argv[0], "sleep") == 0;
         power_set_sleep(want, "devcmd");
         return dup_text(_sleeping ? "sleeping\n" : "awake\n");
+    }
+    /* Opt-in sleep-drain logger: one raw telemetry line per 10 s sleep
+     * window, read from the cache the gauge already refreshed on that tick
+     * (see batt_log_step).  Off by default so normal sleeps stay silent. */
+    if (strcmp(argv[0], "battlog") == 0) {
+        if (!power_caller_is_root(from_pid))
+            return dup_text("battlog: permission denied\n");
+        if (argc < 2 || (strcmp(argv[1], "on") != 0 &&
+                strcmp(argv[1], "off") != 0))
+            return dup_text("usage: battlog on|off\n");
+        int on = strcmp(argv[1], "on") == 0;
+        _batt_log = on;
+        _batt_log_err = false;
+        return dup_text(on ? "battlog on (one line per 10 s sleep window)\n"
+                           : "battlog off\n");
+    }
+    /* Attribution mask: skip one or more sleep legs entirely so a
+     * standby-drain window can isolate them.  A masked leg is left alone in
+     * both directions and is never re-commanded, so the measurement sees
+     * that subsystem in its pre-sleep state for the whole cycle. */
+    if (strcmp(argv[0], "legs") == 0) {
+        if (argc < 2)
+            return power_legs_report();
+        if (!power_caller_is_root(from_pid))
+            return dup_text("legs: permission denied\n");
+        _leg_skip = power_legs_parse(argc - 1, (const char* const*)argv + 1);
+        return power_legs_report();
     }
     if (strcmp(argv[0], "gpusleep") == 0 || strcmp(argv[0], "gpuwake") == 0) {
         if (!power_caller_is_root(from_pid))
