@@ -7,7 +7,7 @@
 #include <ewoksys/vdevice.h>
 static int fake_usleep(useconds_t);
 #define usleep fake_usleep
-#include "../src/bsp_bt.c"
+#include "../src/bsp_bt_usb.c"
 #undef usleep
 static uint64_t now;
 static int replies,recv_calls;
@@ -36,16 +36,16 @@ static int fake_usleep(useconds_t us) { now+=(us+999)/1000; return 0; }
 int main(void) {
     factor.init=init; factor.clear=clear; factor.addi=addi; factor.add=add;
     replies=1;
-    assert(bsp_bt_recv(0)==4);
-    assert(bsp_bt_recv(0)==0x0e);
-    assert(bsp_bt_recv(0)==0);
+    assert(bsp_bt_usb_recv(0)==4);
+    assert(bsp_bt_usb_recv(0)==0x0e);
+    assert(bsp_bt_usb_recv(0)==0);
     assert(recv_calls==1);
-    assert(bsp_bt_recv(0)==-1 && recv_calls==2);
-    assert(bsp_bt_recv(5)==-1 && now==5 && recv_calls==8);
+    assert(bsp_bt_usb_recv(0)==-1 && recv_calls==2);
+    assert(bsp_bt_usb_recv(5)==-1 && now==5 && recv_calls==8);
     replies=1;
-    assert(bsp_bt_recv(0)==4);
-    assert(bsp_bt_flush()==2);
-    assert(bsp_bt_recv(0)==-1);
+    assert(bsp_bt_usb_recv(0)==4);
+    assert(bsp_bt_usb_flush()==2);
+    assert(bsp_bt_usb_recv(0)==-1);
     puts("bt_client: exhausted/empty receive timeout and flush passed");
     return 0;
 }

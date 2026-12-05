@@ -16,7 +16,7 @@ static FILE* bt_fake_fopen(const char* p, const char* m) {
 }
 #define fopen bt_fake_fopen
 #define QCOM8GEN3_BT_TEST
-#include "../src/bsp_bt.c"
+#include "../src/bsp_bt_uart.c"
 #undef fopen
 
 /* ------------------------------------------------------------------ */
@@ -469,7 +469,7 @@ static const uint8_t* find_tag(const uint8_t* img, unsigned size, unsigned id) {
 
 static void expect_bytes(const uint8_t* want, unsigned n) {
     for (unsigned i = 0; i < n; i++) {
-        int b = bsp_bt_recv(100);
+        int b = bsp_bt_uart_recv(100);
         assert(b == want[i]);
     }
 }
@@ -477,22 +477,22 @@ static void expect_bytes(const uint8_t* want, unsigned n) {
 static void test_pre_init(void) {
     reset_all();
     uint8_t cmd[3] = { 0x03, 0x0c, 0x00 };
-    assert(bsp_bt_recv(0) == -1);
-    assert(bsp_bt_send(1, cmd, 3) == -1);
-    assert(bsp_bt_flush() == 0);
-    assert(bsp_bt_wait_readable(10) == -1);
+    assert(bsp_bt_uart_recv(0) == -1);
+    assert(bsp_bt_uart_send(1, cmd, 3) == -1);
+    assert(bsp_bt_uart_flush() == 0);
+    assert(bsp_bt_uart_wait_readable(10) == -1);
     const uint8_t* fw = (const uint8_t*)1;
     uint32_t len = 99;
-    bsp_bt_firmware(&fw, &len);
+    bsp_bt_uart_firmware(&fw, &len);
     assert(fw == NULL && len == 0);
     char diag[128];
-    bsp_bt_diag_str(diag, sizeof(diag));
+    bsp_bt_uart_diag_str(diag, sizeof(diag));
     assert(diag[0] != 0);
 }
 
 static void test_cold_init(void) {
     reset_all();
-    assert(bsp_bt_init(false) == 0);
+    assert(bsp_bt_uart_init(false) == 0);
     assert(bt.up && bt.baud == 3200000U && bt.sampling == 16);
     assert(bt.tx_depth == 32 && bt.rx_depth == 32);
     assert(map_count == 4);
@@ -539,22 +539,22 @@ static void test_cold_init(void) {
     assert(bt.ibs == 1 && bt.ctrl_awake == 0);
     /* idempotent re-init while up */
     unsigned images = emu.tlv_images;
-    assert(bsp_bt_init(false) == 0);
+    assert(bsp_bt_uart_init(false) == 0);
     assert(emu.tlv_images == images);
 }
 
 static void test_steady_state(void) {
     /* controller idles into IBS sleep; the host must wake it before TX */
     hw_delay(600000);
-    assert(bsp_bt_recv(0) == -1); /* drains the SLEEP_IND */
+    assert(bsp_bt_uart_recv(0) == -1); /* drains the SLEEP_IND */
     assert(bt.ctrl_awake == 0 && bt.sleeps_rx >= 1);
     uint8_t cmd[3] = { 0x03, 0x0c, 0x00 };
-    assert(bsp_bt_send(1, cmd, 3) == 0);
+    assert(bsp_bt_uart_send(1, cmd, 3) == 0);
     assert(bt.wakes_tx >= 1 && bt.ctrl_awake == 1);
     assert(emu.wakes_host >= 1 && emu.resets == 2);
     static const uint8_t cc[7] = { 0x04, 0x0e, 0x04, 0x01, 0x03, 0x0c, 0x00 };
     expect_bytes(cc, sizeof(cc));
-    assert(bsp_bt_recv(0) == -1);
+    assert(bsp_bt_uart_recv(0) == -1);
 }
 
 static void test_ibs_events(void) {
@@ -571,16 +571,16 @@ static void test_ibs_events(void) {
     static const uint8_t acl[8] = { 0x02, 0x40, 0x00, 0x03, 0x00, 0xfe, 0xfd, 0xfc };
     ctrl_send(acl, sizeof(acl));
     expect_bytes(acl, sizeof(acl));
-    assert(bsp_bt_recv(0) == -1);
+    assert(bsp_bt_uart_recv(0) == -1);
 }
 
 static void test_flush_diag(void) {
     static const uint8_t ev[5] = { 0x04, 0xff, 0x02, 0xaa, 0xbb };
     ctrl_send(ev, sizeof(ev));
-    assert(bsp_bt_flush() == 5);
-    assert(bsp_bt_recv(0) == -1);
+    assert(bsp_bt_uart_flush() == 5);
+    assert(bsp_bt_uart_recv(0) == -1);
     char diag[256];
-    bsp_bt_diag_str(diag, sizeof(diag));
+    bsp_bt_uart_diag_str(diag, sizeof(diag));
     assert(strstr(diag, "st=ready") && strstr(diag, "up=1"));
     assert(strstr(diag, "baud=3200000") && strstr(diag, "ibs=1"));
 }
@@ -596,30 +596,31 @@ static void test_overrun(void) {
             rx_pump(); /* the ibs_wake/flush path pumps with a full ring */
     }
     assert(bt.overruns > 0);
-    for (unsigned i = 0; i < 40 && bsp_bt_flush() > 0; i++)
+    for (unsigned i = 0; i < 40 && bsp_bt_uart_flush() > 0; i++)
         ;
-    assert(bsp_bt_recv(0) == -1);
-    assert(bsp_bt_flush() == 0);
+    assert(bsp_bt_uart_recv(0) == -1);
+    assert(bsp_bt_uart_flush() == 0);
 }
 
 static void test_power_off_recovery(void) {
-    bsp_bt_power_off();
-    assert(!bt.up && emu.pre_shutdown == 1);
-    assert(bsp_bt_recv(0) == -1);
+    bsp_bt_uart_power_off();
+    /* rail shared with WLAN: no pre-shutdown, controller left running */
+    assert(!bt.up && emu.pre_shutdown == 0);
+    assert(bsp_bt_uart_recv(0) == -1);
     uint8_t cmd[3] = { 0x03, 0x0c, 0x00 };
-    assert(bsp_bt_send(1, cmd, 3) == -1);
+    assert(bsp_bt_uart_send(1, cmd, 3) == -1);
     /* warm recovery: the controller still sits at 3.2 M with IBS on */
-    assert(bsp_bt_init(true) == 0);
+    assert(bsp_bt_uart_init(true) == 0);
     assert(bt.up && bt.baud == 3200000U);
     assert(emu.baud_down_seen == 1);   /* commanded back to 115200 first */
     assert(emu.dropped_baud > 0);      /* cold probes at the wrong baud */
-    assert(emu.tlv_images == 4);       /* full DFU ran again */
-    assert(emu.pre_shutdown == 1 && emu.resets >= 3);
+    assert(emu.tlv_images == 2);       /* warm chip: rampatch/nvm skipped */
+    assert(emu.pre_shutdown == 0 && emu.resets >= 3);
     assert(bt.ibs == 1);
     /* and the transport still works after recovery */
     hw_delay(600000);
-    (void)bsp_bt_recv(0);
-    assert(bsp_bt_send(1, cmd, 3) == 0);
+    (void)bsp_bt_uart_recv(0);
+    assert(bsp_bt_uart_send(1, cmd, 3) == 0);
     static const uint8_t cc[7] = { 0x04, 0x0e, 0x04, 0x01, 0x03, 0x0c, 0x00 };
     expect_bytes(cc, sizeof(cc));
 }
@@ -627,38 +628,38 @@ static void test_power_off_recovery(void) {
 static void test_fail_paths(void) {
     reset_all();
     wlan_ok = 0;
-    assert(bsp_bt_init(false) == -1);
+    assert(bsp_bt_uart_init(false) == -1);
     assert(strcmp(bt.stage, "wlan-wait") == 0 && map_count == 0);
 
     reset_all();
     map_fail = 1;
-    assert(bsp_bt_init(false) == -1);
+    assert(bsp_bt_uart_init(false) == -1);
     assert(strcmp(bt.stage, "map") == 0);
 
     reset_all();
     fw_proto = 1; /* UEFI left the SE in the wrong protocol */
-    assert(bsp_bt_init(false) == -1);
+    assert(bsp_bt_uart_init(false) == -1);
     assert(strcmp(bt.stage, "engine") == 0);
 
     reset_all();
     if_disable = 1;
-    assert(bsp_bt_init(false) == -1);
+    assert(bsp_bt_uart_init(false) == -1);
     assert(strcmp(bt.stage, "engine") == 0);
 
     reset_all();
     fw_missing = 1;
-    assert(bsp_bt_init(false) == -1);
+    assert(bsp_bt_uart_init(false) == -1);
     assert(strcmp(bt.stage, "rampatch") == 0);
     assert(bt.baud == 3200000U); /* survives for the warm probe */
 
     reset_all();
     patch_missing = 1;
-    assert(bsp_bt_init(false) == -1);
+    assert(bsp_bt_uart_init(false) == -1);
     assert(strcmp(bt.stage, "rampatch") == 0);
 
     reset_all();
     nvm_bad_type = 1;
-    assert(bsp_bt_init(false) == -1);
+    assert(bsp_bt_uart_init(false) == -1);
     assert(strcmp(bt.stage, "nvm") == 0);
 }
 
