@@ -1324,10 +1324,15 @@ static int build_cs_dispatch(kern_slot_t *ks, const bind_t *binds,
 		return ADRENO_E_DECLINED;
 	}
 
-	if (adreno_ring_tracing())
+	if (adreno_ring_tracing()) {
 		slog("adreno_trace: CS bin=%llx desc=%llx grid=%ux%ux%u local=%ux%ux%u words=%u\n",
 		     (unsigned long long)ks->bin_bo.iova, (unsigned long long)desc_bo.iova,
 		     grid[0], grid[1], grid[2], k->local_size[0], k->local_size[1], k->local_size[2], b.n);
+		slog("adreno_trace: kern binwords=%u instrlen=%u reg=%u half=%u merged=%u dbl=%u pvtmem=%u shared=%u constlen=%u\n",
+		     k->binary_words, k->instrlen, (unsigned)k->max_reg, (unsigned)k->max_half_reg,
+		     (unsigned)k->mergedregs, (unsigned)k->double_threadsize,
+		     k->pvtmem_size, k->shared_size, k->constlen);
+	}
 	*prepared = b;
 	return ADRENO_OK;
 }
