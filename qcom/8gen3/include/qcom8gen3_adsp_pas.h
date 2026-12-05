@@ -67,6 +67,26 @@
 #define QCOM8GEN3_ADSP_BATT_TELEM_STATE     3u
 #define QCOM8GEN3_ADSP_BATT_TELEM_MAX       3u
 #define QCOM8GEN3_ADSP_BATT_TELEM_REFRESH   1u  /* size: force a BAT_STATUS round trip */
+/* Audio (AudioReach/SPF GPR over the "adsp_apps" GLINK channel) transport
+ * door.  The kernel owns the single GLINK FIFO shared with battmgr; the audio
+ * channel is opened lazily on first use.  SEND takes an owned DMA buffer with
+ * a bare GPR packet and puts it on the wire as-is (the stock ADSP packet
+ * router expects no rpmsg header); RECV copies one reassembled bare GPR
+ * packet into an owned DMA buffer. */
+#define QCOM8GEN3_ADSP_AUDIO_QUERY  (QCOM8GEN3_ADSP_ABI_BASE + 0x20u) /* 0, 0 -> ABI */
+#define QCOM8GEN3_ADSP_AUDIO_STATUS (QCOM8GEN3_ADSP_ABI_BASE + 0x21u) /* 0, 0 -> state bits */
+#define QCOM8GEN3_ADSP_AUDIO_SEND   (QCOM8GEN3_ADSP_ABI_BASE + 0x22u) /* owned DMA PA, size<=1024; 1 = retry */
+#define QCOM8GEN3_ADSP_AUDIO_RECV   (QCOM8GEN3_ADSP_ABI_BASE + 0x23u) /* owned DMA PA, capacity<=512; 0 = empty */
+#define QCOM8GEN3_ADSP_AUDIO_DIAG   (QCOM8GEN3_ADSP_ABI_BASE + 0x24u) /* owned DMA PA, capacity<=4096; drains diag lines, 0 = empty */
+#define QCOM8GEN3_ADSP_AUDIO_ABI    0x51384120u
+
+/* AUDIO_SEND returns this when no remote intent is available yet; the caller
+ * must poll AUDIO_RECV / retry later (never busy-wait on the door). */
+#define QCOM8GEN3_ADSP_AUDIO_RETRY  1
+
+/* AUDIO_STATUS state bits. */
+#define QCOM8GEN3_ADSP_AUDIO_STATE_OPEN  (1u << 0) /* adsp_apps channel opened */
+#define QCOM8GEN3_ADSP_AUDIO_STATE_READY (1u << 1) /* remote intents advertised */
 
 #define QCOM8GEN3_ADSP_PAS_BUSY        (-1201)
 #define QCOM8GEN3_ADSP_PAS_UNSUPPORTED (-1202)

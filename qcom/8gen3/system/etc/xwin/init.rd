@@ -19,6 +19,14 @@
 # variant overlays with real battery hardware replace this init.rd and
 # run their own daemon (e.g. /drivers/robokala/powerd).
 @/bin/ipcserv /drivers/8gen3/powerd        /dev/power0
+# LPASS/ADSP/WSA883x sound card: same interface as the ewokos reference snd
+# driver (/dev/sound0, CTRL_PCM_* / 0..100 volume).  adspas authenticates the
+# ADSP firmware (PAS id 1); soundd waits for the audio channel and brings up
+# the AudioReach playback graph.  adspas MUST run synchronously (no bgrun):
+# its PAS_BOOT GLINK handshake races soundd's 1ms feeder door calls when run
+# concurrently, wedging the whole box mid-boot (verified on Radxa Q8B).
+@/bin/adspas
+@/bin/ipcserv /drivers/8gen3/soundd        /dev/sound0
 # QCOM8GEN3 full window system on the UEFI GOP framebuffer.
 
 @/bin/bgrun /sbin/sudod

@@ -22,6 +22,7 @@
 #include <mm/dma.h>
 #include <mm/mmu.h>
 #include <kprintf.h>
+#include <vprintf.h>
 #include <qcom8gen3_adsp_pas.h>
 #include <qcom8gen3_adsp_gpr.h>
 #include <qcom8gen3_smp2p_wire.h>
@@ -34,6 +35,66 @@
 #define QCOM8GEN3_ADSP_DEBUG 0
 #endif
 #define adsp_debug(...) do { if(QCOM8GEN3_ADSP_DEBUG) printf(__VA_ARGS__); } while(0)
+
+/* Bounded bring-up diagnostics: kernel printf only reaches the UART, so the
+ * SPF-answer forensics lines are kept in a small ring that userspace drains
+ * through the AUDIO_DIAG gate. Only audio-relevant frames are recorded; the
+ * boot-time PMIC/battmgr traffic must not eat the budget. */
+#define ADSP_DIAG_LINES 64
+#define ADSP_DIAG_LINE  96
+static char adsp_diag_ring[ADSP_DIAG_LINES][ADSP_DIAG_LINE];
+static uint32_t adsp_diag_head, adsp_diag_count;
+static int adsp_diag_budget = 256;
+
+typedef struct {
+    char *buf;
+    uint32_t idx, cap;
+} adsp_diag_out_t;
+
+static void adsp_diag_outc(char c, void *p) {
+    adsp_diag_out_t *o = (adsp_diag_out_t *)p;
+    if(o->idx + 1 < o->cap) o->buf[o->idx++] = c;
+}
+
+static void adsp_diag_push(const char *fmt, ...) {
+    va_list ap;
+    adsp_diag_out_t o;
+    if(adsp_diag_budget <= 0) return;
+    adsp_diag_budget--;
+    o.buf = adsp_diag_ring[adsp_diag_head];
+    o.idx = 0;
+    o.cap = ADSP_DIAG_LINE;
+    va_start(ap, fmt);
+    v_printf(adsp_diag_outc, &o, fmt, ap);
+    va_end(ap);
+    if(o.idx && o.buf[o.idx - 1] == '\n') o.idx--;
+    o.buf[o.idx] = 0;
+    adsp_diag_head = (adsp_diag_head + 1) % ADSP_DIAG_LINES;
+    if(adsp_diag_count < ADSP_DIAG_LINES) adsp_diag_count++;
+}
+#define adsp_diag(...) adsp_diag_push(__VA_ARGS__)
+/* Per-site cap for high-rate events so they cannot evict the rare RX facts. */
+#define adsp_diag_n(cap, ...) do { static uint32_t n_; \
+    if(n_ < (cap)) { n_++; adsp_diag_push(__VA_ARGS__); } } while(0)
+
+static int adsp_glink_poll(void);
+
+static uint32_t adsp_diag_drain(uint8_t *dst, uint32_t cap) {
+    uint32_t used = 0;
+    (void)adsp_glink_poll();
+    while(adsp_diag_count) {
+        uint32_t idx = (adsp_diag_head + ADSP_DIAG_LINES - adsp_diag_count) %
+                ADSP_DIAG_LINES;
+        uint32_t n = 0;
+        while(n < ADSP_DIAG_LINE && adsp_diag_ring[idx][n]) n++;
+        if(n + 1 > cap - used) break;
+        memcpy(dst + used, adsp_diag_ring[idx], n);
+        dst[used + n] = '\n';
+        used += n + 1;
+        adsp_diag_count--;
+    }
+    return used;
+}
 
 #define ADSP_MAX_FW      (16u * 1024u * 1024u)
 #define ADSP_META_SIZE   0x4000u
@@ -748,10 +809,11 @@ static void adsp_glink_rx_advance(uint32_t tail) {
     adsp_glink.desc[2] = tail;
 }
 
-static int adsp_glink_tx_frame(uint16_t cmd, uint16_t p1, uint32_t p2,
+static int adsp_glink_tx_frame(uint16_t cmd, uint16_t cid, uint16_t p1, uint32_t p2,
         const void *data, uint32_t data_len) {
     uint8_t hdr[8];
     uint32_t head, tail, total;
+    (void)cid; /* control frames carry no channel id; kept for a uniform call shape */
     if (!adsp_glink.ready || data_len > QCOM8GEN3_ADSP_GLINK_FIFOMAX)
         return -1;
     total = (8u + data_len + 7u) & ~7u;
@@ -828,7 +890,7 @@ static void adsp_glink_advertise_intent(void) {
     for (uint32_t iid = 1; iid <= QCOM8GEN3_ADSP_GLINK_LOCAL_INTENT_COUNT; iid++) {
         data[4] = (uint8_t)iid; data[5] = (uint8_t)(iid >> 8);
         data[6] = (uint8_t)(iid >> 16); data[7] = (uint8_t)(iid >> 24);
-        (void)adsp_glink_tx_frame(5, adsp_glink.cid, 1, data, sizeof(data));
+        (void)adsp_glink_tx_frame(5, adsp_glink.cid, adsp_glink.cid, 1, data, sizeof(data));
     }
     adsp_glink.local_iid_count = QCOM8GEN3_ADSP_GLINK_LOCAL_INTENT_COUNT;
 }
@@ -837,15 +899,57 @@ static void adsp_glink_send_local_open(void) {
     static const char name[] = QCOM8GEN3_PMIC_GLINK_CHANNEL;
     adsp_glink.cid = 1;
     adsp_glink.open_sent = 1;
-    (void)adsp_glink_tx_frame(2, adsp_glink.cid, sizeof(name), name, sizeof(name));
+    (void)adsp_glink_tx_frame(2, adsp_glink.cid, adsp_glink.cid, sizeof(name), name, sizeof(name));
 }
 
 static void adsp_glink_request_remote_intent(uint32_t size) {
     adsp_glink.remote_valid = 0;
     adsp_glink.remote_isize = 0;
     adsp_glink.remote_iid = 0;
-    (void)adsp_glink_tx_frame(7, adsp_glink.cid, size, 0, 0);
+    (void)adsp_glink_tx_frame(7, adsp_glink.cid, adsp_glink.cid, size, 0, 0);
 }
+
+/* ---- Audio GPR channel ("adsp_apps", local cid 2) on the same GLINK FIFO.
+ * Mirrors the gaokun-snd userspace transport: TX GPR packets carry an 8-byte
+ * rpmsg header (len, 0) ahead of the bare GPR; RX is reassembled per local
+ * intent and queued bare.  The battmgr channel keeps its single-intent
+ * semantics untouched.  State + prototypes here; implementation below. ---- */
+#define QCOM8GEN3_ADSP_AUDIO_CHANNEL        "adsp_apps"
+#define QCOM8GEN3_ADSP_AUDIO_CID            2u
+#define QCOM8GEN3_ADSP_AUDIO_INTENT_SIZE    512u
+/* TX is bounded by the remote intent pool, not by our own RX intent size:
+ * the AudioReach graph-open packet alone is 680 bytes (gaokun-snd allows up
+ * to 8192).  1024 covers every packet the soundd backend builds. */
+#define QCOM8GEN3_ADSP_AUDIO_TX_MAX         1024u
+#define QCOM8GEN3_ADSP_AUDIO_INTENT_COUNT   20u
+#define QCOM8GEN3_ADSP_AUDIO_REMOTE_INTENTS 32u
+#define QCOM8GEN3_ADSP_AUDIO_QUEUE_DEPTH    8u
+
+typedef struct {
+    uint32_t id, size;
+    int busy;
+} adsp_audio_intent_t;
+
+typedef struct {
+    uint16_t remote_cid;
+    int open_sent, open_ack, advertised, intent_requested;
+    adsp_audio_intent_t intents[QCOM8GEN3_ADSP_AUDIO_REMOTE_INTENTS];
+    uint32_t rx_received[QCOM8GEN3_ADSP_AUDIO_INTENT_COUNT];
+    uint32_t rx_remaining[QCOM8GEN3_ADSP_AUDIO_INTENT_COUNT];
+    uint8_t rx_msg[QCOM8GEN3_ADSP_AUDIO_INTENT_COUNT][QCOM8GEN3_ADSP_AUDIO_INTENT_SIZE];
+    uint8_t queue[QCOM8GEN3_ADSP_AUDIO_QUEUE_DEPTH][QCOM8GEN3_ADSP_AUDIO_INTENT_SIZE];
+    uint32_t queue_len[QCOM8GEN3_ADSP_AUDIO_QUEUE_DEPTH];
+    uint32_t queue_head, queue_count;
+    uint8_t tx[8u + QCOM8GEN3_ADSP_AUDIO_TX_MAX];
+} adsp_audio_state_t;
+
+static adsp_audio_state_t adsp_audio;
+
+static int adsp_audio_handle_rx_data(uint32_t tail, uint32_t avail, uint32_t iid);
+static void adsp_audio_send_local_open(void);
+static void adsp_audio_advertise(void);
+static void adsp_audio_rx_intents(uint32_t tail, uint32_t count);
+static void adsp_audio_rx_intent_done(uint32_t iid, int recycle);
 
 static int adsp_glink_handle_rx_data(uint32_t tail, uint32_t avail,
         uint16_t cid, uint32_t iid) {
@@ -870,7 +974,7 @@ static int adsp_glink_handle_rx_data(uint32_t tail, uint32_t avail,
             adsp_glink.rx_pending = 1;
         if (cid == adsp_glink.remote_cid && iid >= 1 &&
                 iid <= adsp_glink.local_iid_count)
-            (void)adsp_glink_tx_frame(14, adsp_glink.cid, iid, 0, 0);
+            (void)adsp_glink_tx_frame(14, adsp_glink.cid, adsp_glink.cid, iid, 0, 0);
     }
     return 1;
 }
@@ -894,12 +998,21 @@ static int adsp_glink_poll(void) {
              ((uint32_t)h[6] << 16) | ((uint32_t)h[7] << 24);
         handled++;
         if (cmd == 9 || cmd == 12) {
-            if (adsp_glink_handle_rx_data(tail, avail, p1, p2) < 0) break;
+            if (adsp_audio.remote_cid && p1 == adsp_audio.remote_cid) {
+                adsp_diag("qcom8gen3 adsp: data cmd=%u p1=%u p2=%u ac cid=%u\n",
+                        cmd, p1, p2, adsp_audio.remote_cid);
+                if (adsp_audio_handle_rx_data(tail, avail, p2) < 0) break;
+            } else {
+                if (adsp_audio.remote_cid)
+                    adsp_diag("qcom8gen3 adsp: data misroute cmd=%u p1=%u ac=%u\n",
+                            cmd, p1, adsp_audio.remote_cid);
+                if (adsp_glink_handle_rx_data(tail, avail, p1, p2) < 0) break;
+            }
             continue;
         }
         if (cmd == 0 || cmd == 1) {
             if (cmd == 0)
-                (void)adsp_glink_tx_frame(1, QCOM8GEN3_ADSP_GLINK_VERSION,
+                (void)adsp_glink_tx_frame(1, adsp_glink.cid, QCOM8GEN3_ADSP_GLINK_VERSION,
                         QCOM8GEN3_ADSP_GLINK_FEATURES, 0, 0);
             adsp_glink.version_ack = 1;
             if (adsp_glink.open_ack && !adsp_glink.remote_valid)
@@ -912,7 +1025,7 @@ static int adsp_glink_poll(void) {
             adsp_glink_ring_copy(adsp_glink.rx, adsp_glink_ring_add(tail, 8, adsp_glink.len),
                     name, name_len);
             name[name_len] = 0;
-            (void)adsp_glink_tx_frame(4, p1, 0, 0, 0);
+            (void)adsp_glink_tx_frame(4, adsp_glink.cid, p1, 0, 0, 0);
             frame += (name_len + 7u) & ~7u;
             if (strcmp(name, QCOM8GEN3_PMIC_GLINK_CHANNEL) == 0) {
                 adsp_glink.remote_cid = p1;
@@ -920,6 +1033,11 @@ static int adsp_glink_poll(void) {
                 adsp_glink.remote_iid = 0;
                 adsp_glink.open_ack = 0;
                 adsp_glink_send_local_open();
+            } else if (strcmp(name, QCOM8GEN3_ADSP_AUDIO_CHANNEL) == 0) {
+                adsp_audio.remote_cid = p1;
+                adsp_diag("qcom8gen3 adsp: adsp_apps open remote_cid=%u\n", p1);
+                if (!adsp_audio.open_sent)
+                    adsp_audio_send_local_open();
             }
         } else if (cmd == 4) {
             if (adsp_glink.open_sent && p1 == adsp_glink.cid) {
@@ -927,6 +1045,12 @@ static int adsp_glink_poll(void) {
                 adsp_glink_advertise_intent();
                 if (adsp_glink.version_ack && !adsp_glink.remote_valid)
                     adsp_glink_request_remote_intent(QCOM8GEN3_ADSP_GLINK_LOCAL_INTENT_SIZE);
+            }
+            if (adsp_audio.open_sent && p1 == QCOM8GEN3_ADSP_AUDIO_CID) {
+                adsp_audio.open_ack = 1;
+                adsp_diag("qcom8gen3 adsp: audio open_ack cid=%u\n", p1);
+                if (!adsp_audio.advertised)
+                    adsp_audio_advertise();
             }
         } else if (cmd == 5) {
             uint32_t count = p2;
@@ -951,6 +1075,11 @@ static int adsp_glink_poll(void) {
                     adsp_glink.remote_valid = 1;
                 }
             }
+            if (adsp_audio.remote_cid && p1 == adsp_audio.remote_cid && count) {
+                adsp_audio_rx_intents(tail, count);
+                adsp_diag_n(8, "qcom8gen3 adsp: intents cmd5 p1=%u n=%u ac=%u\n",
+                        p1, count, adsp_audio.remote_cid);
+            }
         } else if (cmd == 8) {
             /* RX_INTENT_ACK: nothing to track. */
         } else if (cmd == 6 || cmd == 14) {
@@ -961,13 +1090,23 @@ static int adsp_glink_poll(void) {
                     adsp_glink.remote_isize = 0;
                 }
             }
+            if (adsp_audio.remote_cid && p1 == adsp_audio.remote_cid) {
+                adsp_audio_rx_intent_done(p2, cmd == 6);
+                adsp_diag_n(8, "qcom8gen3 adsp: idone cmd=%u p1=%u iid=%u ac=%u\n",
+                        cmd, p1, p2, adsp_audio.remote_cid);
+            }
         } else if (cmd == 7) {
             if (p1 == adsp_glink.remote_cid && adsp_glink.local_iid) {
-                (void)adsp_glink_tx_frame(8, adsp_glink.cid, 1, 0, 0);
+                (void)adsp_glink_tx_frame(8, adsp_glink.cid, adsp_glink.cid, 1, 0, 0);
                 adsp_glink_advertise_intent();
             }
+            if (adsp_audio.remote_cid && p1 == adsp_audio.remote_cid) {
+                /* The advertised audio pool is fixed; deny larger requests. */
+                (void)adsp_glink_tx_frame(8, QCOM8GEN3_ADSP_AUDIO_CID,
+                        QCOM8GEN3_ADSP_AUDIO_CID, 0, 0, 0);
+            }
         } else if (cmd == 3) {
-            (void)adsp_glink_tx_frame(11, p1, 0, 0, 0);
+            (void)adsp_glink_tx_frame(11, adsp_glink.cid, p1, 0, 0, 0);
         } else {
             adsp_debug("qcom8gen3 adsp: glink rx unhandled cmd=%u p1=%u p2=%u\n",
                     cmd, p1, p2);
@@ -1010,7 +1149,7 @@ static int adsp_glink_init(void) {
     adsp_glink.desc[1] = 0;
     adsp_glink.desc[2] = 0;
     __asm__ volatile("dsb sy" ::: "memory");
-    (void)adsp_glink_tx_frame(0, QCOM8GEN3_ADSP_GLINK_VERSION, QCOM8GEN3_ADSP_GLINK_FEATURES, 0, 0);
+    (void)adsp_glink_tx_frame(0, adsp_glink.cid, QCOM8GEN3_ADSP_GLINK_VERSION, QCOM8GEN3_ADSP_GLINK_FEATURES, 0, 0);
     adsp_glink.version_sent = 1;
     return 0;
 }
@@ -1051,6 +1190,193 @@ static int adsp_glink_recv(uint8_t **buf, uint32_t *len) {
     adsp_glink.rx_pending = 0;
     adsp_glink.rx_len = 0;
     return 1;
+}
+
+/* ---- Audio GPR channel implementation (state declared above). ---- */
+static int adsp_glink_poll(void);
+
+static int adsp_audio_ready(void) {
+    return adsp_glink.ready && adsp_audio.open_ack &&
+            adsp_audio.remote_cid && adsp_audio.advertised;
+}
+
+static void adsp_audio_advertise(void) {
+    uint8_t data[QCOM8GEN3_ADSP_AUDIO_INTENT_COUNT * 8];
+    for (uint32_t i = 0; i < QCOM8GEN3_ADSP_AUDIO_INTENT_COUNT; i++) {
+        uint32_t size = QCOM8GEN3_ADSP_AUDIO_INTENT_SIZE, iid = i + 1;
+        data[i * 8 + 0] = (uint8_t)size; data[i * 8 + 1] = (uint8_t)(size >> 8);
+        data[i * 8 + 2] = (uint8_t)(size >> 16); data[i * 8 + 3] = (uint8_t)(size >> 24);
+        data[i * 8 + 4] = (uint8_t)iid; data[i * 8 + 5] = (uint8_t)(iid >> 8);
+        data[i * 8 + 6] = (uint8_t)(iid >> 16); data[i * 8 + 7] = (uint8_t)(iid >> 24);
+    }
+    if (adsp_glink_tx_frame(5, QCOM8GEN3_ADSP_AUDIO_CID, QCOM8GEN3_ADSP_AUDIO_CID,
+            QCOM8GEN3_ADSP_AUDIO_INTENT_COUNT, data, sizeof(data)) == 0)
+        adsp_audio.advertised = 1;
+}
+
+static void adsp_audio_send_local_open(void) {
+    static const char name[] = QCOM8GEN3_ADSP_AUDIO_CHANNEL;
+    adsp_audio.open_sent = 1;
+    (void)adsp_glink_tx_frame(2, QCOM8GEN3_ADSP_AUDIO_CID, QCOM8GEN3_ADSP_AUDIO_CID,
+            sizeof(name), name, sizeof(name));
+}
+
+/* Remote intent advertisement for the audio channel: keep a pool with busy
+ * tracking (gaokun gk_audio_glink_poll cmd 5), unlike battmgr's best-single. */
+static void adsp_audio_rx_intents(uint32_t tail, uint32_t count) {
+    /* A fresh advertisement may satisfy a pending larger request. */
+    adsp_audio.intent_requested = 0;
+    for (uint32_t k = 0; k < count; k++) {
+        uint8_t d[8];
+        uint32_t size, id;
+        unsigned j;
+        adsp_glink_ring_copy(adsp_glink.rx, adsp_glink_ring_add(tail,
+                8u + k * 8u, adsp_glink.len), d, sizeof(d));
+        size = (uint32_t)d[0] | ((uint32_t)d[1] << 8) |
+                ((uint32_t)d[2] << 16) | ((uint32_t)d[3] << 24);
+        id = (uint32_t)d[4] | ((uint32_t)d[5] << 8) |
+                ((uint32_t)d[6] << 16) | ((uint32_t)d[7] << 24);
+        if (!size) continue;
+        for (j = 0; j < QCOM8GEN3_ADSP_AUDIO_REMOTE_INTENTS; j++)
+            if (adsp_audio.intents[j].size && adsp_audio.intents[j].id == id) break;
+        if (j < QCOM8GEN3_ADSP_AUDIO_REMOTE_INTENTS) {
+            if (adsp_audio.intents[j].busy) continue;
+        } else {
+            unsigned smallest = QCOM8GEN3_ADSP_AUDIO_REMOTE_INTENTS;
+            for (j = 0; j < QCOM8GEN3_ADSP_AUDIO_REMOTE_INTENTS; j++)
+                if (!adsp_audio.intents[j].size) break;
+            if (j == QCOM8GEN3_ADSP_AUDIO_REMOTE_INTENTS) {
+                for (unsigned m = 0; m < QCOM8GEN3_ADSP_AUDIO_REMOTE_INTENTS; m++) {
+                    if (!adsp_audio.intents[m].busy &&
+                            adsp_audio.intents[m].size < size &&
+                            (smallest == QCOM8GEN3_ADSP_AUDIO_REMOTE_INTENTS ||
+                             adsp_audio.intents[m].size <
+                             adsp_audio.intents[smallest].size))
+                        smallest = m;
+                }
+                j = smallest;
+            }
+        }
+        if (j < QCOM8GEN3_ADSP_AUDIO_REMOTE_INTENTS) {
+            adsp_audio.intents[j].id = id;
+            adsp_audio.intents[j].size = size;
+            adsp_audio.intents[j].busy = 0;
+        }
+    }
+}
+
+static void adsp_audio_rx_intent_done(uint32_t iid, int recycle) {
+    for (unsigned j = 0; j < QCOM8GEN3_ADSP_AUDIO_REMOTE_INTENTS; j++) {
+        if (!adsp_audio.intents[j].size || adsp_audio.intents[j].id != iid)
+            continue;
+        if (recycle) adsp_audio.intents[j].size = 0;
+        adsp_audio.intents[j].busy = 0;
+        break;
+    }
+}
+
+/* Data frame (cmd 9/12) addressed to an audio local intent: reassemble into
+ * the per-intent buffer, queue the complete bare GPR packet, ack with cmd 14
+ * (the intent stays advertised, features bit 0). */
+static int adsp_audio_handle_rx_data(uint32_t tail, uint32_t avail, uint32_t iid) {
+    uint8_t h[8];
+    uint32_t chunk, left, frame;
+    if (avail < 16) return 0;
+    if (!iid || iid > QCOM8GEN3_ADSP_AUDIO_INTENT_COUNT) {
+        adsp_diag("qcom8gen3 adsp: arx bad iid=%u\n", iid);
+        return -1;
+    }
+    adsp_glink_ring_copy(adsp_glink.rx, adsp_glink_ring_add(tail, 8, adsp_glink.len),
+            h, sizeof(h));
+    chunk = (uint32_t)h[0] | ((uint32_t)h[1] << 8) |
+            ((uint32_t)h[2] << 16) | ((uint32_t)h[3] << 24);
+    left = (uint32_t)h[4] | ((uint32_t)h[5] << 8) |
+            ((uint32_t)h[6] << 16) | ((uint32_t)h[7] << 24);
+    frame = (16u + chunk + 7u) & ~7u;
+    if (avail < frame) return 0;
+    {
+        unsigned i = iid - 1;
+        uint32_t received = adsp_audio.rx_received[i];
+        if (chunk > QCOM8GEN3_ADSP_AUDIO_INTENT_SIZE - received ||
+                left > QCOM8GEN3_ADSP_AUDIO_INTENT_SIZE - received - chunk) {
+            adsp_diag("qcom8gen3 adsp: arx ovf iid=%u chunk=%u left=%u recv=%u\n",
+                    iid, chunk, left, received);
+            return -1;
+        }
+        adsp_glink_ring_copy(adsp_glink.rx, adsp_glink_ring_add(tail, 16, adsp_glink.len),
+                adsp_audio.rx_msg[i] + received, chunk);
+        adsp_audio.rx_received[i] = received + chunk;
+        adsp_audio.rx_remaining[i] = left;
+        if (left == 0) {
+            uint32_t total = adsp_audio.rx_received[i];
+            if (adsp_audio.queue_count < QCOM8GEN3_ADSP_AUDIO_QUEUE_DEPTH) {
+                uint32_t slot = (adsp_audio.queue_head + adsp_audio.queue_count) %
+                        QCOM8GEN3_ADSP_AUDIO_QUEUE_DEPTH;
+                memcpy(adsp_audio.queue[slot], adsp_audio.rx_msg[i], total);
+                adsp_audio.queue_len[slot] = total;
+                adsp_audio.queue_count++;
+                adsp_diag("qcom8gen3 adsp: arx queued iid=%u len=%u h=%02x%02x%02x%02x op=%02x%02x%02x%02x\n",
+                        iid, total,
+                        adsp_audio.rx_msg[i][0], adsp_audio.rx_msg[i][1],
+                        adsp_audio.rx_msg[i][2], adsp_audio.rx_msg[i][3],
+                        total > 20 ? adsp_audio.rx_msg[i][20] : 0,
+                        total > 21 ? adsp_audio.rx_msg[i][21] : 0,
+                        total > 22 ? adsp_audio.rx_msg[i][22] : 0,
+                        total > 23 ? adsp_audio.rx_msg[i][23] : 0);
+            }
+            adsp_audio.rx_received[i] = 0;
+            adsp_audio.rx_remaining[i] = 0;
+            (void)adsp_glink_tx_frame(14, QCOM8GEN3_ADSP_AUDIO_CID,
+                    QCOM8GEN3_ADSP_AUDIO_CID, iid, 0, 0);
+        }
+    }
+    adsp_glink_rx_advance(adsp_glink_ring_add(tail, frame, adsp_glink.len));
+    return 1;
+}
+
+/* Send one bare GPR packet.  The stock qcadsp8280.mbn packet router on the
+ * "adsp_apps" GLINK channel takes the raw GPR packet with NO rpmsg header
+ * (upstream qcom_glink_native.c hands intent->data straight to ept.cb); the
+ * 8-byte (len,0) prefix used by the Huawei-firmware reference driver makes
+ * the router parse len as the GPR header word and silently drop the packet.
+ * Returns 0 sent, 1 no intent yet (backpressure), -1 error. */
+static int adsp_audio_send(const uint8_t *data, uint32_t size) {
+    uint8_t *packet = adsp_audio.tx;
+    if (!adsp_audio_ready() || !size ||
+            size > QCOM8GEN3_ADSP_AUDIO_TX_MAX)
+        return -1;
+    for (unsigned j = 0; j < QCOM8GEN3_ADSP_AUDIO_REMOTE_INTENTS; j++) {
+        adsp_audio_intent_t *r = &adsp_audio.intents[j];
+        if (!r->size || r->busy || r->size < size)
+            continue;
+        memcpy(packet, data, size);
+        if (adsp_glink_tx_data_frame(9, QCOM8GEN3_ADSP_AUDIO_CID, r->id,
+                packet, size, 0) != 0)
+            return -1;
+        r->busy = 1;
+        adsp_diag_n(4, "qcom8gen3 adsp: asent iid=%u len=%u\n", r->id, size);
+        return 0;
+    }
+    if (!adsp_audio.intent_requested) {
+        (void)adsp_glink_tx_frame(7, QCOM8GEN3_ADSP_AUDIO_CID,
+                QCOM8GEN3_ADSP_AUDIO_CID, size, 0, 0);
+        adsp_audio.intent_requested = 1;
+    }
+    return 1;
+}
+
+/* Lazily open the audio channel.  NEVER wait here: SYS_PLATFORM_CTL runs
+ * under kernel_lock, and the soundd feeder retries SEND every ~1ms, so an
+ * in-kernel delay loop would starve every other core's syscall and wedge the
+ * whole system.  Returns 0 ready, 1 pending (caller reports RETRY), -1 error.
+ * The handshake advances via adsp_glink_poll on AUDIO_RECV drains. */
+static int adsp_audio_open(void) {
+    if (!booted || !adsp_glink.ready)
+        return -1;
+    if (!adsp_audio.open_sent)
+        adsp_audio_send_local_open();
+    (void)adsp_glink_poll();
+    return adsp_audio_ready() ? 0 : 1;
 }
 
 /* ---- PMIC GLINK battmgr (bare PMIC GLINK messages over glink). ---- */
@@ -1400,6 +1726,7 @@ uint64_t platform_control_adsp(uint64_t op, uint64_t arg, uint64_t size) {
         }
 #if QCOM8GEN3_ADSP_TRANSPORT
         memset(&adsp_glink, 0, sizeof(adsp_glink));
+        memset(&adsp_audio, 0, sizeof(adsp_audio));
         (void)adsp_power_release();
 #endif
         booted = 0;
@@ -1471,6 +1798,92 @@ uint64_t platform_control_adsp(uint64_t op, uint64_t arg, uint64_t size) {
             return QCOM8GEN3_ADSP_PAS_INVALID;
         }
 #else
+        return QCOM8GEN3_ADSP_PAS_UNSUPPORTED;
+#endif
+    }
+
+    if(op == QCOM8GEN3_ADSP_AUDIO_QUERY) {
+        if(arg || size) return QCOM8GEN3_ADSP_PAS_INVALID;
+        if(!booted) return QCOM8GEN3_ADSP_PAS_UNSUPPORTED;
+#if QCOM8GEN3_ADSP_TRANSPORT
+        return QCOM8GEN3_ADSP_AUDIO_ABI;
+#else
+        return QCOM8GEN3_ADSP_PAS_UNSUPPORTED;
+#endif
+    }
+
+    if(op == QCOM8GEN3_ADSP_AUDIO_STATUS) {
+        uint64_t state = 0;
+        if(arg || size) return QCOM8GEN3_ADSP_PAS_INVALID;
+#if QCOM8GEN3_ADSP_TRANSPORT
+        if(adsp_audio.remote_cid) state |= QCOM8GEN3_ADSP_AUDIO_STATE_OPEN;
+        if(adsp_audio_ready()) state |= QCOM8GEN3_ADSP_AUDIO_STATE_READY;
+#endif
+        return state;
+    }
+
+    if(op == QCOM8GEN3_ADSP_AUDIO_SEND) {
+#if QCOM8GEN3_ADSP_TRANSPORT
+        const uint8_t *data;
+        int rc;
+        if(!size || size > QCOM8GEN3_ADSP_AUDIO_TX_MAX)
+            return QCOM8GEN3_ADSP_PAS_INVALID;
+        if(!owned_dma(arg, size, QCOM8GEN3_ADSP_AUDIO_TX_MAX, 0))
+            return QCOM8GEN3_ADSP_PAS_INVALID;
+        data = (const uint8_t *)dma_v_addr(arg);
+        if(data == 0) return QCOM8GEN3_ADSP_PAS_INVALID;
+        if(!adsp_audio_ready()) {
+            int orc = adsp_audio_open();
+            if(orc < 0) return QCOM8GEN3_ADSP_PAS_FAILED;
+            if(orc > 0) return QCOM8GEN3_ADSP_AUDIO_RETRY;
+        }
+        rc = adsp_audio_send(data, (uint32_t)size);
+        if(rc == 0) return 0;
+        if(rc == 1) return QCOM8GEN3_ADSP_AUDIO_RETRY;
+        return QCOM8GEN3_ADSP_PAS_FAILED;
+#else
+        (void)arg; (void)size;
+        return QCOM8GEN3_ADSP_PAS_UNSUPPORTED;
+#endif
+    }
+
+    if(op == QCOM8GEN3_ADSP_AUDIO_DIAG) {
+#if QCOM8GEN3_ADSP_TRANSPORT
+        uint8_t *dst;
+        if(!size || size > 4096)
+            return QCOM8GEN3_ADSP_PAS_INVALID;
+        if(!owned_dma(arg, size, 4096, 0))
+            return QCOM8GEN3_ADSP_PAS_INVALID;
+        dst = (uint8_t *)dma_v_addr(arg);
+        if(dst == 0) return QCOM8GEN3_ADSP_PAS_INVALID;
+        return adsp_diag_drain(dst, (uint32_t)size);
+#else
+        (void)arg; (void)size;
+        return QCOM8GEN3_ADSP_PAS_UNSUPPORTED;
+#endif
+    }
+
+    if(op == QCOM8GEN3_ADSP_AUDIO_RECV) {
+#if QCOM8GEN3_ADSP_TRANSPORT
+        uint8_t *dst;
+        uint32_t len;
+        if(!size || size > QCOM8GEN3_ADSP_AUDIO_INTENT_SIZE)
+            return QCOM8GEN3_ADSP_PAS_INVALID;
+        if(!owned_dma(arg, size, QCOM8GEN3_ADSP_AUDIO_INTENT_SIZE, 0))
+            return QCOM8GEN3_ADSP_PAS_INVALID;
+        dst = (uint8_t *)dma_v_addr(arg);
+        if(dst == 0) return QCOM8GEN3_ADSP_PAS_INVALID;
+        (void)adsp_glink_poll();
+        if(!adsp_audio.queue_count) return 0;
+        len = adsp_audio.queue_len[adsp_audio.queue_head];
+        if(len > size) return QCOM8GEN3_ADSP_PAS_INVALID;
+        memcpy(dst, adsp_audio.queue[adsp_audio.queue_head], len);
+        adsp_audio.queue_head = (adsp_audio.queue_head + 1) %
+                QCOM8GEN3_ADSP_AUDIO_QUEUE_DEPTH;
+        adsp_audio.queue_count--;
+        return len;
+#else
+        (void)arg; (void)size;
         return QCOM8GEN3_ADSP_PAS_UNSUPPORTED;
 #endif
     }
