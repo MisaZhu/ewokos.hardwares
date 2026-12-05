@@ -1083,18 +1083,36 @@ static int adsp_battmgr_transact(const uint8_t *req, uint32_t req_len,
     return -1;
 }
 
-/* last_full_capacity (mWh) from BAT_INFO; essentially static, queried once. */
+/* last_full_capacity from BAT_INFO; essentially static, queried once. */
 static uint32_t adsp_battmgr_last_full;
 
-/* Read the real state of charge from the ADSP battery manager, mirroring
- * qcom_battmgr_sc8280xp_callback(): BAT_INFO gives last_full_capacity, then
- * BAT_STATUS gives the live capacity, and percent = 100 * capacity / full.
- * Returns 0 on success, -1 on transport failure. */
-static int adsp_battmgr_query_battery(uint32_t *percent, int *charging,
-        int *present) {
+/* BAT_INFO power_unit: 0 = mWh, 1 = mAh.  Carried alongside the capacities
+ * because the unit of BAT_STATUS capacity follows it - upstream gates the
+ * ENERGY_* properties on mWh and the CHARGE_* ones on mAh. */
+static uint32_t adsp_battmgr_power_unit;
+
+/* Last BAT_STATUS response.  The capacity door refreshes this on every call,
+ * so the telemetry door can hand out rate / voltage / temperature without a
+ * second round trip.  That is deliberate: a sleep-time logger that forced its
+ * own transaction would add ADSP wake-ups and perturb the very drain it is
+ * measuring, whereas a cached read costs nothing because the capacity door
+ * already transacts on the same 10 s tick. */
+static struct {
+    uint32_t capacity;
+    uint32_t rate;        /* POWER in mW (upstream maps it to power_now) */
+    uint32_t voltage;     /* mV */
+    uint32_t temperature; /* 0.01 degC */
+    uint32_t state;
+    uint32_t source;
+    int valid;
+} adsp_battmgr_status;
+
+/* One BAT_INFO (only the first time) plus one BAT_STATUS round trip, filling
+ * the cache above.  Returns 0 on success, -1 on transport failure. */
+static int adsp_battmgr_refresh_status(void) {
     uint8_t req[QCOM8GEN3_BATTMGR_UPDATE_REQ_SIZE];
     uint8_t *rx;
-    uint32_t rx_len, cap_mwh, state, source, design;
+    uint32_t rx_len, design = 0;
     size_t req_len;
 
     if (!booted || !adsp_glink.ready || !adsp_glink.open_ack)
@@ -1105,9 +1123,8 @@ static int adsp_battmgr_query_battery(uint32_t *percent, int *charging,
         if (adsp_battmgr_transact(req, (uint32_t)req_len,
                     QCOM8GEN3_BATTMGR_BAT_INFO, &rx, &rx_len) != 0)
             return -1;
-        design = 0;
         if (qcom8gen3_battmgr_parse_info(rx, rx_len, &adsp_battmgr_last_full,
-                    &design) != 0)
+                    &design, &adsp_battmgr_power_unit) != 0)
             return -1;
         if (adsp_battmgr_last_full == 0)
             adsp_battmgr_last_full = design;
@@ -1119,18 +1136,33 @@ static int adsp_battmgr_query_battery(uint32_t *percent, int *charging,
     if (adsp_battmgr_transact(req, (uint32_t)req_len,
                 QCOM8GEN3_BATTMGR_BAT_STATUS, &rx, &rx_len) != 0)
         return -1;
-    cap_mwh = state = source = 0;
-    if (qcom8gen3_battmgr_parse_status(rx, rx_len, &cap_mwh, &state, &source,
-                NULL) != 0)
+    if (qcom8gen3_battmgr_parse_status(rx, rx_len,
+                &adsp_battmgr_status.capacity, &adsp_battmgr_status.state,
+                &adsp_battmgr_status.source, &adsp_battmgr_status.voltage,
+                &adsp_battmgr_status.rate,
+                &adsp_battmgr_status.temperature) != 0)
+        return -1;
+    adsp_battmgr_status.valid = 1;
+    return 0;
+}
+
+/* Read the real state of charge from the ADSP battery manager, mirroring
+ * qcom_battmgr_sc8280xp_callback(): BAT_INFO gives last_full_capacity, then
+ * BAT_STATUS gives the live capacity, and percent = 100 * capacity / full.
+ * Returns 0 on success, -1 on transport failure. */
+static int adsp_battmgr_query_battery(uint32_t *percent, int *charging,
+        int *present) {
+    if (adsp_battmgr_refresh_status() != 0)
         return -1;
 
-    *percent = (uint32_t)((100ull * cap_mwh) / adsp_battmgr_last_full);
+    *percent = (uint32_t)((100ull * adsp_battmgr_status.capacity) /
+            adsp_battmgr_last_full);
     if (*percent > 100)
         *percent = 100;
     /* qcom_battmgr_sc8280xp_callback() tests the discharging bit first:
      * it wins over the charging bit when the firmware sets both. */
-    *charging = !(state & QCOM8GEN3_BATT_STATE_DISCHARGING) &&
-            (state & QCOM8GEN3_BATT_STATE_CHARGING) != 0;
+    *charging = !(adsp_battmgr_status.state & QCOM8GEN3_BATT_STATE_DISCHARGING) &&
+            (adsp_battmgr_status.state & QCOM8GEN3_BATT_STATE_CHARGING) != 0;
     *present = 1;
     return 0;
 }
@@ -1396,6 +1428,48 @@ uint64_t platform_control_adsp(uint64_t op, uint64_t arg, uint64_t size) {
         return (percent & QCOM8GEN3_ADSP_BATT_CAP_MASK) |
                 (charging ? QCOM8GEN3_ADSP_BATT_CHARGING : 0) |
                 (present ? QCOM8GEN3_ADSP_BATT_PRESENT : 0);
+#else
+        return QCOM8GEN3_ADSP_PAS_UNSUPPORTED;
+#endif
+    }
+
+    /* Read-only telemetry: the BAT_STATUS / BAT_INFO fields the capacity door
+     * computes away.  arg is a selector, size is a refresh flag (0 = serve the
+     * cache the capacity door already refreshed, 1 = force a fresh round trip).
+     * No write path and no caller-supplied address, same narrow model as the
+     * doors above.
+     *
+     * Callers detect errors by casting the result to int64_t and testing < 0.
+     * That is safe because the one signed field (rate) is packed into the LOW
+     * half and every high-half field is unsigned and far below 2^31 in its
+     * real unit, so bit 63 is never set by a legitimate value. */
+    if(op == QCOM8GEN3_ADSP_BATTMGR_TELEMETRY) {
+#if QCOM8GEN3_ADSP_TRANSPORT
+        if(arg > QCOM8GEN3_ADSP_BATT_TELEM_MAX) return QCOM8GEN3_ADSP_PAS_INVALID;
+        if(size > QCOM8GEN3_ADSP_BATT_TELEM_REFRESH) return QCOM8GEN3_ADSP_PAS_INVALID;
+        if(!booted) return QCOM8GEN3_ADSP_PAS_UNSUPPORTED;
+        if(size || !adsp_battmgr_status.valid) {
+            if(adsp_battmgr_refresh_status() != 0)
+                return QCOM8GEN3_ADSP_PAS_FAILED;
+        }
+        switch(arg) {
+        case QCOM8GEN3_ADSP_BATT_TELEM_POWER:
+            /* voltage high, rate low - see qcom8gen3_adsp_pas.h: rate is
+             * signed and must not be able to set bit 63. */
+            return ((uint64_t)adsp_battmgr_status.voltage << 32) |
+                    (uint64_t)adsp_battmgr_status.rate;
+        case QCOM8GEN3_ADSP_BATT_TELEM_CAPACITY:
+            return ((uint64_t)adsp_battmgr_status.capacity << 32) |
+                    (uint64_t)adsp_battmgr_last_full;
+        case QCOM8GEN3_ADSP_BATT_TELEM_THERMAL:
+            return ((uint64_t)adsp_battmgr_status.temperature << 32) |
+                    (uint64_t)adsp_battmgr_power_unit;
+        case QCOM8GEN3_ADSP_BATT_TELEM_STATE:
+            return ((uint64_t)adsp_battmgr_status.state << 32) |
+                    (uint64_t)adsp_battmgr_status.source;
+        default:
+            return QCOM8GEN3_ADSP_PAS_INVALID;
+        }
 #else
         return QCOM8GEN3_ADSP_PAS_UNSUPPORTED;
 #endif

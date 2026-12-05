@@ -36,6 +36,38 @@
 #define QCOM8GEN3_ADSP_BATT_CHARGING    (1u << 8)
 #define QCOM8GEN3_ADSP_BATT_PRESENT     (1u << 9)
 
+/* Read-only battery telemetry: the BAT_STATUS / BAT_INFO fields the capacity
+ * door computes away.  Strictly a read of what the ADSP firmware already
+ * reports - no write path, no caller-supplied address, same narrow model as
+ * the doors above.
+ *
+ * arg selects one packed pair of raw 32-bit fields (high 32 | low 32):
+ *   POWER     battery_voltage | rate    voltage mV unsigned; rate is POWER in
+ *                                      mW (upstream maps it to power_now, not
+ *                                      a current) and is SIGNED
+ *   CAPACITY  capacity | last_full      unit follows power_unit (0 mWh, 1 mAh)
+ *   THERMAL   temperature | power_unit  temperature is 0.01 degC
+ *   STATE     battery_state | charging_source
+ *
+ * rate is the only signed field and is deliberately packed into the LOW half:
+ * callers detect errors by casting the result to int64_t and testing < 0, so
+ * a negative rate in the high half would be indistinguishable from an error
+ * code.  With it low, and every other field unsigned and far below 2^31 in its
+ * real unit, bit 63 is never set by a legitimate value.
+ *
+ * size is a refresh flag, not a length: 1 forces a fresh BAT_STATUS round
+ * trip, 0 reads the cache that the capacity door refreshes on its own call.
+ * That split is what lets a sleep-time logger sample for free - the capacity
+ * door already transacts on the same 10 s tick, so a cached read adds no
+ * ADSP traffic and does not perturb the drain it is measuring. */
+#define QCOM8GEN3_ADSP_BATTMGR_TELEMETRY (QCOM8GEN3_ADSP_ABI_BASE + 0x12u) /* sel, refresh */
+#define QCOM8GEN3_ADSP_BATT_TELEM_POWER     0u
+#define QCOM8GEN3_ADSP_BATT_TELEM_CAPACITY  1u
+#define QCOM8GEN3_ADSP_BATT_TELEM_THERMAL   2u
+#define QCOM8GEN3_ADSP_BATT_TELEM_STATE     3u
+#define QCOM8GEN3_ADSP_BATT_TELEM_MAX       3u
+#define QCOM8GEN3_ADSP_BATT_TELEM_REFRESH   1u  /* size: force a BAT_STATUS round trip */
+
 #define QCOM8GEN3_ADSP_PAS_BUSY        (-1201)
 #define QCOM8GEN3_ADSP_PAS_UNSUPPORTED (-1202)
 #define QCOM8GEN3_ADSP_PAS_INVALID     (-1203)
