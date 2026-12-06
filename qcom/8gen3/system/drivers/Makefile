@@ -1,4 +1,4 @@
-BASIC_DIRS = pcied uartd net sdprobe fand sdupdate espwrite nvprobe wlan powerd
+BASIC_DIRS = pcied uartd net sdprobe fand sdupdate espwrite nvprobe wlan powerd soundd
 
 basic: $(BASIC_DIRS)
 

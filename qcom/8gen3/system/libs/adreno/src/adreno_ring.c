@@ -151,7 +151,7 @@ static int g_gpu_profile_enabled;
 typedef struct {
 	uint64_t jobs, errors, lock_ns, stage_ns, wait_ns, check_ns, max_wait_ns;
 	uint64_t spins, parks, short_parks, spin_failures;
-	uint64_t gpu_jobs, gpu_ticks, cp_cycles;
+	uint64_t gpu_jobs, gpu_ticks, cp_cycles, max_gpu_ticks;
 } submit_stats_t;
 static submit_stats_t g_stats;
 
@@ -202,7 +202,7 @@ int adreno_ring_cmd(int argc, char **argv, char *buf, uint32_t len) {
 		snprintf(buf, len, "submit adaptive=%d profile=%d geom=%d bin=%d chain=%d queue=%d busy=%u clbusy=%u n=%llu err=%llu "
 		         "avg_us lock=%llu stage=%llu wait=%llu check=%llu max_wait=%llu "
 		         "spins=%llu parks=%llu short=%llu spin_fail=%llu "
-		         "gpu=%d gpu_n=%llu gpu_ns=%llu cp_khz=%llu",
+		         "gpu=%d gpu_n=%llu gpu_ns=%llu max_gpu_ns=%llu cp_khz=%llu",
 		         g_wait_adaptive, g_profile_enabled, adreno_3d_geom_batch(-1),
 		         adreno_3d_geom_bin(-1), adreno_3d_cl_chain(-1), g_queue,
 		         (unsigned)__atomic_load_n(&g_wait_busy, __ATOMIC_RELAXED),
@@ -219,6 +219,7 @@ int adreno_ring_cmd(int argc, char **argv, char *buf, uint32_t len) {
 		         g_gpu_profile_enabled, (unsigned long long)g_stats.gpu_jobs,
 		         (unsigned long long)(g_stats.gpu_jobs ?
 		             g_stats.gpu_ticks * 10000u / 192u / g_stats.gpu_jobs : 0),
+		         (unsigned long long)(g_stats.max_gpu_ticks * 10000u / 192u),
 		         (unsigned long long)(g_stats.gpu_ticks ?
 		             g_stats.cp_cycles * 19200u / g_stats.gpu_ticks : 0));
 	}
@@ -851,6 +852,11 @@ static int ring_submit(adreno_dev_t *d, const uint32_t *cmds, uint32_t dwords,
 			g_stats.gpu_jobs++;
 			g_stats.gpu_ticks += ticks;
 			g_stats.cp_cycles += cycles;
+			if (ticks > g_stats.max_gpu_ticks)
+				g_stats.max_gpu_ticks = ticks;
+			if (trace)
+				slog("adreno_trace: gpu fence=%u ns=%llu\n",
+				     fence, (unsigned long long)(ticks * 10000u / 192u));
 		}
 	}
 	if (trace)

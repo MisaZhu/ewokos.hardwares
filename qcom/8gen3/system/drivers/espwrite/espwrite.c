@@ -75,6 +75,7 @@ static uint32_t _esp_start = 0;
 static uint32_t _esp_sectors = 0;
 static int _usb_pid = -1;
 static int _nvme_pid = -1;
+static int _nvme_force_pid = -1;
 /* -p <n>: use GPT partition n (1-based, any type) instead of the first
  * partition typed as ESP.  Needed where the loader payload lives on a
  * separate FAT32 BOOT partition (e.g. tw220: p1 ESP, p2 BOOT with /q8b/). */
@@ -147,14 +148,18 @@ static int nvme_attach(void) {
     fsinfo_t info;
     proto_t in, out;
     int ret = -1;
+    int probe_pid = _nvme_force_pid;
 
-    if (vfs_get_by_name("/", &info) != 0 || info.mount_pid < 0) {
-        printf("espwrite: rootfs daemon not found\n");
-        return -1;
+    if (probe_pid < 0) {
+        if (vfs_get_by_name("/", &info) != 0 || info.mount_pid < 0) {
+            printf("espwrite: rootfs daemon not found\n");
+            return -1;
+        }
+        probe_pid = info.mount_pid;
     }
     PF->init(&in);
     PF->init(&out);
-    if (dev_cntl_by_pid(info.mount_pid, SDFSD_CMD_BLK_INFO, &in, &out) == 0) {
+    if (dev_cntl_by_pid(probe_pid, SDFSD_CMD_BLK_INFO, &in, &out) == 0) {
         int32_t lba_size = proto_read_int(&out);
         int64_t lbas = proto_read_int64(&out);
         int64_t pstart = proto_read_int64(&out);
@@ -162,7 +167,7 @@ static int nvme_attach(void) {
         if (lba_size == SECTOR_SIZE && lbas > 0) {
             printf("espwrite: nvme disk lbas=%lld rootfs lba=%lld..%lld\n",
                     (long long)lbas, (long long)pstart, (long long)pend);
-            _nvme_pid = info.mount_pid;
+            _nvme_pid = probe_pid;
             ret = 0;
         } else {
             printf("espwrite: nvme lba_size %d unsupported\n", lba_size);
@@ -568,6 +573,15 @@ int main(int argc, char** argv) {
             return 1;
         argc -= 1;
         argv += 1;
+    } else if (argc >= 3 && strcmp(argv[1], "-N") == 0) {
+        /* Force the NVMe owner pid: a bootfs "/" mount can shadow the real
+         * rootfs daemon in vfs_get_by_name, so -n would probe the wrong
+         * sdfsd.  -N <pid> targets the controller owner directly. */
+        _nvme_force_pid = atoi(argv[2]);
+        if (nvme_attach() != 0)
+            return 1;
+        argc -= 2;
+        argv += 2;
     }
     if (argc >= 3 && strcmp(argv[1], "-p") == 0) {
         _part_index = (uint32_t)atoi(argv[2]);

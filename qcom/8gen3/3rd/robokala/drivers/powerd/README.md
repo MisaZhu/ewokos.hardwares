@@ -38,7 +38,7 @@ the tick and the polled wake sources while the screen is dark.
 Sleep parks each subsystem best-effort, in order: `/dev/x` (compositor
 pause), `/dev/disp0` (DSI sleep-in), `/dev/g2d` (GPU), `/dev/wl0` (Wi-Fi
 STA power-save, link kept), `/dev/touch0` (rails off), `/` (NVMe disk
-into its sleep power state), and LAST the
+into its sleep power state), the CPU frequency floor, and LAST the
 kernel secondary-core gate — it opens once the fan-out has gone quiet.
 
 - **Disk**: the NVMe driver keeps APST off, so the disk sits in PS0 and
@@ -47,6 +47,19 @@ kernel secondary-core gate — it opens once the fan-out has gone quiet.
   round-trip budget; `wake`, or the first disk access while asleep,
   returns it to PS0, where it stays until the next `sleep`.
   `dev.cmd / apst` shows the policy and whether the disk is asleep.
+  One access would otherwise strand the disk in PS0 for the rest of a long
+  sleep (its sleep state is PS4 at 3 mW), so powerd re-issues the `sleep`
+  leg on every 10 s sleep tick.  That costs nothing while the disk is
+  quiet: the `apst` report is a pure in-memory format, so the query cannot
+  wake the disk, and `nvme_sleep()` returns early when it is already
+  asleep, so no admin command is issued.  A re-sleep is logged once per
+  awake episode (`disk was awake while asleep, re-commanded sleep`) - an
+  ssh probe always wakes the disk again, so that line is the only proof it
+  happened.  The 10 s period is unconditional: `power_set_sleep` resets the
+  tick counter on BOTH transitions, because the asleep cadence advances it
+  by 4 and wraps at 200, so its residue mod 4 is invariant and an
+  unnormalized residue would never reach the sampling tick again (that also
+  silently froze the sleep-time battery sample, not just this leg).
 
 - **CPU**: on by default.  While the board is asleep, cores 1..7 power
   down via PSCI CPU_SUSPEND (core-level state `0x40000004`, the one
@@ -66,6 +79,23 @@ kernel secondary-core gate — it opens once the fan-out has gone quiet.
   - On wake the gate closes first (the kernel IPIs every secondary), a
     wake leg that hits the 10 s IPC timeout is re-kicked and retried once,
     and a core still down after the fan-out is re-kicked.
+- **CPU frequency** (`power_cpufreq.c`): the CPU clocks belong to the
+  EPSS block (Linux's `qcom,cpufreq-epss`, domains at `0x18591000` for
+  cores 0..3 and `0x18592000` for cores 4..7).  UEFI leaves them at
+  1440 MHz / 740 mV and 1747 MHz / 720 mV.  Awake, powerd votes the
+  highest LUT row that does not exceed the requested rate - 2000 MHz on
+  cores 0..3, 2300 MHz on cores 4..7 - which lands 1996.8 MHz / 876 mV
+  (row 16) and 2284.8 MHz / 840 mV (row 13); a row is `L * 19.2 MHz`, so
+  no exact row exists for either target.  Sleep votes LUT row 0 on both
+  domains (300 MHz / 592 mV and 825.6 MHz / 576 mV) before the core gate
+  opens; wake votes the awake rows back right after the gate closes,
+  before any wake leg runs.  Row 0 is what core 0 - which never powers
+  down - idles at for the whole sleep.  A vote is one MMIO store; the
+  hardware sequences PLL and rail itself (no SPMI access).  The awake vote
+  is a fixed pin: nothing in EwokOS scales it down.  `status` shows the
+  live `cpufreq=<dom0>/<dom1>MHz` read back from the hardware, and
+  `--cpufreq` dumps both LUTs (frequency rows, paired voltage rows, the
+  per-core votes and the live state) read-only.
 - **GPU**: `sleep` to `/dev/g2d` quiesces the CP ring, drops the DCVS
   vote to the lowest perf level over the GMU HFI channel (the firmware
   lowers its DDR/LLC/GFX RPMh votes to match) and enables inter-frame
@@ -218,7 +248,7 @@ PMIC the battery protocol reports [0,0,0], which hides the widget.
 ## Commands and bring-up verification
 
 ```
-dev.cmd /dev/power0 status    # battery line + key= lid= sleeping= cpu_resumed=
+dev.cmd /dev/power0 status    # battery line + key= lid= sleeping= cpu_resumed= cpufreq=
 dev.cmd /dev/power0 help
 dev.cmd /dev/power0 reboot    # root only: PSCI SYSTEM_RESET
 dev.cmd /dev/power0 shutdown  # root only: PSCI SYSTEM_OFF
@@ -228,6 +258,9 @@ dev.cmd /dev/power0 sleep     # root only: manual full sleep cycle (key/lid path
 dev.cmd /dev/power0 wake      # root only: manual full wake cycle
 dev.cmd /dev/power0 gpusleep  # root only: GPU-only hint (no display/CPU fan-out)
 dev.cmd /dev/power0 gpuwake   # root only: GPU-only wake + selftest
+dev.cmd /dev/power0 telemetry # raw ADSP battmgr BAT_STATUS/BAT_INFO fields (fresh read)
+dev.cmd /dev/power0 battlog on  # root only: one telemetry line per 10 s sleep window
+dev.cmd /dev/power0 battlog off # root only: stop logging (the default)
 /drivers/robokala/powerd --dump     # SPMI map summary (read-only)
 /drivers/robokala/powerd --probe    # + observer-read sweep
 /drivers/robokala/powerd --sample   # + one live battery sample
@@ -235,6 +268,7 @@ dev.cmd /dev/power0 gpuwake   # root only: GPU-only wake + selftest
 /drivers/robokala/powerd --read <apid> <reg> <len> ...
 /drivers/robokala/powerd --key 20   # live PON monitor (read-only)
 /drivers/robokala/powerd --lid 20   # live hall monitor (TLMM only)
+/drivers/robokala/powerd --cpufreq  # EPSS LUT / votes / live frequency (read-only)
 ```
 
 `--key` prints the PON candidates, the selected key (apid/sid/subtype)

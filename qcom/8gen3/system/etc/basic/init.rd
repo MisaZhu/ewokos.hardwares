@@ -3,6 +3,10 @@
 @/bin/ipcserv /drivers/8gen3/pcied         /dev/pcie0
 # Minimal power daemon: root-gated PSCI shutdown/reboot on /dev/power0.
 @/bin/ipcserv /drivers/8gen3/powerd        /dev/power0
+# adspas must finish PAS_BOOT before soundd's feeder starts (concurrent
+# GLINK handshake + 1ms door polling wedges the box; see xwin/init.rd).
+@/bin/adspas
+@/bin/ipcserv /drivers/8gen3/soundd        /dev/sound0
 #@/bin/ipcserv /drivers/8gen3/fand          /dev/fan
 @/bin/ipcserv /drivers/timerd
 @/bin/ipcserv /drivers/piped           /dev/pipe0

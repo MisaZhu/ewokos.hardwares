@@ -75,16 +75,22 @@ static inline size_t qcom8gen3_battmgr_build_update_req(uint8_t *pkt,
 }
 
 /* Parse a BAT_INFO response.  info layout after the 12-byte hdr:
- *   power_unit@12, design_capacity@16, last_full_capacity@20 (mWh).
- * Returns 0 and fills the capacities on a matching response, -1 otherwise. */
+ *   power_unit@12 (0 = mWh, 1 = mAh), design_capacity@16,
+ *   last_full_capacity@20, battery_tech@24, design_voltage@28 (mV).
+ * The capacity unit follows power_unit, so a reader that reports absolute
+ * energy must carry it - upstream gates ENERGY_* on mWh and CHARGE_* on mAh.
+ * Returns 0 and fills the capacities on a matching response, -1 otherwise.
+ * Any out pointer may be NULL. */
 static inline int qcom8gen3_battmgr_parse_info(const uint8_t *pkt, size_t len,
-        uint32_t *last_full, uint32_t *design) {
+        uint32_t *last_full, uint32_t *design, uint32_t *power_unit) {
     if (pkt == NULL || len < QCOM8GEN3_BATTMGR_INFO_MIN_SIZE)
         return -1;
     if (qcom8gen3_battmgr_get_le32(pkt + 0) != QCOM8GEN3_BATTMGR_OWNER)
         return -1;
     if (qcom8gen3_battmgr_get_le32(pkt + 8) != QCOM8GEN3_BATTMGR_BAT_INFO)
         return -1;
+    if (power_unit)
+        *power_unit = qcom8gen3_battmgr_get_le32(pkt + 12);
     if (design)
         *design = qcom8gen3_battmgr_get_le32(pkt + 16);
     if (last_full)
@@ -93,12 +99,25 @@ static inline int qcom8gen3_battmgr_parse_info(const uint8_t *pkt, size_t len,
 }
 
 /* Parse a BAT_STATUS response.  status layout after the 12-byte hdr:
- *   battery_state@12, capacity@16 (mWh), rate@20, battery_voltage@24 (mV),
+ *   battery_state@12, capacity@16, rate@20, battery_voltage@24 (mV),
  *   power_state@28, charging_source@32, temperature@36.
+ * Units, from qcom_battmgr_sc8280xp_callback() upstream:
+ *   capacity     mWh (or mAh when info.power_unit == 1); upstream scales x1000
+ *                for the uWh/uAh power-supply properties.
+ *   rate         POWER, not current: upstream assigns it to power_now
+ *                (POWER_SUPPLY_PROP_POWER_NOW) x1000, i.e. mW.  It is the
+ *                field this board's sleep-drain instrument reads.
+ *                SIGNED: upstream declares the destination field as
+ *                `int power_now`, so a value with bit 31 set is negative.
+ *                Which sign means discharging must be confirmed on device
+ *                (compare a charger-plugged reading against an unplugged
+ *                one) - do not assume it from the type alone.
+ *   temperature  0.01 degC: upstream divides by 10 for the 0.1 degC TEMP
+ *                property.
  * Returns 0 on a matching response, -1 otherwise.  Any out pointer may be NULL. */
 static inline int qcom8gen3_battmgr_parse_status(const uint8_t *pkt, size_t len,
         uint32_t *capacity, uint32_t *state, uint32_t *source,
-        uint32_t *voltage) {
+        uint32_t *voltage, uint32_t *rate, uint32_t *temperature) {
     if (pkt == NULL || len < QCOM8GEN3_BATTMGR_STATUS_MSG_SIZE)
         return -1;
     if (qcom8gen3_battmgr_get_le32(pkt + 0) != QCOM8GEN3_BATTMGR_OWNER)
@@ -109,10 +128,14 @@ static inline int qcom8gen3_battmgr_parse_status(const uint8_t *pkt, size_t len,
         *state = qcom8gen3_battmgr_get_le32(pkt + 12);
     if (capacity)
         *capacity = qcom8gen3_battmgr_get_le32(pkt + 16);
+    if (rate)
+        *rate = qcom8gen3_battmgr_get_le32(pkt + 20);
     if (voltage)
         *voltage = qcom8gen3_battmgr_get_le32(pkt + 24);
     if (source)
         *source = qcom8gen3_battmgr_get_le32(pkt + 32);
+    if (temperature)
+        *temperature = qcom8gen3_battmgr_get_le32(pkt + 36);
     return 0;
 }
 
