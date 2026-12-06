@@ -37,7 +37,7 @@ static const struct { uint32_t id; uint8_t core; const char *name; } lp_resource
 };
 static struct {
     int phase, result, response;
-    unsigned acquired, prepared, waiting, saved_count, hold;
+    unsigned acquired, prepared, waiting, saved_count, hold, fw_managed;
     uint32_t token, dsp_status, found, slave_status;
     uint8_t devices[3];
     uint64_t deadline;
@@ -106,6 +106,18 @@ int gaokun_audio_lpass_begin(gk_audio_send_fn send, void *context, gk_audio_chec
     memset(&lp, 0, sizeof(lp));
     lp.phase = 1; lp.token = 0x100;
     lp.send = send; lp.context = context; lp.checkpoint = checkpoint;
+    /* Firmware-managed LPASS (tw220/MAKENA): the OEM ADSP image owns the
+     * audio-CSR domain and the AP XPU blocks even blind writes there
+     * (captured live: CGCR-blind-set wedged the SoC).  With /etc/snd.fw
+     * present, skip every LPASS/SoundWire/WSA register touch and run the
+     * PCM path as pure GPR + apps-SMMU DMA; failures then surface as DSP
+     * error replies instead of a bus hang. */
+    FILE *fp = fopen("/etc/snd.fw", "r");
+    if (fp) {
+        fclose(fp);
+        lp.fw_managed = 1;
+        slog("8gen3-snd: firmware-managed LPASS mode; AP register bring-up skipped\n");
+    }
     return 0;
 }
 int gaokun_audio_lpass_open(gk_audio_send_fn send, void *context, gk_audio_checkpoint_fn checkpoint)
@@ -116,11 +128,23 @@ int gaokun_audio_lpass_open(gk_audio_send_fn send, void *context, gk_audio_check
 }
 int gaokun_audio_lpass_enable(unsigned enable)
 {
+    /* In firmware-managed mode the PA belongs to the ADSP image; touching
+     * WSA883x registers over SoundWire would hit the blocked audio-CSR
+     * domain, so treat enable/mute as firmware-owned no-ops. */
+    if (lp.fw_managed) return 0;
     return gaokun_audio_wsa_enable(enable);
+}
+unsigned gaokun_audio_lpass_fw_managed(void)
+{
+    return lp.fw_managed;
 }
 int gaokun_audio_lpass_close(void)
 {
     if (lp.phase != 6) return -1;
+    if (lp.fw_managed) {
+        lp_release(0);
+        return 0;
+    }
     if (gaokun_audio_wsa_close() || gk_soundwire_stream_close(lp.checkpoint)) {
         lp.phase = -1; return -1;
     }
@@ -198,22 +222,28 @@ static int lp_hardware_start(void)
     lp_update(LP_WSA + 0x88, 1, 1);
     lp_update(LP_WSA, 1, 1); lp_update(LP_WSA + 4, 1, 1);
     lp_update(LP_WSA + 8, 3, 1);
-    /* The stock Radxa firmware can leave the WSA SoundWire master held in
-     * its audiocc CGCR reset (0x32a9000+0xb0 bit1, upstream
-     * lpasscc-sc8280xp.c LPASS_AUDIO_SWR_WSA_CGCR); every SWR register then
-     * reads 0.  The reference only pulses this AFTER the version check,
-     * which works on the Huawei board whose firmware leaves it deasserted.
-     * Pulse it here so the version/params read below sees a live master. */
-    lp_update(LP_CGCR + 0xb0, 2, 2);
+    /* The WSA SoundWire master sits in its audiocc CGCR reset
+     * (0x32a9000+0xb0 bit1, upstream lpasscc-sc8280xp.c
+     * LPASS_AUDIO_SWR_WSA_CGCR) out of firmware.  Reading any SWR register
+     * while that reset is asserted hangs the LPASS bus and wedges the whole
+     * SoC (captured live on tw220), so pulse the reset release BEFORE any
+     * SWR access, like the reference gaokun-snd does at SoundWire-start.
+     * Do NOT add read-back diagnostics here: reads of the VA/CGCR windows
+     * also hung the bus on tw220 (posted writes survive an unclocked domain,
+     * reads do not).  The warm-reboot wedge seen on Q8B is a leftover-state
+     * issue handled by the /etc/snd.lpass gate in backend.c. */
+    if (lp_stage("SoundWire-reset-release")) return -1;
+    /* Blind writes on purpose: on tw220 any READ of the audio-CSR window
+     * (0x32a9000) hangs the LPASS bus, and lp_update() reads before writing.
+     * Posted writes may still land; the fine-grained markers tell whether
+     * the write path itself is alive. */
+    if (lp_stage("CGCR-blind-set")) return -1;
+    lp_write(LP_CGCR + 0xb0, 2);
     gk_sleep_ns(1000ULL);
-    lp_update(LP_CGCR + 0xb0, 2, 0);
-    gk_sleep_ns(1000ULL);
+    if (lp_stage("CGCR-blind-clear")) return -1;
+    lp_write(LP_CGCR + 0xb0, 0);
     if (lp_stage("SoundWire-controller-read")) return -1;
     uint32_t version = lp_read(LP_SWR), params = lp_read(LP_SWR + 0x100);
-    slog("8gen3-snd: LPASS wsa=%x/%x/%x/%x va=%x/%x/%x cgcr_b0=%x\n",
-         lp_read(LP_WSA), lp_read(LP_WSA + 4), lp_read(LP_WSA + 8),
-         lp_read(LP_WSA + 0x88), lp_read(LP_VA), lp_read(LP_VA + 4),
-         lp_read(LP_VA + 8), lp_read(LP_CGCR + 0xb0));
     slog("8gen3-snd: WSA SoundWire version=%x params=%x status=%x\n",
          version, params, lp_read(LP_SWR + 0x14));
     if (version < 0x01030000 || version >= 0x01070000 ||
@@ -233,9 +263,6 @@ static int lp_hardware_start(void)
     }
     gk_sleep_ns(5000000ULL);
     if (lp_stage("SoundWire-start")) return -1;
-    lp_update(LP_CGCR + 0xb0, 2, 2);
-    gk_sleep_ns(1000ULL);
-    lp_update(LP_CGCR + 0xb0, 2, 0);
     lp_update(LP_SWR + 0x101c, 0xff, 15);
     lp_update(LP_SWR + 0x500, 1, 1);
     lp_update(LP_SWR + 0x204, 0x1ffff, 0x1ffff);
@@ -307,6 +334,12 @@ int gaokun_audio_lpass_poll(void)
     if (lp.phase == 6) return 0;
     if (lp.phase == 5) return lp.result;
     if (lp.phase <= 0) return -1;
+    if (lp.fw_managed) {
+        /* No PRM votes, no register bring-up, no enumeration: the firmware
+         * already holds the clocks and the SoundWire/WSA configuration. */
+        lp.phase = 6;
+        return lp_stage("PCM-LPASS-held-firmware") ? -1 : 0;
+    }
     if (lp.phase == 2) {
         if (lp_hardware_start()) lp_release(-1);
         else lp.phase = 3;

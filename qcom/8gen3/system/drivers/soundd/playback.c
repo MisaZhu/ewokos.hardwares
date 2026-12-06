@@ -110,6 +110,13 @@ static void playback_fail(void)
     (void)playback.checkpoint("PCM-playback-failed");
     slog("8gen3-snd: playback failure phase=%u opcode=%x status=%x; stopping DSP before DMA teardown\n",
          playback.phase, playback.opcode, playback.status);
+    if (gaokun_audio_lpass_fw_managed()) {
+        /* tw220: STOP/FLUSH/re-START of the firmware graph wedges the SoC
+         * (verified live).  Quarantine without any further DSP command and
+         * retain graph/DMA ownership until reboot. */
+        gaokun_audio_playback_abort();
+        return;
+    }
     if (gaokun_audio_lpass_enable(0)) {
         gaokun_audio_playback_abort();
         return;
@@ -146,8 +153,8 @@ void gaokun_audio_playback_receive(const uint8_t *p, uint32_t bytes)
         gk_audio_le32(p + 8) == 0x6001 && gk_audio_le32(p + 12) == 0x10000000) {
         for (unsigned i = 0; i < PB_SLOTS; i++) {
             if (playback.slot[i].state != SLOT_DSP || playback.slot[i].token != token) continue;
-            if (gk_audio_le32(p + hdr) != GK_AUDIO_DMA_IOVA + i * GK_AUDIO_PERIOD_BYTES ||
-                gk_audio_le32(p + hdr + 4) != GK_AUDIO_DMA_DSP_ADDR_HI ||
+            if (gk_audio_le32(p + hdr) != gaokun_audio_dma_addr() + i * GK_AUDIO_PERIOD_BYTES ||
+                gk_audio_le32(p + hdr + 4) != gaokun_audio_dma_addr_hi() ||
                 gk_audio_le32(p + hdr + 8) != playback.handle ||
                 gk_audio_le32(p + hdr + 16) || gk_audio_le32(p + hdr + 20) || gk_audio_le32(p + hdr + 24)) break;
             if (gk_audio_le32(p + hdr + 12) || gk_audio_le32(p + hdr + 28)) {
@@ -231,8 +238,8 @@ static int playback_submit(void)
         gk_audio_put32(p + 12, 0x6001);
         gk_audio_put32(p + 16, token);
         gk_audio_put32(p + 20, 0x0400100a);
-        gk_audio_put32(p + 24, GK_AUDIO_DMA_IOVA + at * GK_AUDIO_PERIOD_BYTES);
-        gk_audio_put32(p + 28, GK_AUDIO_DMA_DSP_ADDR_HI);
+        gk_audio_put32(p + 24, gaokun_audio_dma_addr() + at * GK_AUDIO_PERIOD_BYTES);
+        gk_audio_put32(p + 28, gaokun_audio_dma_addr_hi());
         gk_audio_put32(p + 32, playback.handle);
         gk_audio_put32(p + 36, length);
         gaokun_audio_dma_publish();
@@ -337,6 +344,20 @@ int gaokun_audio_playback_poll(void)
             playback.amps = 1;
         }
         if (requested) {
+            if (gaokun_audio_lpass_fw_managed()) {
+                /* Persistent-graph mode: the DSP graph must never be
+                 * STOP/FLUSH/re-STARTed on tw220 (the re-START after a stop
+                 * wedges the whole SoC).  A client stop only resets the
+                 * local slot ring; the graph keeps running idle, which is
+                 * verified stable. */
+                memset(playback.slot, 0, sizeof(playback.slot));
+                playback.write_at = playback.send_at = 0;
+                playback.completed = playback.ticket;
+                playback.control_result = 1;
+                playback.request = 0;
+                playback.accepting = 1;
+                break;
+            }
             if (!playback.running) {
                 memset(playback.slot, 0, sizeof(playback.slot));
                 playback.write_at = playback.send_at = 0;

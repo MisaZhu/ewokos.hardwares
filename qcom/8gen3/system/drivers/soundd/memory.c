@@ -73,8 +73,8 @@ static uint32_t memory_packet(uint8_t p[44])
     else {
         gk_audio_put16(p + 24, 3);
         gk_audio_put16(p + 26, 1);
-        gk_audio_put32(p + 32, GK_AUDIO_DMA_IOVA);
-        gk_audio_put32(p + 36, GK_AUDIO_DMA_DSP_ADDR_HI);
+        gk_audio_put32(p + 32, gaokun_audio_dma_addr());
+        gk_audio_put32(p + 36, gaokun_audio_dma_addr_hi());
         gk_audio_put32(p + 40, GK_AUDIO_DMA_BYTES);
     }
     return size;
