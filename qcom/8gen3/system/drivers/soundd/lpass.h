@@ -8,4 +8,5 @@ int gaokun_audio_lpass_poll(void);
 int gaokun_audio_lpass_open(gk_audio_send_fn, void *, gk_audio_checkpoint_fn);
 int gaokun_audio_lpass_close(void);
 int gaokun_audio_lpass_enable(unsigned);
+unsigned gaokun_audio_lpass_fw_managed(void);
 #endif

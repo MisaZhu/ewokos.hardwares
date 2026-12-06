@@ -1,0 +1,118 @@
+{
+    "version": 1,
+    "machine": "8gen3",
+    "_doc": [
+        "EwokOS capability policy for qcom 8gen3 (SC8280XP: Q8B / tw220 / gaokun3).",
+        "Read by /sbin/init, which pushes every entry into the kernel's",
+        "exec-time policy via SYS_CAP_POLICY_ADD. The kernel then grants a",
+        "rule's caps by itself whenever an image whose cmd (first token of",
+        "procinfo.cmd) matches the rule execs - process-start order and",
+        "restarts are irrelevant. With a policy file present, init runs the",
+        "boot scripts as uid 1 so these caps are what actually authorizes",
+        "the services; without it, scripts run as root like before.",
+        "",
+        "Stability red line: a userspace driver whose MMIO transaction hangs",
+        "an unclocked/XPU-blocked bus parks its core forever (the instruction",
+        "never retires, no abort, no timeout), and the loss cascades through",
+        "the global kernel lock. Software cannot rescue a parked core, so the",
+        "only reliable guard is to never issue the transaction: SYS_MEM_MAP",
+        "is gated by covering CAP_FRAME caps, and this file decides per board",
+        "which physical windows a driver may map at all.",
+        "",
+        "soundd is the first driver scoped to exact frames (qemu model).",
+        "The LPASS audio-CSR (0x32a9000) and WSA SoundWire master (0x3250000)",
+        "windows are deliberately NOT granted: on tw220 the boot firmware",
+        "blocks that domain and ANY read or write there hangs the LPASS bus",
+        "and wedges the whole SoC (verified live, three experiments).",
+        "Two independent guards keep soundd off those windows. (1) soundd's",
+        "ADSP audio transport rides SYS_PLATFORM_CTL, which the kernel gates",
+        "on CAP_ROOT; scoped to frames only (no root) soundd cannot even open",
+        "the ADSP channel, so LPASS bring-up (lp_map) never starts - verified",
+        "live: a uid-1 soundd sits at 'backend offline (ADSP was never",
+        "booted)' and the box stays stable. (2) Backstop: even if lp_map ran,",
+        "the kernel refuses the two ungranted frames before a register is",
+        "touched, so a stray /etc/snd.lpass gate file cannot trigger bring-up",
+        "either. Q8B (firmware exposes the domain) needs soundd granted root",
+        "for the ADSP door; root bypasses frame checks, so there the exposed-",
+        "domain firmware is the safety basis instead of frame scoping.",
+        "",
+        "All other hardware owners keep explicit root authority for now -",
+        "behaviour-identical to the pre-policy root boot - and get scoped",
+        "frame/irq/dma caps one by one in later passes. The setuid boundary",
+        "services (login/sshd/sudod/xsession/cron) need root like machine.virt.",
+        "",
+        "Entry forms:",
+        "  {\"type\":\"root\"                                                   \"rights\":\"rwxg\"}",
+        "  {\"type\":\"frame\", \"paddr\":\"0x...\", \"size\":\"0x...\", \"rights\":\"rw\"}",
+        "  {\"type\":\"irq\",   \"irq\":33 | [48,49,...],          \"rights\":\"w\"}",
+        "  {\"type\":\"dma\",   \"block\":0,                       \"rights\":\"rw\"}",
+        "rights letters: r=read, w=write, x=execute, g=grant (forwardable)."
+    ],
+    "rules": [
+        { "cmd": "/drivers/8gen3/soundd", "desc": "LPASS/ADSP sound: exact safe frames only; SWR master + audio-CSR CGCR denied (tw220 bus-hang domains)", "caps": [
+            {"type":"frame", "paddr":"0x03370000", "size":"0x00001000", "rights":"rw"},
+            {"type":"frame", "paddr":"0x03240000", "size":"0x00001000", "rights":"rw"},
+            {"type":"frame", "paddr":"0x033ca000", "size":"0x00002000", "rights":"rw"},
+            {"type":"frame", "paddr":"0x0355a000", "size":"0x00001000", "rights":"rw"},
+            {"type":"frame", "paddr":"0x0f1b2000", "size":"0x00002000", "rights":"rw"},
+            {"type":"dma", "block":0, "rights":"rw"}
+        ]},
+
+        { "cmd": "/drivers/timerd", "desc": "soft-timer service: sends soft irqs to clients (irq number not examined)", "caps": [
+            {"type":"irq", "irq":0, "rights":"x"}
+        ]},
+
+        { "cmd": "/drivers/8gen3/uartd", "desc": "GENI UART console: MMIO owner, scoped in a later pass", "caps": [
+            {"type":"root", "rights":"rwxg"}
+        ]},
+        { "cmd": "/drivers/8gen3/pcied", "desc": "PCIe host owner: config/BAR windows discovered at runtime", "caps": [
+            {"type":"root", "rights":"rwxg"}
+        ]},
+        { "cmd": "/drivers/8gen3/powerd", "desc": "minimal PSCI power daemon (kernel CAP_ROOT-gates SYS_PLATFORM_CTL)", "caps": [
+            {"type":"root", "rights":"rwxg"}
+        ]},
+        { "cmd": "/drivers/robokala/powerd", "desc": "tw220 PMIC/SPMI power daemon variant", "caps": [
+            {"type":"root", "rights":"rwxg"}
+        ]},
+        { "cmd": "/bin/adspas", "desc": "ADSP PAS authenticator: firmware load + kernel GLINK handshake", "caps": [
+            {"type":"root", "rights":"rwxg"}
+        ]},
+        { "cmd": "/drivers/8gen3/g2dd", "desc": "Adreno 2D/3D offload: GPU registers + pvtmem", "caps": [
+            {"type":"root", "rights":"rwxg"}
+        ]},
+        { "cmd": "/drivers/8gen3/wlan", "desc": "QCNFA765 PCIe WLAN: BAR MMIO + DMA", "caps": [
+            {"type":"root", "rights":"rwxg"}
+        ]},
+        { "cmd": "/drivers/8gen3/btd", "desc": "Bluetooth transport owner", "caps": [
+            {"type":"root", "rights":"rwxg"}
+        ]},
+        { "cmd": "/drivers/8gen3/fbdisplayd", "desc": "DSI/GOP display: panel controller MMIO", "caps": [
+            {"type":"root", "rights":"rwxg"}
+        ]},
+        { "cmd": "/drivers/robokala/goodixd", "desc": "Berlin touch controller (I2C/MMIO)", "caps": [
+            {"type":"root", "rights":"rwxg"}
+        ]},
+        { "cmd": "/drivers/8gen3/usbhostd", "desc": "xHCI owner: normally keeps root from the boot RAMFS; rule covers restarts from the persistent root", "caps": [
+            {"type":"root", "rights":"rwxg"}
+        ]},
+        { "cmd": "/drivers/timed", "desc": "wall-clock time service", "caps": [
+            {"type":"root", "rights":"rwxg"}
+        ]},
+
+        { "cmd": "/bin/login", "desc": "setuid boundary: switches uid/gid after auth (setuid-root equivalent)", "caps": [
+            {"type":"root", "rights":"rwxg"}
+        ]},
+        { "cmd": "/sbin/sudod", "desc": "privileged sudo daemon: authorizes /etc/sudoers and spawns commands as the target user", "caps": [
+            {"type":"root", "rights":"rwxg"}
+        ]},
+        { "cmd": "/sbin/cron", "desc": "setuid boundary: runs scheduled /etc/crontab jobs as their named user", "caps": [
+            {"type":"root", "rights":"rwxg"}
+        ]},
+        { "cmd": "/bin/x/xsession", "desc": "setuid boundary: switches uid/gid after auth (setuid-root equivalent)", "caps": [
+            {"type":"root", "rights":"rwxg"}
+        ]},
+        { "cmd": "/sbin/sshd", "desc": "setuid boundary: switches uid/gid after SSH auth to run the user session", "caps": [
+            {"type":"root", "rights":"rwxg"}
+        ]}
+    ]
+}

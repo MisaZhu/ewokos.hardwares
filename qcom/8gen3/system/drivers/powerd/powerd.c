@@ -91,11 +91,14 @@ static char* power_shutdown(void) {
     return dup_text(buf);
 }
 
-static bool power_caller_is_root(int from_pid) {
+static bool power_caller_is_system(int from_pid) {
     procinfo_t pinfo;
     if (proc_info(from_pid, &pinfo) != 0)
         return false;
-    return pinfo.uid == 0;
+    /* System identity boundary is uid <= 1 (root + sys): with /etc/cap.json
+     * installed the boot scripts and operator shells run as sys, and the
+     * kernel still CAP_ROOT-gates SYS_PLATFORM_CTL itself. */
+    return pinfo.uid <= 1;
 }
 
 static char* power_dev_cmd(vdevice_t* dev, int from_pid, int argc,
@@ -112,12 +115,12 @@ static char* power_dev_cmd(vdevice_t* dev, int from_pid, int argc,
     /* The kernel also CAP_ROOT-gates SYS_PLATFORM_CTL; this check just
      * turns the silent -1 into a readable reply for non-root callers. */
     if (strcmp(argv[0], "reboot") == 0) {
-        if (!power_caller_is_root(from_pid))
+        if (!power_caller_is_system(from_pid))
             return dup_text("reboot: permission denied\n");
         return power_reboot();
     }
     if (strcmp(argv[0], "shutdown") == 0) {
-        if (!power_caller_is_root(from_pid))
+        if (!power_caller_is_system(from_pid))
             return dup_text("shutdown: permission denied\n");
         return power_shutdown();
     }

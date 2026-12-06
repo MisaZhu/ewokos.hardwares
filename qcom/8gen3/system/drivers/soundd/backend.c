@@ -20,6 +20,7 @@
 #include <ewoksys/dma.h>
 #include <ewoksys/syscall.h>
 #include <syscalls.h>
+#include <stdio.h>
 #include <string.h>
 
 #define BE_TX_BYTES 1024U
@@ -212,6 +213,18 @@ void audio_backend_poll(void)
                 return;
             }
             slog("8gen3-snd: AudioReach SPF online state=%u\n", be.spf_state);
+            /* LPASS bring-up is opt-in: on SC8280XP it leaves ADSP/LPASS state
+             * that survives a warm reboot and wedges the next boot inside the
+             * kernel audio door (verified on Radxa Q8B, independent of the
+             * soundd version).  Until that is fixed, only touch the LPASS
+             * hardware when /etc/snd.lpass exists, so normal boots stay
+             * reboot-safe. */
+            FILE *fp = fopen("/etc/snd.lpass", "r");
+            if (!fp) {
+                be_fail("LPASS bring-up disabled, create /etc/snd.lpass to enable");
+                return;
+            }
+            fclose(fp);
             if (gaokun_audio_playback_begin(be_send, NULL, be_checkpoint)) {
                 be_fail("cannot start persistent playback");
                 return;

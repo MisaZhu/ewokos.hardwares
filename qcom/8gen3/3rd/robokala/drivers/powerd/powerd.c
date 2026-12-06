@@ -699,11 +699,14 @@ static char* power_shutdown(void) {
     return dup_text(buf);
 }
 
-static bool power_caller_is_root(int from_pid) {
+static bool power_caller_is_system(int from_pid) {
     procinfo_t pinfo;
     if (proc_info(from_pid, &pinfo) != 0)
         return false;
-    return pinfo.uid == 0;
+    /* System identity boundary is uid <= 1 (root + sys): with /etc/cap.json
+     * installed the boot scripts and operator shells run as sys, and the
+     * kernel still CAP_ROOT-gates the privileged doors itself. */
+    return pinfo.uid <= 1;
 }
 
 /* Sleep-leg names accepted by the `legs` verb, in bit order. */
@@ -799,12 +802,12 @@ static char* power_dev_cmd(vdevice_t* dev, int from_pid, int argc,
     if (strcmp(argv[0], "telemetry") == 0)
         return power_telemetry();
     if (strcmp(argv[0], "reboot") == 0) {
-        if (!power_caller_is_root(from_pid))
+        if (!power_caller_is_system(from_pid))
             return dup_text("reboot: permission denied\n");
         return power_reboot();
     }
     if (strcmp(argv[0], "shutdown") == 0) {
-        if (!power_caller_is_root(from_pid))
+        if (!power_caller_is_system(from_pid))
             return dup_text("shutdown: permission denied\n");
         return power_shutdown();
     }
@@ -813,7 +816,7 @@ static char* power_dev_cmd(vdevice_t* dev, int from_pid, int argc,
      * disarming also closes the gate now if the board is asleep.
      * Does not itself sleep/wake the display. */
     if (strcmp(argv[0], "cpusleep") == 0) {
-        if (!power_caller_is_root(from_pid))
+        if (!power_caller_is_system(from_pid))
             return dup_text("cpusleep: permission denied\n");
         if (argc < 2 || (strcmp(argv[1], "on") != 0 &&
                 strcmp(argv[1], "off") != 0))
@@ -830,7 +833,7 @@ static char* power_dev_cmd(vdevice_t* dev, int from_pid, int argc,
      * access.  gpusleep/gpuwake only forward the GPU power hint to g2dd
      * (GPU-only isolation testing; no display/CPU fan-out). */
     if (strcmp(argv[0], "sleep") == 0 || strcmp(argv[0], "wake") == 0) {
-        if (!power_caller_is_root(from_pid))
+        if (!power_caller_is_system(from_pid))
             return dup_text("sleep/wake: permission denied\n");
         int want = strcmp(argv[0], "sleep") == 0;
         power_set_sleep(want, "devcmd");
@@ -840,7 +843,7 @@ static char* power_dev_cmd(vdevice_t* dev, int from_pid, int argc,
      * window, read from the cache the gauge already refreshed on that tick
      * (see batt_log_step).  Off by default so normal sleeps stay silent. */
     if (strcmp(argv[0], "battlog") == 0) {
-        if (!power_caller_is_root(from_pid))
+        if (!power_caller_is_system(from_pid))
             return dup_text("battlog: permission denied\n");
         if (argc < 2 || (strcmp(argv[1], "on") != 0 &&
                 strcmp(argv[1], "off") != 0))
@@ -858,13 +861,13 @@ static char* power_dev_cmd(vdevice_t* dev, int from_pid, int argc,
     if (strcmp(argv[0], "legs") == 0) {
         if (argc < 2)
             return power_legs_report();
-        if (!power_caller_is_root(from_pid))
+        if (!power_caller_is_system(from_pid))
             return dup_text("legs: permission denied\n");
         _leg_skip = power_legs_parse(argc - 1, (const char* const*)argv + 1);
         return power_legs_report();
     }
     if (strcmp(argv[0], "gpusleep") == 0 || strcmp(argv[0], "gpuwake") == 0) {
-        if (!power_caller_is_root(from_pid))
+        if (!power_caller_is_system(from_pid))
             return dup_text("gpusleep/gpuwake: permission denied\n");
         const char* gcmd = strcmp(argv[0], "gpusleep") == 0 ? "sleep" : "wake";
         char* r = dev_cmd("/dev/g2d", gcmd);

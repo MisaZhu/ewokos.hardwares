@@ -24,8 +24,9 @@
 #define AUDIO_SMMU_WRITE64(off, value) (*(volatile uint64_t *)(AUDIO_SMMU_VA + (off)) = (value))
 
 static struct {
-    unsigned attempted, mapped, ready, touched, published, bank_touched;
+    unsigned attempted, mapped, ready, touched, published, bank_touched, pa_direct;
     uint32_t cb, smr, cb_base, gr1, bits, old_smr, old_s2cr;
+    uint64_t iova;
     struct { uint64_t pa, va; } pages[4];
     struct { uint32_t off, wide; uint64_t old; } saved[16];
     unsigned saved_count;
@@ -35,6 +36,18 @@ static struct {
 void *gaokun_audio_dma_buffer(void)
 {
     return audio_dma.ready ? (void *)(uintptr_t)audio_dma.pages[3].va : 0;
+}
+
+/* Address the DSP is told to read: the SMMU IOVA normally, or the raw
+ * physical address in firmware-managed PA-direct mode. */
+uint32_t gaokun_audio_dma_addr(void)
+{
+    return audio_dma.pa_direct ? (uint32_t)audio_dma.iova : GK_AUDIO_DMA_IOVA;
+}
+uint32_t gaokun_audio_dma_addr_hi(void)
+{
+    /* Keep the SID nibble: it selects the DSP-side stream, unchanged. */
+    return GK_AUDIO_DMA_DSP_ADDR_HI;
 }
 
 static int dma_record(const char *operation, unsigned index)
@@ -52,6 +65,7 @@ void gaokun_audio_dma_publish(void) { dma_barrier(); }
 static uint32_t dma_read(uint32_t off) { return AUDIO_SMMU_READ(off); }
 void gaokun_audio_dma_dump_fault(void)
 {
+    if (audio_dma.pa_direct) return;
     if (!audio_dma.ready && !audio_dma.bank_touched) return;
     uint32_t base = audio_dma.cb_base;
     slog("8gen3-snd: audio SMMU fault CB=%u FSR=%x FAR=%llx SYNR=%x,%x GFSR=%x\n",
@@ -106,6 +120,11 @@ static int dma_sync(void)
 int gaokun_audio_dma_release(void)
 {
     audio_dma.ready = 0;
+    if (audio_dma.pa_direct) {
+        /* No SMMU register was ever touched; just drop the PCM buffer. */
+        audio_dma.touched = audio_dma.published = audio_dma.bank_touched = 0;
+        audio_dma.saved_count = 0;
+    }
     if (audio_dma.touched) {
         if (audio_dma.published && dma_write(0x800 + 4 * audio_dma.smr, audio_dma.old_smr)) goto retain;
         if (audio_dma.bank_touched) {
@@ -181,6 +200,30 @@ int gaokun_audio_dma_acquire(gk_audio_checkpoint_fn checkpoint)
     audio_dma.checkpoint = checkpoint;
     audio_dma.attempted = 1;
     if (dma_record("map-registers", 0)) goto fail;
+    /* Firmware-managed PA-direct: tw220's boot firmware blocks AP access to
+     * the apps-SMMU, but the ADSP DMA master (SID 0xc00/0xc01) rides the same
+     * SMMU, so XBL must have left its stream usable without AP programming.
+     * Skip every SMMU register touch and hand the DSP the raw physical
+     * address of the PCM buffer instead of a stage-one IOVA. */
+    FILE *fw = fopen("/etc/snd.fw", "r");
+    if (fw) {
+        fclose(fw);
+        audio_dma.pa_direct = 1;
+        if (dma_record("allocate", 3)) goto fail;
+        ewokos_addr_t va = dma_alloc(GK_AUDIO_DMA_BYTES);
+        if (!va) goto fail;
+        audio_dma.pages[3].va = va;
+        audio_dma.pages[3].pa = dma_phy_addr(va);
+        uint64_t pa = audio_dma.pages[3].pa;
+        if (!pa || (pa & 4095U) || pa > 0xffffffffULL) goto fail;
+        memset((void *)(uintptr_t)va, 0, GK_AUDIO_DMA_BYTES);
+        dma_barrier();
+        audio_dma.iova = pa;
+        audio_dma.ready = 1;
+        slog("8gen3-snd: audio DMA PA-direct buffer PA=%llx bytes=%u; AP SMMU programming skipped\n",
+             (unsigned long long)pa, GK_AUDIO_DMA_BYTES);
+        return 0;
+    }
     if (!audio_dma.mapped) {
         if (syscall3(SYS_MEM_MAP, (ewokos_addr_t)AUDIO_SMMU_VA,
                 (ewokos_addr_t)AUDIO_SMMU_PA, (ewokos_addr_t)AUDIO_SMMU_BYTES)
