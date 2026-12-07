@@ -13,6 +13,7 @@ uniform float p9;
 shared float scores[2048];
 shared float red[64];
 shared float red2[8];
+shared float qc[64];
 float score(int h, int pos) {
     int kvh = h * p5 / p4;
     int qb = h * p6;
@@ -55,18 +56,37 @@ void main() {
     uint lane = gl_LocalInvocationID.x;
     int kvh = h * p5 / p4;
     int qb = h * p6;
+    if (p6 == 64) {
+        qc[lane] = q[qb + int(lane)];
+        barrier();
+    }
     float local_max = -3.402823466e38;
-    for (int pos = int(lane); pos < p7; pos += 64) {
-        int kb = (pos * p5 + kvh) * p6;
-        float s = 0.0;
-        int d = 0;
-        for (; d + 8 <= p6; d += 8)
-            s += (((k[kb + d] * q[qb + d] + k[kb + d + 1] * q[qb + d + 1]) + (k[kb + d + 2] * q[qb + d + 2] + k[kb + d + 3] * q[qb + d + 3])) + ((k[kb + d + 4] * q[qb + d + 4] + k[kb + d + 5] * q[qb + d + 5]) + (k[kb + d + 6] * q[qb + d + 6] + k[kb + d + 7] * q[qb + d + 7])));
-        for (; d < p6; d++)
-            s += k[kb + d] * q[qb + d];
-        s *= p9;
-        scores[pos] = s;
-        local_max = max(local_max, s);
+    if (p6 == 64) {
+        for (int pos = int(lane); pos < p7; pos += 64) {
+            int kb = (pos * p5 + kvh) * 64;
+            float s = 0.0;
+            int d = 0;
+            for (; d + 8 <= 64; d += 8)
+                s += (((k[kb + d] * qc[d] + k[kb + d + 1] * qc[d + 1]) + (k[kb + d + 2] * qc[d + 2] + k[kb + d + 3] * qc[d + 3])) + ((k[kb + d + 4] * qc[d + 4] + k[kb + d + 5] * qc[d + 5]) + (k[kb + d + 6] * qc[d + 6] + k[kb + d + 7] * qc[d + 7])));
+            for (; d < 64; d++)
+                s += k[kb + d] * qc[d];
+            s *= p9;
+            scores[pos] = s;
+            local_max = max(local_max, s);
+        }
+    } else {
+        for (int pos = int(lane); pos < p7; pos += 64) {
+            int kb = (pos * p5 + kvh) * p6;
+            float s = 0.0;
+            int d = 0;
+            for (; d + 8 <= p6; d += 8)
+                s += (((k[kb + d] * q[qb + d] + k[kb + d + 1] * q[qb + d + 1]) + (k[kb + d + 2] * q[qb + d + 2] + k[kb + d + 3] * q[qb + d + 3])) + ((k[kb + d + 4] * q[qb + d + 4] + k[kb + d + 5] * q[qb + d + 5]) + (k[kb + d + 6] * q[qb + d + 6] + k[kb + d + 7] * q[qb + d + 7])));
+            for (; d < p6; d++)
+                s += k[kb + d] * q[qb + d];
+            s *= p9;
+            scores[pos] = s;
+            local_max = max(local_max, s);
+        }
     }
     red[lane] = local_max;
     barrier();
