@@ -13,6 +13,10 @@ int bsp_eth_can_write(void);
 int bsp_eth_read(void *buf, uint32_t size);
 int bsp_eth_read_batch(void *buf, uint32_t size);
 int bsp_eth_write(const void *buf, uint32_t size);
+/* Tell the MAC to look at the descriptors queued by bsp_eth_write(). Each
+ * kick is a PCIe MMIO write, so a caller that queues several frames in one go
+ * should kick once at the end instead of paying it per frame. */
+void bsp_eth_kick_tx(void);
 void bsp_eth_stats(char *buf, uint32_t size);
 
 #endif

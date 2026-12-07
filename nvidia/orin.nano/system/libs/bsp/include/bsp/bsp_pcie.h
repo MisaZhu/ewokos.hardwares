@@ -28,6 +28,7 @@ typedef struct {
 /* Returns 0 on link up. */
 int bsp_pcie_cold_own(int ctl);
 /* Returns 0 and fills *out when the device is found; -1 otherwise. */
+void bsp_pcie_link_info(void);
 int bsp_pcie_find_device(int ctl, uint16_t vendor, uint16_t device,
         orin_pcie_dev_t* out);
 

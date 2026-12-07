@@ -17,6 +17,14 @@ static vdevice_t *_net_dev;
 static int _rx_ready;
 static int _tx_ready;
 
+/* usleep() is quantised to kernel timer ticks: a 1000us request leaves 24us
+ * on the sleep counter and therefore always costs two 1024Hz ticks
+ * (~1.95ms). At line rate the device queue overflows inside that window, and
+ * no VFS wakeup is issued while parked, so the reader's poll() waits the same
+ * window out. Reap for a bounded window before parking instead. */
+#define NET_IDLE_REAP_POLLS 256
+#define NET_IDLE_SLEEP_US    400
+
 static char *net_cmd(vdevice_t *dev, int from_pid, int argc, char **argv, void *p) {
     char *out = malloc(512);
     (void)dev; (void)from_pid; (void)argc; (void)argv; (void)p;
@@ -29,6 +37,12 @@ static int net_read(vdevice_t *dev, int fd, int from_pid, fsinfo_t *info,
         void *buf, int size, off_t offset, void *p) {
     int ret;
     (void)dev; (void)fd; (void)from_pid; (void)info; (void)p;
+    /* Reap here as well as in the main loop. Otherwise a reader only ever
+     * gets whatever the main loop happened to queue before it yielded, which
+     * made every read IPC return one or two frames and the two processes
+     * ping-pong per frame. The main loop holds ipc_disable() around its own
+     * poll, and bsp_eth_poll() refuses to re-enter, so this cannot race. */
+    bsp_eth_poll();
     if (offset == NETDEV_RX_BATCH_OFFSET)
         ret = bsp_eth_read_batch(buf, (uint32_t)size);
     else
@@ -50,6 +64,8 @@ static int net_write(vdevice_t *dev, int fd, int from_pid, fsinfo_t *info,
             break;
         off += 2 + flen;
     }
+    if (off > 0)
+        bsp_eth_kick_tx();
     return off > 0 ? off : VFS_ERR_RETRY;
 }
 
@@ -107,10 +123,24 @@ static int net_loop_step(vdevice_t *dev, void *p) {
     /* Wakeup calls into VFS: allow its callbacks before making that IPC. */
     if (events != 0)
         vfs_wakeup(_net_dev->mnt_info.node, events);
-    if (rx_ready)
+    if (rx_ready) {
         sched_yield();
-    else
-        usleep(1000);
+        return 0;
+    }
+
+    /* Frames land in the ring without any callback into this process, so an
+     * idle park of a whole timer tick (~1ms at 1024Hz) is long enough for the
+     * ring to overflow and delays the reader's wakeup by the same window.
+     * Watch the ring for a bounded window first. */
+    for (int i = 0; i < NET_IDLE_REAP_POLLS; i++) {
+        if (bsp_eth_pending_rx() > 0) {
+            _rx_ready = 1;
+            vfs_wakeup(_net_dev->mnt_info.node, VFS_EVT_RD);
+            sched_yield();
+            return 0;
+        }
+    }
+    usleep(NET_IDLE_SLEEP_US);
     return 0;
 }
 

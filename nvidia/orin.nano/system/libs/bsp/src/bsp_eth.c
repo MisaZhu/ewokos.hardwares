@@ -1,12 +1,15 @@
 #include <stdint.h>
 #include <string.h>
 #include <stdio.h>
+#include <sys/shm.h>
 #include <bsp/bsp_eth.h>
 #include <bsp/bsp_pcie.h>
 #include <ewoksys/syscall.h>
 #include <ewoksys/dma.h>
 #include <ewoksys/klog.h>
 #include <ewoksys/netdev.h>
+#include <ewoksys/shm.h>
+#include <ewoksys/sys.h>
 #include <orin_net.h>
 
 /*
@@ -24,8 +27,17 @@
 
 #define ETH_RING_SIZE   256u
 #define ETH_BUF_SIZE    2048u
-#define ETH_RXQ_SIZE    256u
+#define ETH_RXQ_SIZE    1024u
 #define ETH_DESC_SIZE   16u
+
+/* Frames reaped per bsp_eth_poll() call. The caller holds ipc_disable()
+ * across it, so a full 256-frame pass blocks every device IPC for ~3ms of
+ * non-cacheable copying -- an idle reader measured 13.6us per call, a loaded
+ * one 142us. A short pass keeps that window bounded; the main loop calls
+ * poll() back to back anyway. */
+#define ETH_POLL_BUDGET 16u
+/* Completed TX descriptors reaped per poll pass. */
+#define ETH_TX_REAP_BUDGET 16u
 
 #define MAC_VA          0x62000000ULL
 
@@ -87,11 +99,6 @@ typedef struct {
     uint64_t addr;
 } __attribute__((packed)) rtl_desc_t;
 
-typedef struct {
-    uint8_t  data[ETH_BUF_SIZE];
-    uint16_t len;
-} __attribute__((aligned(8))) rxq_slot_t;
-
 static ewokos_addr_t _mac;
 static int _present;
 static uint8_t _mac_addr[6];
@@ -106,13 +113,28 @@ static uint64_t _tx_buf_phy[ETH_RING_SIZE];
 static uint64_t _rx_buf_phy[ETH_RING_SIZE];
 static int _tx_busy[ETH_RING_SIZE];
 static uint32_t _tx_prod;
+static uint32_t _tx_cons;
+/* Descriptors filled but not yet handed to the MAC. */
+static uint32_t _tx_committed;
+/* Descriptors known to be free, so the common write path does not have to read
+   the non-cacheable ownership bit at all. */
+static uint32_t _tx_free;
+static uint16_t _tx_pend_len[ETH_RING_SIZE];
+static uint32_t _tx_pend_count;
 static uint32_t _rx_cons;
+static uint32_t _poll_seq;
+
+typedef struct {
+    uint8_t  data[ETH_BUF_SIZE];
+    uint16_t len;
+} __attribute__((aligned(8))) rxq_slot_t;
 
 static rxq_slot_t _rxq[ETH_RXQ_SIZE];
 static uint32_t _rxq_head;
 static uint32_t _rxq_count;
 
 static uint32_t _rx_packets, _tx_packets, _rx_dropped, _rx_errors, _rxq_full;
+static volatile int _polling;
 
 static inline uint32_t rd32(uint32_t off) {
     return *(volatile uint32_t*)(uintptr_t)(_mac + off);
@@ -132,8 +154,82 @@ static inline uint16_t rd16(uint32_t off) {
 static inline void wr16(uint32_t off, uint16_t v) {
     *(volatile uint16_t*)(uintptr_t)(_mac + off) = v;
 }
+static inline uint64_t arch_ticks(void) {
+    uint64_t v;
+    __asm__ volatile("mrs %0, cntvct_el0" : "=r"(v));
+    return v;
+}
+static inline uint64_t arch_tick_hz(void) {
+    uint64_t v;
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(v));
+    return v;
+}
+static uint64_t _tx_write_ticks, _tx_kick_ticks, _tx_write_calls, _tx_kick_calls;
+
 static inline void dma_barrier(void) {
     __asm__ volatile("dsb sy" ::: "memory");
+}
+
+/*
+ * Cache maintenance for the payload buffers, which live in a cacheable shm
+ * segment: reading a non-cacheable buffer costs ~32us per 1514-byte frame on
+ * Orin against ~0.5us cached, so that read was the whole RX budget. EL0 cannot
+ * run DC CVAC/CIVAC/IVAC here, so the kernel does it -- once per contiguous
+ * run of descriptors, not once per frame, or the syscalls cost more than the
+ * copy they replace.
+ */
+static inline void cache_clean(const void *p, uint32_t n) {
+    sys_cache_op((void *)p, n, SYS_CACHE_OP_CLEAN);
+}
+
+static inline void cache_inval(const void *p, uint32_t n) {
+    sys_cache_op((void *)p, n, SYS_CACHE_OP_INVAL);
+}
+
+static inline void cache_release(const void *p, uint32_t n) {
+    sys_cache_op((void *)p, n, SYS_CACHE_OP_CLEAN_INVAL);
+}
+
+/* Payload halves are contiguous, so a run of ring indices maps to one range
+ * (two when it wraps). */
+static uint8_t *_tx_base;
+static uint64_t _tx_base_phy;
+static uint8_t *_rx_base;
+
+static void buf_range_clean(uint8_t *base, uint32_t start, uint32_t count) {
+    if (count == 0)
+        return;
+    uint32_t first = start % ETH_RING_SIZE;
+    uint32_t run = ETH_RING_SIZE - first;
+    if (run > count)
+        run = count;
+    cache_clean(base + (uintptr_t)first * ETH_BUF_SIZE, run * ETH_BUF_SIZE);
+    if (count > run)
+        cache_clean(base, (count - run) * ETH_BUF_SIZE);
+}
+
+static void buf_range_inval(uint8_t *base, uint32_t start, uint32_t count) {
+    if (count == 0)
+        return;
+    uint32_t first = start % ETH_RING_SIZE;
+    uint32_t run = ETH_RING_SIZE - first;
+    if (run > count)
+        run = count;
+    cache_inval(base + (uintptr_t)first * ETH_BUF_SIZE, run * ETH_BUF_SIZE);
+    if (count > run)
+        cache_inval(base, (count - run) * ETH_BUF_SIZE);
+}
+
+static void buf_range_release(uint8_t *base, uint32_t start, uint32_t count) {
+    if (count == 0)
+        return;
+    uint32_t first = start % ETH_RING_SIZE;
+    uint32_t run = ETH_RING_SIZE - first;
+    if (run > count)
+        run = count;
+    cache_release(base + (uintptr_t)first * ETH_BUF_SIZE, run * ETH_BUF_SIZE);
+    if (count > run)
+        cache_release(base, (count - run) * ETH_BUF_SIZE);
 }
 
 static int mac_map(uint64_t phys, uint32_t size) {
@@ -148,16 +244,45 @@ static int mac_map(uint64_t phys, uint32_t size) {
     return 0;
 }
 
+static int32_t _buf_shm = -1;
+
+/*
+ * Descriptor rings stay in the non-cacheable DMA pool: the MAC polls them and
+ * the CPU must see every ownership bit change without cache maintenance.
+ * Payload buffers come from a cacheable shm segment, laid out as two
+ * contiguous halves so a run of descriptors is one cache-maintenance range.
+ */
 static int dma_alloc_rings(void) {
     uint32_t ring_bytes = ETH_RING_SIZE * ETH_DESC_SIZE;
-    uint32_t total = ring_bytes * 2u + ETH_RING_SIZE * ETH_BUF_SIZE * 2u;
-    ewokos_addr_t virt = dma_alloc(total);
+    uint32_t desc_total = ring_bytes * 2u;
+    uint32_t half = ETH_RING_SIZE * ETH_BUF_SIZE;
+
+    ewokos_addr_t virt = dma_alloc(desc_total);
     if (virt == 0)
         return -1;
     uint64_t phy = (uint64_t)dma_phy_addr(virt);
     if (phy == 0)
         return -1;
-    memset((void*)(uintptr_t)virt, 0, total);
+    memset((void*)(uintptr_t)virt, 0, desc_total);
+
+    _buf_shm = shmget(0, (int)(half * 2u), 0666);
+    if (_buf_shm < 0) {
+        klog("orin eth: payload shmget failed\n");
+        return -1;
+    }
+    uint8_t *buf = (uint8_t *)shmat(_buf_shm, NULL, 0);
+    if (buf == NULL) {
+        klog("orin eth: payload shmat failed\n");
+        return -1;
+    }
+    if (shm_dma_pin(_buf_shm) != 0) {
+        klog("orin eth: payload shm pin failed\n");
+        return -1;
+    }
+    memset(buf, 0, half * 2u);
+    _tx_base = buf;
+    _rx_base = buf + half;
+    _tx_base_phy = 0;
 
     uint32_t off = 0;
     _tx_desc = (rtl_desc_t*)(uintptr_t)(virt + off);
@@ -165,14 +290,18 @@ static int dma_alloc_rings(void) {
     off += ring_bytes;
     _rx_desc = (rtl_desc_t*)(uintptr_t)(virt + off);
     _rx_desc_phy = phy + off;
-    off += ring_bytes;
+
     for (uint32_t i = 0; i < ETH_RING_SIZE; i++) {
-        _tx_buf[i] = (uint8_t*)(uintptr_t)(virt + off);
-        _tx_buf_phy[i] = phy + off;
-        off += ETH_BUF_SIZE;
-        _rx_buf[i] = (uint8_t*)(uintptr_t)(virt + off);
-        _rx_buf_phy[i] = phy + off;
-        off += ETH_BUF_SIZE;
+        _tx_buf[i] = _tx_base + (uintptr_t)i * ETH_BUF_SIZE;
+        _tx_buf_phy[i] = (uint64_t)shm_phy_addr(_buf_shm,
+                (ewokos_addr_t)(uintptr_t)_tx_buf[i]);
+        _rx_buf[i] = _rx_base + (uintptr_t)i * ETH_BUF_SIZE;
+        _rx_buf_phy[i] = (uint64_t)shm_phy_addr(_buf_shm,
+                (ewokos_addr_t)(uintptr_t)_rx_buf[i]);
+        if (_tx_buf_phy[i] == 0 || _rx_buf_phy[i] == 0) {
+            klog("orin eth: payload phy addr failed\n");
+            return -1;
+        }
     }
     return 0;
 }
@@ -211,6 +340,7 @@ int bsp_eth_init(void) {
         klog("orin eth: RTL8168 not found after cold-own\n");
         return -1;
     }
+    bsp_pcie_link_info();
     if (mac_map(nic.bar0_phys, nic.bar0_size) != 0)
         return -1;
 
@@ -235,6 +365,7 @@ int bsp_eth_init(void) {
         return -1;
     }
 
+    buf_range_release(_rx_base, 0, ETH_RING_SIZE);
     for (uint32_t i = 0; i < ETH_RING_SIZE; i++) {
         uint32_t eor = (i == ETH_RING_SIZE - 1) ? DESC_RINGEND : 0;
         _rx_desc[i].addr = _rx_buf_phy[i];
@@ -245,6 +376,14 @@ int bsp_eth_init(void) {
         _tx_desc[i].opts1 = eor;
         _tx_busy[i] = 0;
     }
+    _tx_prod = 0;
+    _tx_cons = 0;
+    _tx_committed = 0;
+    _tx_pend_count = 0;
+    _tx_free = ETH_RING_SIZE;
+    _rx_cons = 0;
+    _rxq_head = 0;
+    _rxq_count = 0;
     dma_barrier();
 
     wr8(R_CFG9346, CFG_UNLOCK);
@@ -280,34 +419,57 @@ int bsp_eth_read_mac(uint8_t mac[6]) {
 }
 
 void bsp_eth_poll(void) {
-    if (!_present)
+    if (!_present || _polling)
         return;
+    _polling = 1;
 
-    for (uint32_t i = 0; i < ETH_RING_SIZE; i++) {
-        if (_tx_busy[i] && (_tx_desc[i].opts1 & DESC_OWN) == 0)
-            _tx_busy[i] = 0;
+    /* Reap only the descriptors between the consumer and the committed
+     * producer, and only a bounded number per pass: each ownership check is a
+     * non-cacheable load (~146ns measured on Orin), so an unbounded walk of a
+     * 256-entry ring costs ~37us and the main loop spins on it continuously,
+     * starving the reader/writer IPC handlers. */
+    uint32_t reaped = 0;
+    while (_tx_cons != _tx_committed && reaped < ETH_TX_REAP_BUDGET) {
+        if (_tx_desc[_tx_cons].opts1 & DESC_OWN)
+            break;
+        _tx_busy[_tx_cons] = 0;
+        _tx_free++;
+        _tx_cons = (_tx_cons + 1u) % ETH_RING_SIZE;
+        reaped++;
     }
 
-    uint32_t budget = ETH_RING_SIZE;
+    /*
+     * Reap into the software queue rather than letting the reader consume the
+     * ring directly: the main loop keeps draining the NIC ring even while the
+     * reader is parked, so a burst is absorbed instead of overflowing the
+     * device's own 256 descriptors.
+     */
+    uint32_t ready = 0;
+    while (ready < ETH_POLL_BUDGET) {
+        if (_rx_desc[(_rx_cons + ready) % ETH_RING_SIZE].opts1 & DESC_OWN)
+            break;
+        ready++;
+    }
+    buf_range_inval(_rx_base, _rx_cons, ready);
+
+    uint32_t budget = ready;
     while (budget-- > 0) {
         uint32_t i = _rx_cons;
         uint32_t opts1 = _rx_desc[i].opts1;
-        if (opts1 & DESC_OWN)
-            break;
-        dma_barrier();
 
         uint32_t pkt = opts1 & DESC_RXLEN_MASK;   /* includes 4-byte FCS */
         if (pkt >= 64 && pkt <= ETH_BUF_SIZE) {
             uint32_t len = pkt - 4;
             if (_rxq_count == ETH_RXQ_SIZE) {
                 _rxq_full++;
-                break;
+                _rx_dropped++;
+            } else {
+                uint32_t slot = (_rxq_head + _rxq_count) % ETH_RXQ_SIZE;
+                memcpy(_rxq[slot].data, _rx_buf[i], len);
+                _rxq[slot].len = (uint16_t)len;
+                _rxq_count++;
+                _rx_packets++;
             }
-            uint32_t slot = (_rxq_head + _rxq_count) % ETH_RXQ_SIZE;
-            memcpy(_rxq[slot].data, _rx_buf[i], len);
-            _rxq[slot].len = (uint16_t)len;
-            _rxq_count++;
-            _rx_packets++;
         } else {
             _rx_dropped++;
             _rx_errors++;
@@ -316,19 +478,30 @@ void bsp_eth_poll(void) {
                         i, opts1, pkt);
         }
 
-        uint32_t eor = (i == ETH_RING_SIZE - 1) ? DESC_RINGEND : 0;
-        _rx_desc[i].addr = _rx_buf_phy[i];
-        _rx_desc[i].opts2 = 0;
-        dma_barrier();
-        _rx_desc[i].opts1 = DESC_OWN | eor | ETH_BUF_SIZE;
-        dma_barrier();
         _rx_cons = (i + 1u) % ETH_RING_SIZE;
     }
+    if (ready > 0) {
+        uint32_t first = (_rx_cons + ETH_RING_SIZE - ready) % ETH_RING_SIZE;
+        buf_range_release(_rx_base, first, ready);
+        for (uint32_t k = 0; k < ready; k++) {
+            uint32_t i = (first + k) % ETH_RING_SIZE;
+            uint32_t eor = (i == ETH_RING_SIZE - 1) ? DESC_RINGEND : 0;
+            _rx_desc[i].addr = _rx_buf_phy[i];
+            _rx_desc[i].opts2 = 0;
+            _rx_desc[i].opts1 = DESC_OWN | eor | ETH_BUF_SIZE;
+        }
+        dma_barrier();
+    }
 
-    /* Ack any latched interrupt status (polled mode). */
-    uint16_t st = rd16(R_INTRSTATUS);
-    if (st != 0)
-        wr16(R_INTRSTATUS, st);
+    /* Ack any latched interrupt status (polled mode). The MAC sits behind
+     * PCIe, so each read/write pair is a full PCIe transaction; rate-limit it
+     * instead of paying it on every poll. */
+    if ((_poll_seq++ & 63u) == 0) {
+        uint16_t st = rd16(R_INTRSTATUS);
+        if (st != 0)
+            wr16(R_INTRSTATUS, st);
+    }
+    _polling = 0;
 }
 
 int bsp_eth_pending_rx(void) {
@@ -358,6 +531,11 @@ int bsp_eth_read(void* buf, uint32_t size) {
 int bsp_eth_read_batch(void* buf, uint32_t size) {
     if (!_present || buf == NULL || _rxq_count == 0 || size == 0)
         return 0;
+    if (_rxq_count == 0) {
+        bsp_eth_poll();
+        if (_rxq_count == 0)
+            return -1;
+    }
     uint8_t* out = (uint8_t*)buf;
     uint32_t pos = 0;
     uint32_t frames = 0;
@@ -379,25 +557,57 @@ int bsp_eth_read_batch(void* buf, uint32_t size) {
 int bsp_eth_write(const void* buf, uint32_t size) {
     if (!_present || buf == NULL || size == 0 || size > ETH_BUF_SIZE)
         return 0;
+    uint64_t t0 = arch_ticks();
     uint32_t i = _tx_prod;
-    if (_tx_busy[i] && (_tx_desc[i].opts1 & DESC_OWN) == 0)
-        _tx_busy[i] = 0;
-    if (_tx_busy[i])
-        return 0;
+    if (_tx_free == 0) {
+        /* Ring reported full: the reap may simply be behind, so ask the
+           descriptor. This is the only non-cacheable read on the path. */
+        if (_tx_busy[i] && (_tx_desc[i].opts1 & DESC_OWN) == 0) {
+            _tx_busy[i] = 0;
+            _tx_free++;
+        }
+        if (_tx_free == 0)
+            return 0;
+    }
 
     memcpy(_tx_buf[i], buf, size);
     _tx_desc[i].addr = _tx_buf_phy[i];
     _tx_desc[i].opts2 = 0;
-    dma_barrier();
-    uint32_t eor = (i == ETH_RING_SIZE - 1) ? DESC_RINGEND : 0;
-    _tx_desc[i].opts1 = DESC_OWN | DESC_FIRST | DESC_LAST | eor |
-            (size & 0xffffu);
-    dma_barrier();
+    _tx_pend_len[_tx_pend_count++] = (uint16_t)size;
     _tx_busy[i] = 1;
+    _tx_free--;
     _tx_prod = (i + 1u) % ETH_RING_SIZE;
-    wr8(R_TXPOLL, NPQ);
     _tx_packets++;
+    _tx_write_ticks += arch_ticks() - t0;
+    _tx_write_calls++;
     return (int)size;
+}
+
+/*
+ * Hand the queued descriptors to the MAC. The payload and the ownership bit
+ * are published with one barrier each for the whole batch: a per-frame dsb sy
+ * has to wait for every outstanding access in the system, PCIe included, and
+ * measured ~20us per frame on Orin -- more than the copy it was protecting.
+ */
+void bsp_eth_kick_tx(void) {
+    if (!_present || _tx_pend_count == 0)
+        return;
+    uint64_t t0 = arch_ticks();
+    buf_range_clean(_tx_base, _tx_committed, _tx_pend_count);
+    dma_barrier();
+    uint32_t i = _tx_committed;
+    for (uint32_t n = 0; n < _tx_pend_count; n++) {
+        uint32_t eor = (i == ETH_RING_SIZE - 1) ? DESC_RINGEND : 0;
+        _tx_desc[i].opts1 = DESC_OWN | DESC_FIRST | DESC_LAST | eor |
+                (_tx_pend_len[n] & 0xffffu);
+        i = (i + 1u) % ETH_RING_SIZE;
+    }
+    dma_barrier();
+    _tx_committed = i;
+    _tx_pend_count = 0;
+    wr8(R_TXPOLL, NPQ);
+    _tx_kick_ticks += arch_ticks() - t0;
+    _tx_kick_calls++;
 }
 
 void bsp_eth_stats(char* buf, uint32_t size) {
@@ -411,12 +621,15 @@ void bsp_eth_stats(char* buf, uint32_t size) {
     snprintf(buf, size,
             "link=%s%s speed=%s phystatus=%02x chipcmd=%02x\n"
             "rx=%u tx=%u dropped=%u errors=%u qfull=%u queued=%u\n"
-            "rxcons=%u txprod=%u txconfig=%08x rxconfig=%08x cplus=%04x\n",
+            "rxcons=%u txprod=%u txconfig=%08x rxconfig=%08x cplus=%04x\n"
+            "txwrite=%llu ticks/%llu calls  txkick=%llu ticks/%llu calls\n",
             (ps & PHY_LINK) ? "up" : "down",
             (ps & PHY_FULLDUP) ? "/full" : "/half",
             speed, ps, rd8(R_CHIPCMD),
             _rx_packets, _tx_packets, _rx_dropped, _rx_errors,
             _rxq_full, _rxq_count,
             _rx_cons, _tx_prod, rd32(R_TXCONFIG), rd32(R_RXCONFIG),
-            rd16(R_CPLUSCMD));
+            rd16(R_CPLUSCMD),
+            (unsigned long long)_tx_write_ticks, (unsigned long long)_tx_write_calls,
+            (unsigned long long)_tx_kick_ticks, (unsigned long long)_tx_kick_calls);
 }

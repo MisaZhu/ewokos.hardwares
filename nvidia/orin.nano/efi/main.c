@@ -1334,8 +1334,28 @@ static void* net_try(const char* path, uint64_t max_size, uint64_t* size) {
 }
 
 static void* read_first(int which, uint64_t* size) {
-    /* Local compressed candidates first (same OLZ4 packing as the network
-     * path); a bad/missing .LZ4 falls through to the plain image. */
+    /* Network first: the local ESP copy cannot be verified or refreshed
+     * without a working board-side FAT32 driver, and a stale kernel there
+     * silently outranks whatever the server is offering.  Local stays as the
+     * fallback so a board with no network still boots. */
+    uint64_t max_size = (which == 0) ? (4ULL * 1024 * 1024)
+                                     : (128ULL * 1024 * 1024);
+    for (int i = 0; pxe_path_name(which, i); i++) {
+        const char* path = pxe_path_name(which, i);
+        con_puts("[uefi] try net ");
+        con_puts(path);
+        con_puts("\n");
+        void* p = net_try(path, max_size, size);
+        if (!p)
+            continue;
+        if (!path_is_lz4(path))
+            return p;
+        void* u = lz4_unwrap(p, size);
+        if (u)
+            return u;
+    }
+    /* Local compressed candidates (same OLZ4 packing as the network path); a
+     * bad/missing .LZ4 falls through to the plain image. */
     for (int i = 0; sfs_lz4_name(which, i); i++) {
         const char* path = sfs_lz4_name(which, i);
         con_puts("[uefi] try ");
@@ -1356,27 +1376,6 @@ static void* read_first(int which, uint64_t* size) {
         void* p = read_file_sfs(path, size);
         if (p)
             return p;
-    }
-    /* No local filesystem (PXE boot): fetch from the PXE server.  HTTP
-     * first (TCP stream, much faster than TFTP block lockstep); MTFTP4
-     * and PXE base-code remain as fallbacks.  Compressed (.lz4) ramfs
-     * candidates come first; a bad/missing compressed image falls through
-     * to the plain one. */
-    uint64_t max_size = (which == 0) ? (4ULL * 1024 * 1024)
-                                     : (128ULL * 1024 * 1024);
-    for (int i = 0; pxe_path_name(which, i); i++) {
-        const char* path = pxe_path_name(which, i);
-        con_puts("[uefi] try net ");
-        con_puts(path);
-        con_puts("\n");
-        void* p = net_try(path, max_size, size);
-        if (!p)
-            continue;
-        if (!path_is_lz4(path))
-            return p;
-        void* u = lz4_unwrap(p, size);
-        if (u)
-            return u;
     }
     return 0;
 }

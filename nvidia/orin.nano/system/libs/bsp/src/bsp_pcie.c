@@ -438,6 +438,50 @@ int bsp_pcie_cold_own(int ctl) {
     return 0;
 }
 
+/*
+ * Report the root port's negotiated link speed/width.
+ *
+ * Read through the DBI aperture (cfg_read32 with bus 0 / dev 0 is a plain
+ * memory-mapped read of the root port's own config space), never through the
+ * ECAM viewport: walking an endpoint's capability list there hit a register
+ * hole and took the driver down with a data abort.
+ */
+void bsp_pcie_link_info(void) {
+    /*
+     * Every access is a 32-bit read at a 4-byte aligned offset. Status (0x06)
+     * and Link Status (cap+0x12) are 16-bit fields in the upper half of an
+     * aligned word; reading them at their own offset is an unaligned access to
+     * Device memory and aborts.
+     */
+    static const struct { uint8_t bus, dev; const char *tag; } ports[] = {
+        {0, 0, "rp"}, {1, 0, "ep"},
+    };
+    for (int k = 0; k < 2; k++) {
+        uint8_t bus = ports[k].bus, dev = ports[k].dev;
+        uint32_t status = cfg_read32(bus, dev, 0, 0x04) >> 16;
+        if (!(status & (1u << 4)))          /* Capabilities List */
+            continue;
+        uint32_t ptr = cfg_read32(bus, dev, 0, 0x34) & 0xfc;
+        for (int i = 0; i < 24 && ptr >= 0x40 && ptr <= 0xfc; i++) {
+            uint32_t cap = cfg_read32(bus, dev, 0, ptr);
+            if ((cap & 0xff) == 0x10) {      /* PCI Express capability */
+                uint32_t lnkcap = cfg_read32(bus, dev, 0, ptr + 0x0c);
+                uint32_t lnksta = cfg_read32(bus, dev, 0, ptr + 0x10) >> 16;
+                uint32_t lnkctl2 = cfg_read32(bus, dev, 0, ptr + 0x30) & 0xffff;
+                klog("orin pcie: %s lnkcap=%08x (max gen%u x%u) "
+                        "lnksta=%04x (now gen%u x%u) lnkctl2=%04x (target gen%u)\n",
+                        ports[k].tag, lnkcap,
+                        (unsigned)(lnkcap & 0xf), (unsigned)((lnkcap >> 4) & 0x3f),
+                        lnksta,
+                        (unsigned)(lnksta & 0xf), (unsigned)((lnksta >> 4) & 0x3f),
+                        lnkctl2, (unsigned)(lnkctl2 & 0xf));
+                break;
+            }
+            ptr = (cap >> 8) & 0xfc;
+        }
+    }
+}
+
 int bsp_pcie_find_device(int ctl, uint16_t vendor, uint16_t device,
         orin_pcie_dev_t* out) {
     if (ctl < 0 || ctl > 1 || out == NULL)
