@@ -157,12 +157,16 @@ static int32_t x86_bios_e820_memory(uint64_t *usable_out) {
     return 0;
 }
 
-/* ---- ACPI MADT 解析 (优先于 MP 表; BIOS: 低内存固件表, UEFI: bootinfo 拷贝) ---- */
+/* ---- ACPI MADT 解析 (优先于 MP 表; BIOS: 固件 ACPI 表, UEFI: bootinfo 拷贝) ---- */
 #define ACPI_SIG_RSDP   0x2052545020445352ULL  /* "RSD PTR " */
 #define ACPI_SIG_APIC   0x43495041             /* "APIC" */
 #define MADT_ENTRY_LAPIC      0
 #define MADT_ENTRY_X2APIC     9
 #define MADT_LAPIC_ENABLED    0x01
+/* 这段在 sys_info_init_arch 中、切到内核页表之前运行, 只能直接读 boot.S 的
+ * boot_pd 恒等映射的物理 0-1GB, 表须整体落在其中。RSDP 在 1MB 以下,
+ * RSDT/MADT 则常在低端内存顶部 (SeaBIOS 在 -m 512 时约为 0x1FFE0000)。 */
+#define ACPI_EARLY_MAP_LIMIT  (1024 * MB)
 
 typedef struct __attribute__((packed)) {
     char signature[8];
@@ -180,7 +184,8 @@ typedef struct __attribute__((packed)) {
 static int32_t acpi_table_valid(const volatile uint8_t *tbl) {
     uint8_t sum = 0;
     uint32_t len = *(const volatile uint32_t *)(tbl + 4);
-    if (len < 36 || len > (1 * MB)) {
+    if (len < 36 || len > (1 * MB) ||
+            len > ACPI_EARLY_MAP_LIMIT - (uintptr_t)tbl) {
         return -1;
     }
     for (uint32_t i = 0; i < len; ++i) {
@@ -194,7 +199,7 @@ static int32_t acpi_rsdp_valid(const volatile uint8_t *p) {
     for (uint32_t i = 0; i < 20; ++i) {
         sum = (uint8_t)(sum + p[i]);
     }
-    return (sum == 0 && *(const volatile uint64_t *)(p + 8) == ACPI_SIG_RSDP) ? 0 : -1;
+    return (sum == 0 && *(const volatile uint64_t *)p == ACPI_SIG_RSDP) ? 0 : -1;
 }
 
 /* 在 [start, end) 中扫描 RSDP */
@@ -215,7 +220,7 @@ static const volatile uint8_t *acpi_find_madt(const volatile uint8_t *rsdp, uint
     const volatile uint32_t *rsdt_hdr = (const volatile uint32_t *)(uintptr_t)rsdt;
     uint32_t i;
 
-    if (rsdt == 0 || rsdt >= (1 * MB)) {
+    if (rsdt == 0 || rsdt > ACPI_EARLY_MAP_LIMIT - 36) {
         return NULL;
     }
     if (acpi_table_valid((const volatile uint8_t *)(uintptr_t)rsdt) != 0) {
@@ -225,7 +230,7 @@ static const volatile uint8_t *acpi_find_madt(const volatile uint8_t *rsdp, uint
     uint32_t n = (rsdt_len - 36) / 4;
     for (i = 0; i < n; ++i) {
         uint32_t tbl = rsdt_hdr[9 + i];    /* 36 字节头之后 */
-        if (tbl == 0 || tbl >= (1 * MB)) {
+        if (tbl == 0 || tbl > ACPI_EARLY_MAP_LIMIT - 36) {
             continue;
         }
         if (*(const volatile uint32_t *)(uintptr_t)tbl == ACPI_SIG_APIC &&
@@ -303,7 +308,7 @@ static void x86_uefi_madt_set(const volatile uint8_t *ptr, uint32_t len) {
     x86_uefi_madt_pending = 1;
 }
 
-/* 统一入口: 先 UEFI 拷贝, 再 BIOS 低内存 ACPI 表; 都没有则回退 MP 表 */
+/* 统一入口: 先 UEFI 拷贝, 再 BIOS 的 ACPI 表; 都没有则回退 MP 表 */
 static void x86_detect_mp_topology_inner(void);
 
 static void x86_detect_smp_topology(void) {
