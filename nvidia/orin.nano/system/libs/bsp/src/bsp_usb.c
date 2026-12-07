@@ -33,6 +33,88 @@ static bool _inited = false;
 static bool _dirty = false;
 static uint32_t _dev_count = 0;
 
+/* Root ports that are not routed on this board can latch CSC and even read
+ * back CCS=1 with nothing attached (seen on port 6): the scan then resets and
+ * retries forever and floods the console.  Quarantine a port after repeated
+ * attach failures and only re-probe it every BSP_USB_QUARANTINE_MS, so a real
+ * device plugged in later is still enumerated. */
+#define BSP_USB_PORT_FAIL_LIMIT 3
+#define BSP_USB_QUARANTINE_MS   30000
+#define BSP_USB_QUARANTINE_MAX_MS 600000
+
+static uint8_t  _port_fails[XHCI_MAX_PORTS + 1];
+static bool     _port_muted[XHCI_MAX_PORTS + 1];
+static bool     _port_bad[XHCI_MAX_PORTS + 1];
+static uint32_t _port_backoff_ms[XHCI_MAX_PORTS + 1];
+static uint64_t _port_next_probe_ms[XHCI_MAX_PORTS + 1];
+
+static uint64_t usb_now_ms(void) {
+    return kernel_tic_ms(0);
+}
+
+/* true while the port stays muted; clears itself once the re-probe is due. */
+static bool port_muted(int port) {
+    if (port < 1 || port > XHCI_MAX_PORTS || !_port_muted[port])
+        return false;
+    if (usb_now_ms() < _port_next_probe_ms[port])
+        return true;
+    _port_muted[port] = false;
+    _port_fails[port] = 0;
+    return false;
+}
+
+/* A port that never brings a device up is not routed on this board.  Once it
+ * proved that, a single failed re-probe quarantines it again and the backoff
+ * doubles, so the console stays usable and no enumeration failure escalates
+ * to a controller re-init that would tear down the working devices. */
+static void port_note_failure(int port) {
+    if (port < 1 || port > XHCI_MAX_PORTS)
+        return;
+    if (!_port_bad[port]) {
+        if (++_port_fails[port] < BSP_USB_PORT_FAIL_LIMIT)
+            return;
+        _port_bad[port] = true;
+    }
+    if (_port_muted[port])
+        return;
+    uint32_t backoff = _port_backoff_ms[port];
+    if (backoff == 0)
+        backoff = BSP_USB_QUARANTINE_MS;
+    else if (backoff < BSP_USB_QUARANTINE_MAX_MS)
+        backoff *= 2;
+    _port_backoff_ms[port] = backoff;
+    _port_muted[port] = true;
+    _port_next_probe_ms[port] = usb_now_ms() + backoff;
+    klog("bsp_usb: port %d quarantined (unrouted port?), re-probing every %d ms\n",
+            port, backoff);
+}
+
+static void port_note_success(int port) {
+    if (port < 1 || port > XHCI_MAX_PORTS)
+        return;
+    _port_fails[port] = 0;
+    _port_muted[port] = false;
+    _port_bad[port] = false;
+    _port_backoff_ms[port] = 0;
+}
+
+/* One-shot dump of every root port's PORTSC.  This board routes only the
+ * USB2-1 pad (onboard hub -> USB-A); the remaining xHCI root ports are not
+ * routed, yet one of them (port 6) reports CCS=1 with nothing attached.  SDHCI
+ * PORTSC: bit0 CCS, bit1 PED, bits 13:10 port speed. */
+static bool _ports_dumped = false;
+static void dump_root_ports(void) {
+    if (_ports_dumped)
+        return;
+    _ports_dumped = true;
+    for (int p = 1; p <= (int)_xhc.num_ports; p++) {
+        uint32_t sc = xhci_port_status(&_xhc, p);
+        klog("bsp_usb: port %d portsc=%08x ccs=%d ped=%d speed=%u\n",
+                p, sc, (int)(sc & 1u), (int)((sc >> 1) & 1u),
+                (unsigned)((sc >> 10) & 0xfu));
+    }
+}
+
 typedef struct {
     bool ready;
     bool claimed;
@@ -155,13 +237,24 @@ int bsp_usb_root_port_count(void) {
 bool bsp_usb_root_port_connected(int port) {
     if (!_xhc.present || port < 1 || port > (int)_xhc.num_ports)
         return false;
+    /* A quarantined port keeps latching CCS even though nothing is routed to
+     * it; the scan must not reset or attach it, or every pass reports an
+     * enumeration failure and escalates to a controller re-init. */
+    if (port_muted(port))
+        return false;
     return xhci_port_connected(&_xhc, port);
 }
 
 uint32_t bsp_usb_root_port_changes(void) {
     if (!_xhc.present)
         return 0;
-    return xhci_port_take_changes(&_xhc);
+    dump_root_ports();
+    uint32_t changes = xhci_port_take_changes(&_xhc);
+    for (int p = 1; p <= (int)_xhc.num_ports; p++) {
+        if ((changes & (1u << (p - 1))) && port_muted(p))
+            changes &= ~(1u << (p - 1));
+    }
+    return changes;
 }
 
 int bsp_usb_root_port_reset(int port) {
@@ -169,6 +262,7 @@ int bsp_usb_root_port_reset(int port) {
         return -1;
     int speed = xhci_port_reset(&_xhc, port);
     if (speed < 0) {
+        port_note_failure(port);
         klog("bsp_usb: root port=%d reset failed\n", port);
         return -1;
     }
@@ -199,10 +293,12 @@ bsp_usb_dev_t* bsp_usb_device_attach(int root_port, int speed,
     if (xhci_device_attach(&_xhc, hc_port, speed_to_xhci(speed),
             parent_hub != NULL ? &parent_hub->xdev : NULL, hub_port,
             &dev->xdev) != 0) {
+        port_note_failure(root_port);
         klog("bsp_usb: xhci attach failed port=%d speed=%d\n",
                 root_port, speed);
         return NULL;
     }
+    port_note_success(root_port);
     dev->used = true;
     _dev_count++;
     klog("bsp_usb: attached port=%d slot=%u speed=%d\n",

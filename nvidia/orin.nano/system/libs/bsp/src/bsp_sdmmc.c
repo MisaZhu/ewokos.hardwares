@@ -28,6 +28,7 @@
 #define SD_PRESENT      0x24
 #define SD_POWER        0x29
 #define SD_CLOCK        0x2c
+#define SD_TIMEOUT_CTRL 0x2e
 #define SD_SW_RESET     0x2f
 #define SD_INT_STATUS   0x30
 #define SD_INT_ENABLE   0x34
@@ -130,6 +131,10 @@ static uint16_t cmd_reg(int idx, int resp, int data, int crc, int idxchk) {
 static int sd_cmd(int idx, uint32_t arg, int resp, int crc, int idxchk,
         uint32_t* resp_out) {
     sd_clear_int();
+    /* The controller's reset value is the shortest timeout (2^13 SDCLK), which
+     * is far too tight once the card runs at 25MHz; give every command the
+     * maximum (2^27 SDCLK). */
+    wr8(SD_TIMEOUT_CTRL, 0x0e);
     wr32(SD_ARG, arg);
     wr16(SD_CMD, cmd_reg(idx, resp, 0, crc, idxchk));
     if (sd_wait(INT_CMD_COMPLETE) != 0)
@@ -209,6 +214,7 @@ static void sd_pad_autocal(void) {
 
 static int sd_data_xfer(int write, uint32_t addr, void* buf) {
     sd_clear_int();
+    wr8(SD_TIMEOUT_CTRL, 0x0e);
     wr16(SD_BLK_SIZE, 512);
     wr16(SD_BLK_COUNT, 1);
     wr16(SD_XFER_MODE, write ? 0x00 : 0x10);       /* PIO, direction */
@@ -387,20 +393,31 @@ int bsp_sdmmc_init(void) {
     }
     klog("orin sdmmc: card selected rca=%04x\n", _rca);
 
-    /* Capacity from CSD. */
-    if ((csd[0] >> 30) == 1) {           /* CSD v2 (SDHC/SDXC) */
-        uint32_t c_size = ((csd[1] & 0x3f) << 16) | (csd[2] >> 16);
+    /* Capacity from CSD.  sd_cmd() fills resp_out[0..3] from RESPONSE0..3 and
+     * SDHCI returns the 136-bit R2 response right-aligned there, so the 8-bit
+     * header (start / transmission / command index) pushes the CSD down by one
+     * byte: CSD word N is (resp[N] << 8) | (resp[N-1] >> 24). */
+    uint32_t w0 = (csd[3] << 8) | (csd[2] >> 24);   /* CSD [127:96] */
+    uint32_t w1 = (csd[2] << 8) | (csd[1] >> 24);   /* CSD [95:64]  */
+    uint32_t w2 = (csd[1] << 8) | (csd[0] >> 24);   /* CSD [63:32]  */
+    klog("orin sdmmc: csd=%08x %08x %08x %08x\n",
+            csd[0], csd[1], csd[2], csd[3]);
+    if ((w0 >> 30) == 1) {                /* CSD v2 (SDHC/SDXC) */
+        uint32_t c_size = ((w1 & 0x3f) << 16) | (w2 >> 16);  /* bits [69:48] */
         _sectors = (uint64_t)(c_size + 1) * 1024u;
-    } else {                             /* CSD v1 (SDSC) */
-        uint32_t c_size = ((csd[1] & 0x3ff) << 2) | (csd[2] >> 30);
-        uint32_t mult = 1u << (((csd[2] >> 15) & 0x7) + 2);
-        uint32_t read_bl = (csd[1] >> 16) & 0xf;
+    } else {                              /* CSD v1 (SDSC) */
+        uint32_t c_size = ((w1 & 0x3ff) << 2) | (w2 >> 30);  /* bits [73:62] */
+        uint32_t mult = 1u << (((w2 >> 15) & 0x7) + 2);      /* bits [49:47] */
+        uint32_t read_bl = (w1 >> 16) & 0xf;                 /* bits [83:80] */
         _sectors = (uint64_t)(c_size + 1) * mult * (1u << read_bl) / 512u;
     }
 
     if (!_sdhc)
         sd_cmd(16, 512, RESP_48, 1, 1, NULL);   /* SET_BLOCKLEN for SDSC */
     sd_set_clock(25000000);              /* 25MHz operational clock */
+    /* Tegra pad drive-strength calibration is clock dependent: redo it for the
+     * operational clock, otherwise 25MHz runs with 400kHz pad settings. */
+    sd_pad_autocal();
 
     _ready = 1;
     klog("orin sdmmc: card ready %s, %llu MB, rca=%04x\n",

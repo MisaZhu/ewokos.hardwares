@@ -8,16 +8,21 @@
 #include <qcom8gen3_platform.h>
 
 /*
- * Orin Nano user-space storage backend: the firmware boot RAM disk only.
- * This bring-up port has no persistent-disk driver, so every libsd consumer
- * (init's readfs, sdfsd) is served from the INITRAMFS.IMG the UEFI loader
- * handed over through bootinfo (published by the kernel as pd->rd).
+ * Orin Nano user-space storage backend.
+ *
+ * The physical microSD (SDMMC1, SDHCI) is preferred so sdfsd can mount a
+ * persistent rootfs from the card.  When no card is present the backend falls
+ * back to the firmware boot RAM disk the UEFI loader handed over through
+ * bootinfo (published by the kernel as pd->rd), which is what the self-root
+ * bring-up path needs.  init's readfs() reads the boot image through
+ * bsp_bootfs, so it does not depend on which backend wins here.
  */
 
 #define ORIN_RD_VA 0x60000000ULL
 
 static uint8_t* _rd_va = NULL;
 static uint32_t _rd_size = 0;
+static int _physical_sd = 0;
 
 /* libsd init callback.  May be called once per process (init calls it again
  * in each forked child): SYS_MEM_MAP_NOCACHE windows belong to one address space and
@@ -25,6 +30,13 @@ static uint32_t _rd_size = 0;
 static int32_t storage_init(void) {
     sys_info_t sysinfo;
     const qcom8gen3_platform_data_t* pd;
+
+    if (bsp_sdmmc_init() == 0) {
+        _rd_va = NULL;
+        _rd_size = 0;
+        _physical_sd = 1;
+        return 0;
+    }
 
     if (sys_get_sys_info(&sysinfo) != 0)
         return -1;
@@ -39,6 +51,7 @@ static int32_t storage_init(void) {
 
     _rd_va = (uint8_t*)(uintptr_t)ORIN_RD_VA;
     _rd_size = pd->rd.size;
+    _physical_sd = 0;
     return 0;
 }
 
@@ -46,6 +59,8 @@ static int32_t storage_read_sectors(int32_t sector, void* buf,
         uint32_t count) {
     if (sector < 0 || buf == NULL || count == 0)
         return -1;
+    if (_physical_sd)
+        return bsp_sdmmc_read_blocks((uint32_t)sector, buf, count);
     uint64_t off = (uint64_t)(uint32_t)sector * 512ULL;
     uint64_t bytes = (uint64_t)count * 512ULL;
     if (_rd_va == NULL || off + bytes < off || off + bytes > _rd_size)
@@ -62,6 +77,8 @@ static int32_t storage_write_sectors(int32_t sector, const void* buf,
         uint32_t count) {
     if (sector < 0 || buf == NULL || count == 0)
         return -1;
+    if (_physical_sd)
+        return bsp_sdmmc_write_blocks((uint32_t)sector, buf, count);
     uint64_t off = (uint64_t)(uint32_t)sector * 512ULL;
     uint64_t bytes = (uint64_t)count * 512ULL;
     if (_rd_va == NULL || off + bytes < off || off + bytes > _rd_size)

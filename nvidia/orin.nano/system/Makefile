@@ -13,6 +13,11 @@ INST_DIR = /usr/local/ewokos
 BUILD_DIR = $(SYS_ROOT_DIR)/build_$(ARCH)/$(HW)
 TARGET_DIR = $(BUILD_DIR)/rootfs
 
+# GA10B GPU firmware blobs (NVIDIA proprietary, extracted from the L4T
+# nvidia-l4t-firmware deb).  Kept OUTSIDE the repo, same path ../efi packs into
+# the boot RAMFS; the persistent rootfs needs it too for ga10b_probe().
+GPU_FW_DIR ?= /Users/tony/work/gpu-fw/ga10b
+
 # Bring-up port: console-only basic system (serial shell on the boot RAMFS)
 # plus the shared USB host stack (xHCI + usbhostd + HID + MSC FAT32).
 all: basic usb
@@ -52,6 +57,18 @@ basic_sys: kernel_heads ewok_heads platform_headers
 	@cp -p firmware/vic.bin firmware/LICENCE.nvidia $(TARGET_DIR)/drivers/$(HW)/firmware/
 	@mkdir -p ${TARGET_DIR}/etc
 	@cp -Rp etc/basic/. ${TARGET_DIR}/etc/
+	# ops.cubin next to the models: llm needs it, and the boot image's
+	# /boot/fs/kuda copy is not reachable from the persistent root.
+	@mkdir -p $(TARGET_DIR)/models
+	@cp -p $(ewokos)/projects/kuda/cubin/ops.cubin $(TARGET_DIR)/models/
+	# GA10B firmware at the libga10b default path: ga10b_probe() gates the GPU
+	# backend on /fs/nvidia/ga10b, so without it every KUDA app silently falls
+	# back to the CPU simulation backend.
+	@if [ -d "$(GPU_FW_DIR)" ]; then \
+		mkdir -p $(TARGET_DIR)/fs/nvidia/ga10b; \
+		cp -p "$(GPU_FW_DIR)"/*.bin "$(GPU_FW_DIR)"/*.prod \
+			$(TARGET_DIR)/fs/nvidia/ga10b/; \
+	fi
 
 # Shared USB host stack on the machine bsp_usb contract: usbhostd does
 # enumeration/hub/HID fan-out, hid_keybd/hid_moused consume reports,
