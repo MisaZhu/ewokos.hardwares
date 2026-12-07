@@ -1,14 +1,16 @@
 #include <dev/sd.h>
 #include <kernel/hw_info.h>
+#include <kstring.h>
 #include "cfi.h"
 
 
-#define INITRD_RAM_ADDR (0xc0000000 + 0x8000)
+/* must match INITRD_RAM_VADDR in hw_info_arch.c (arch_vm maps the window) */
+#define INITRD_RAM_ADDR 0xF0000000
 flash_info_t  finfo; 
 
 static uint32_t gCacheSector = 0;
 int32_t sd_init(void) {
-    // finfo.base = 0xC0008000;
+    // finfo.base = 0xD0000000;
     // finfo.chipwidth = 1;
     // finfo.portwidth = 2;
     // finfo.chip_lsb = 0;

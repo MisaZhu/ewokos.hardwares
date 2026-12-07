@@ -4,6 +4,10 @@ export HW=virt
 export ARCH=riscv
 #export ARCH_VER=v7
 
+ifeq ($(FS),)
+FS=ext3
+endif
+
 EWOKOS_ROOT_DIR = ../../..
 
 # default to parallel build; sub-makes share the jobserver via $(MAKE)
@@ -25,7 +29,7 @@ all: x_sys
 
 include $(SYS_ROOT_DIR)/platform/make.inc
 
-DIRS = libs $(SYS_ROOT_DIR)/basic $(SYS_ROOT_DIR)/gui drivers $(SYS_ROOT_DIR)/xwin
+DIRS = libs $(SYS_ROOT_DIR)/basic $(SYS_ROOT_DIR)/gui drivers $(SYS_ROOT_DIR)/network $(SYS_ROOT_DIR)/xwin
 
 # parallel phases with the same ordering the old serial loop guaranteed
 prep:
@@ -40,7 +44,10 @@ $(SYS_ROOT_DIR)/gui: $(SYS_ROOT_DIR)/basic
 	@$(MAKE) -C $(SYS_ROOT_DIR)/gui
 drivers: $(SYS_ROOT_DIR)/gui
 	@$(MAKE) -C drivers
-$(SYS_ROOT_DIR)/xwin: $(SYS_ROOT_DIR)/gui
+# xwin's xcores links libsocket.a, which the shared network phase builds
+$(SYS_ROOT_DIR)/network: $(SYS_ROOT_DIR)/gui
+	@$(MAKE) -C $(SYS_ROOT_DIR)/network
+$(SYS_ROOT_DIR)/xwin: $(SYS_ROOT_DIR)/network
 	@$(MAKE) -C $(SYS_ROOT_DIR)/xwin
 
 x_sys: $(DIRS)
@@ -48,9 +55,42 @@ x_sys: $(DIRS)
 	@cp -Rp etc/. ${TARGET_DIR}/etc/
 	@$(MAKE) final
 
-.PHONY: x_sys prep libs drivers $(DIRS)
+HW_KERNEL_DIR = ../kernel
 
-CLEAN_DIRS = libs drivers $(SYS_ROOT_DIR)/xwin $(SYS_ROOT_DIR)/gui $(SYS_ROOT_DIR)/basic
+kernel:
+	$(MAKE) -C $(HW_KERNEL_DIR)
+
+kclean:
+	$(MAKE) -C $(HW_KERNEL_DIR) clean
+
+# raw ext2/ext3 rootfs image (no partition table: the kernel's
+# get_rootfs_entry falls back to sector 0), same layout as porting.qemu's
+# sd target. QEMU loads it at 0xe0000000 (kernel/config.mk); 512MB matches
+# the initrd window mapped in kernel bsp/hw_info_arch.c.
+SD = root_$(ARCH).img
+sd:
+	@echo "\n====building ${FS} format sdcard image===="
+#512M ext2/ext3 sd
+	rm -fr ${SD}
+	dd if=/dev/zero of=${SD} bs=1k count=512k
+#make ext2/ext3 fs with: block_size=4096 inode_size=128
+	mke2fs -t ${FS} -b 4096 -I 128 ${SD}
+
+	cd $(FINAL_DIR); \
+	find . -type f | e2cp -ap -G0 -O0 -d ../${SD}:/
+
+	@echo "==== ${FS} format sdcard image created  ====\n"
+
+# package on demand when run is asked for without a prior make sd
+$(SD):
+	$(MAKE) sd
+
+run: kernel $(SD)
+	$(MAKE) -C $(HW_KERNEL_DIR) run
+
+.PHONY: x_sys prep libs drivers $(DIRS) kernel kclean sd run
+
+CLEAN_DIRS = libs drivers $(SYS_ROOT_DIR)/xwin $(SYS_ROOT_DIR)/gui $(SYS_ROOT_DIR)/network $(SYS_ROOT_DIR)/basic
 clean:
 ifneq ($(CLEAN_PROJS_ONLY),)
 	@$(MAKE) projs_clean PROJ_CLEAN_DIRS="$(PROJ_GOALS)"

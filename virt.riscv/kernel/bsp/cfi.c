@@ -1,6 +1,9 @@
 
 #include "cfi.h"
 #include <mm/mmudef.h>
+#include <mm/mmu.h>
+#include <kernel/system.h>
+#include <kprintf.h>
 
 #define debug printf
 
