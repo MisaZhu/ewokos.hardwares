@@ -34,5 +34,5 @@ void trap_init(void){
 void _boot_start(void) {
     trap_init();
     set_boot_pgt();
-    load_boot_pgt(startup_page);
+    load_boot_pgt((uint64_t)startup_page);
 }

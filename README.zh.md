@@ -96,7 +96,7 @@ rootfs 按层组装 —— `basic` → `network` → `gui` → `x` —— `sd` �
 | `miyoo/` | Miyoo 掌机 · Allwinner sunxi | `arm` v7 (Cortex-A7) | 无（framebuffer） | yes | 真实硬件 | 活跃掌机移植 |
 | `orangepi/` | Orange Pi · Allwinner | `arm` v7 | 无（framebuffer） | no | QEMU (`raspi2b`) + 真实硬件 | 在树移植 |
 | `lego.ev3/` | LEGO Mindstorms EV3 · ARM926EJ-S | `arm` v5 | 无（framebuffer） | no | QEMU (`versatilepb`) + 真实硬件 | 在树移植 |
-| `virt.riscv/` | QEMU RISC-V `virt` | `rv64` | 无 | no | QEMU | 内核 + 桌面 bring-up |
+| `virt.riscv/` | QEMU RISC-V `virt` | `rv64` | 无 | yes（4 核） | QEMU（MTTCG） | 活跃 SMP 桌面移植 |
 | `x86/` | x86 / x86_64 PC | `x86` (`x64`) | 无（VBE/framebuffer） | yes（4 核） | QEMU (`pc`) | 机器本地内核 + 系统 |
 
 Raspberry Pi 家族使用 VideoCore，`qcom/8gen3` 驱动 Adreno 690，
@@ -235,10 +235,13 @@ EV3、RISC-V 和 x86 移植驱动普通 framebuffer，走软件/NEON/SSE 的
 
 ### `virt.riscv/` — QEMU RISC-V virt
 
-- **配置**：`ARCH=rv64`、`-march=rv64g_zifencei`、`SMP=no`、`DEBUG=yes`；
-  QEMU `virt` 在 `0xe0000000` 加载 `root.ext2`。
-- **libs**：`arch_virt`（`sd`）+ `bsp`。base、GUI、X 流程齐备；网络集成
-  比 `porting.qemu` 轻量。
+- **配置**：`ARCH=rv64`、`-march=rv64g_zifencei`、`SMP=yes`（4 核）、
+  `DEBUG=no`（-O2）；QEMU `virt` 以 MTTCG 运行（`-accel tcg,thread=multi`、
+  `-cpu rv64,zihintpause=true`，内核自旋锁依赖 pause 提示），在
+  `0xe0000000` 加载 `root_riscv.img`。
+- **libs**：`arch_virt`（`sd`、`virtio`、`framebuffer`、`fw_cfg`、`dma`）+
+  `bsp`。驱动：`fbdisplayd`（经 fw_cfg 的 ramfb 扫描输出）、`keybd`/`moused`
+  （virtio-input）。base、GUI、X 流程齐备；网络集成比 `porting.qemu` 轻量。
 
 ### `x86/` — x86 / x86_64 PC
 

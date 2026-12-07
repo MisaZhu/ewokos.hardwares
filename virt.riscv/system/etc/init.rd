@@ -1,10 +1,48 @@
-@/bin/ipcserv /drivers/virt/virt_uartd   /dev/tty0
+@export TZ=CST-8
+@/bin/ipcserv /drivers/logd  /dev/log
+#@/bin/ipcserv /drivers/virt/g2dd     /dev/g2d
 
-$
+@/bin/ipcserv /drivers/virt/virt_uartd /dev/tty0
+@/bin/ipcserv /sbin/sessiond
+@/bin/bgrun /bin/session -r -t /dev/tty0
 
-@/bin/ipcserv /drivers/timerd               
-@/bin/ipcserv /drivers/nulld                /dev/null
-@/bin/ipcserv /drivers/piped                /dev/pipe0
-@/bin/ipcserv /drivers/ramfsd               /tmp
+@/bin/ipcserv /drivers/displaymand
+@/bin/ipcserv /drivers/virt/fbdisplayd  /dev/disp0
+@/bin/ipcserv /drivers/fontd
 
-@/bin/bgrun /bin/session -r
+@/bin/ipcserv /sbin/splashd -w 320 -h 240 -f 12 -d
+@/bin/splash -i /usr/system/images/logos/ewokos.png -m "start..."
+
+@/bin/splash -m "start /dev/timer" -p 30
+@/bin/ipcserv /drivers/timerd
+
+@/bin/splash -m "start /dev/keyb0" -p 50
+@/bin/ipcserv /drivers/virt/keybd   /dev/keyb0
+@/bin/ipcserv /drivers/vkeybd   /dev/vkeyb
+
+@/bin/splash -m "start /dev/mouse0" -p 60
+@/bin/ipcserv /drivers/virt/moused  /dev/mouse0
+
+@/bin/splash -m "start /dev/timed" -p 70
+@/bin/ipcserv /drivers/timed    /dev/time
+
+@/bin/splash -m "start /dev/null" -p 73
+@/bin/ipcserv /drivers/nulld           /dev/null
+
+@/bin/splash -m "mount /tmp" -p 74
+@/bin/ipcserv /drivers/piped           /dev/pipe0
+@/bin/ipcserv /drivers/ramfsd          /tmp
+
+@/bin/splash -m "load fonts" -p 80
+@/bin/load_font
+
+@/bin/splash -m "start xmouse" -p 90
+@/bin/bgrun /sbin/x/xmouse /dev/mouse0
+
+@/bin/splash -m "start xim" -p 95
+@/bin/bgrun /sbin/x/xim_none /dev/vkeyb
+
+@/bin/splash -m "startx" -p 100
+@/bin/ipcserv /drivers/xserverd        /dev/x
+
+@/bin/bgrun /bin/x/xsession misa
