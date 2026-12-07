@@ -100,7 +100,7 @@ validation depth varies by board.
 | `miyoo/` | Miyoo handheld · Allwinner sunxi | `arm` v7 (Cortex-A7) | none (framebuffer) | yes | Real HW | Active handheld port |
 | `orangepi/` | Orange Pi · Allwinner | `arm` v7 | none (framebuffer) | no | QEMU (`raspi2b`) + real HW | In-tree port |
 | `lego.ev3/` | LEGO Mindstorms EV3 · ARM926EJ-S | `arm` v5 | none (framebuffer) | no | QEMU (`versatilepb`) + real HW | In-tree port |
-| `virt.riscv/` | QEMU RISC-V `virt` | `rv64` | none | no | QEMU | Kernel + desktop bring-up |
+| `virt.riscv/` | QEMU RISC-V `virt` | `rv64` | none | yes (4 cores) | QEMU (MTTCG) | Active SMP desktop port |
 | `x86/` | x86 / x86_64 PC | `x86` (`x64`) | none (VBE/framebuffer) | yes (4 cores) | QEMU (`pc`) | Machine-local kernel + system |
 
 The Raspberry Pi families use VideoCore, `qcom/8gen3` drives an Adreno 690 and
@@ -238,10 +238,14 @@ RISC-V, and x86 ports drive a plain framebuffer with the software/NEON/SSE
 
 ### `virt.riscv/` — QEMU RISC-V virt
 
-- **Config**: `ARCH=rv64`, `-march=rv64g_zifencei`, `SMP=no`, `DEBUG=yes`; QEMU
-  `virt` loads `root.ext2` at `0xe0000000`.
-- **libs**: `arch_virt` (`sd`) + `bsp`. Base, GUI, and X flow are present;
-  network integration is lighter than `porting.qemu`.
+- **Config**: `ARCH=rv64`, `-march=rv64g_zifencei`, `SMP=yes` (4 cores),
+  `DEBUG=no` (-O2); QEMU `virt` runs MTTCG (`-accel tcg,thread=multi`,
+  `-cpu rv64,zihintpause=true` for the kernel's pause-hint spinlock) and
+  loads `root_riscv.img` at `0xe0000000`.
+- **libs**: `arch_virt` (`sd`, `virtio`, `framebuffer`, `fw_cfg`, `dma`) +
+  `bsp`. Drivers: `fbdisplayd` (ramfb scan-out via fw_cfg), `keybd`/`moused`
+  (virtio-input). Base, GUI, and X flow are present; network integration
+  is lighter than `porting.qemu`.
 
 ### `x86/` — x86 / x86_64 PC
 
