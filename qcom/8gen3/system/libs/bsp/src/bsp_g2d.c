@@ -78,9 +78,8 @@
 static int g_g2d_avail = 0;   /* 0 = unprobed, 1 = available, -1 = unavailable */
 
 static int adreno_opted_in(void) {
-	/* Match the 3D gate: serial tests use /tmp/adreno.cfg because the
-	   board's command transport does not provide a POSIX shell. */
-	return adreno_flag("ADRENO_ENABLE");
+	/* Match the 3D gate: on by default, ADRENO_ENABLE=0 disables. */
+	return adreno_enabled("ADRENO_ENABLE");
 }
 
 /* Probe the Adreno A2D path once (idempotent + latched).  Returns 1 when the

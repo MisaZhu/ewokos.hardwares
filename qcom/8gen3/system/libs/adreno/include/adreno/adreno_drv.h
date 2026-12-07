@@ -97,6 +97,8 @@ adreno_dev_t* adreno_dev(void);
 
 /* Runtime opt-in/config parser used by g2dd and fixed platform settings. */
 int adreno_flag(const char *name);
+/* Same sources, inverted default: on unless explicitly "0" (GPU acceleration). */
+int adreno_enabled(const char *name);
 int adreno_cfg_int(const char *name, int def);
 
 int  adreno_rpmh_interconnect_vote(void);

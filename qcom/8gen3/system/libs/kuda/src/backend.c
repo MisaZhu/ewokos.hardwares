@@ -62,8 +62,8 @@ static size_t total_mem(void)
 static int q8b_probe(void)
 {
     const char *enable = getenv("ADRENO_ENABLE");
-    if (!enable) {
-        klog("kuda: ADRENO_ENABLE is not set\n");
+    if (enable != NULL && enable[0] == '0' && enable[1] == '\0') {
+        klog("kuda: ADRENO_ENABLE=0, staying on the CPU simulator\n");
         return 0;
     }
     uint32_t version = 0;

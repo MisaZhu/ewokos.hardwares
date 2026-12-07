@@ -42,7 +42,7 @@ static int cl_ensure(void) {
 	}
 	if (g_cl_ready != 0)
 		return g_cl_ready == 1;
-	if (!adreno_flag("ADRENO_ENABLE")) {
+	if (!adreno_enabled("ADRENO_ENABLE")) {
 		g_cl_ready = -1;
 		return 0;
 	}

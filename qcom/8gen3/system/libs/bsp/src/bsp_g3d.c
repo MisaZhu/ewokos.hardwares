@@ -106,10 +106,9 @@
 static int g_g3d_ready = 0;
 
 static int adreno_opted_in(void) {
-	/* getenv("ADRENO_ENABLE") == "1" (init.rd) or an ADRENO_ENABLE=1 line in
-	   /tmp/adreno.cfg, so an ssh-based harness can trigger the bring-up
-	   without a shell. */
-	return adreno_flag("ADRENO_ENABLE");
+	/* GPU acceleration is on by default; ADRENO_ENABLE=0 (init.rd @export or
+	   an ADRENO_ENABLE=0 line in /tmp/adreno.cfg) turns it off. */
+	return adreno_enabled("ADRENO_ENABLE");
 }
 
 /* Probe the Adreno 690 datapath once (idempotent + latched).  Returns 1

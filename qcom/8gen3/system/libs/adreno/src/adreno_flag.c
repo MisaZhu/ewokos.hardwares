@@ -62,6 +62,51 @@ int adreno_flag(const char *name)
 	return 0;
 }
 
+/* GPU acceleration is on by default: only an explicit "0" (environment or a
+ * "NAME=0" line in /tmp/adreno.cfg) turns it off.  adreno_flag() keeps the
+ * historical opt-in behaviour for the other bring-up switches. */
+int adreno_enabled(const char *name)
+{
+	const char *v;
+	int size = 0;
+	char *buf;
+	char *p, *end;
+	size_t n;
+
+	if (name == NULL || name[0] == '\0')
+		return 0;
+
+	v = getenv(name);
+	if (v != NULL && v[0] == '0' && v[1] == '\0')
+		return 0;
+
+	buf = vfs_readfile(ADRENO_CFG_PATH, &size);
+	if (buf == NULL || size <= 0) {
+		if (buf)
+			free(buf);
+		return 1;
+	}
+
+	n = strlen(name);
+	p = buf;
+	end = buf + size;
+	while (p < end) {
+		char *e = p;
+		while (e < end && *e != '\n' && *e != '\r')
+			e++;
+		if ((size_t)(e - p) >= n + 2 &&
+		    strncmp(p, name, n) == 0 &&
+		    p[n] == '=' && p[n + 1] == '0') {
+			free(buf);
+			return 0;
+		}
+		p = (e < end) ? e + 1 : end;
+	}
+
+	free(buf);
+	return 1;
+}
+
 /* Numeric switch: getenv(name) or a "name=<number>" line in /tmp/adreno.cfg.
    Used where the value is not a boolean (e.g. ADRENO_GFX_CORNER=4). */
 int adreno_cfg_int(const char *name, int def)
