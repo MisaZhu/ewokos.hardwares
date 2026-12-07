@@ -320,8 +320,10 @@ static CUresult ga10b_memset_d8(CUcontext ctx, CUdeviceptr dst, unsigned char v,
 
 static CUresult ga10b_memset_d32(CUcontext ctx, CUdeviceptr dst, unsigned int v, size_t n)
 {
+    if (n > SIZE_MAX / sizeof(uint32_t) || (dst & 3))
+        return KUDA_ERROR_INVALID_VALUE;
     void *p = ga10b_range(ctx, dst, n * sizeof(uint32_t));
-    if (!p || (dst & 3))
+    if (!p)
         return KUDA_ERROR_INVALID_VALUE;
     ga10b_cpu_write_begin(ctx);
     uint32_t *w = (uint32_t *)p;
@@ -397,8 +399,8 @@ static CUresult ga10b_stream_wait_event(CUcontext ctx, CUstream s, CUevent ev, u
 
 static CUresult ga10b_event_create(CUevent ev)
 {
-    ev->be_priv = calloc(1, sizeof(struct timespec));
-    return ev->be_priv ? KUDA_SUCCESS : KUDA_ERROR_OUT_OF_MEMORY;
+    ev->be_priv = NULL;
+    return KUDA_SUCCESS;
 }
 
 static CUresult ga10b_event_destroy(CUevent ev)
@@ -413,9 +415,20 @@ static CUresult ga10b_event_record(CUevent ev, CUstream s)
     (void)s;
     /* the event marks the point where the work queued so far has finished */
     CUresult r = ga10b_drain();
+    if (r != KUDA_SUCCESS)
+        return r;
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0)
+        return KUDA_ERROR_UNKNOWN;
     struct timespec *ts = (struct timespec *)ev->be_priv;
-    clock_gettime(CLOCK_MONOTONIC, ts);
-    return r;
+    if (!ts) {
+        ts = (struct timespec *)malloc(sizeof(*ts));
+        if (!ts)
+            return KUDA_ERROR_OUT_OF_MEMORY;
+        ev->be_priv = ts;
+    }
+    *ts = now;
+    return KUDA_SUCCESS;
 }
 
 static CUresult ga10b_event_sync(CUevent ev)
@@ -434,8 +447,8 @@ static CUresult ga10b_event_elapsed(CUevent a, CUevent b, float *ms)
 {
     const struct timespec *ta = (const struct timespec *)a->be_priv;
     const struct timespec *tb = (const struct timespec *)b->be_priv;
-    if (ta->tv_sec == 0 || tb->tv_sec == 0)
-        return KUDA_ERROR_INVALID_VALUE; /* never recorded */
+    if (!ta || !tb)
+        return KUDA_ERROR_INVALID_HANDLE; /* never recorded */
     *ms = (float)((double)(tb->tv_sec - ta->tv_sec) * 1e3 +
                   (double)(tb->tv_nsec - ta->tv_nsec) * 1e-6);
     return KUDA_SUCCESS;
