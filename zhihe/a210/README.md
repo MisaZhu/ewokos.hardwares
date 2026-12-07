@@ -3,7 +3,7 @@
 This experimental target checks firmware handoff and early serial output for
 an EwokOS port. The probe runs in supervisor mode using the board's existing
 OpenSBI and U-Boot, checks the supplied device tree, writes to the
-firmware-initialized UART4, and stops. Physical board validation is pending.
+firmware-initialized UART4, and stops.
 
 ## Build
 
