@@ -667,10 +667,10 @@ static int run_gemv_rms(CUmodule mod)
 	return 0;
 }
 
-static int run_attention_long(CUmodule mod)
+static int run_attention_long(CUmodule mod, int heads, int kv_heads, int dim)
 {
-	int heads = 2, kv_heads = 1, dim = 64, max_len = 2049;
-	size_t qn = heads * dim, kvn = (size_t)max_len * dim;
+	int max_len = 2049;
+	size_t qn = heads * dim, kvn = (size_t)max_len * kv_heads * dim;
 	float *q = malloc(qn * sizeof(*q));
 	float *k = malloc(kvn * sizeof(*k));
 	float *v = malloc(kvn * sizeof(*v));
@@ -692,15 +692,16 @@ static int run_attention_long(CUmodule mod)
 	CHECK(kuMemcpyHtoD(dq, q, qn * sizeof(float)));
 	CHECK(kuMemcpyHtoD(dk, k, kvn * sizeof(float)));
 	CHECK(kuMemcpyHtoD(dv, v, kvn * sizeof(float)));
-	const int lens[] = { 64, 2048, 2049 };
+	const int lens[] = { 30, 63, 64, 65, 127, 128, 512, 1203, 2048, 2049 };
 	const float caps[] = { 0.0f, 20.0f };
 	for (unsigned ci = 0; ci < 2; ci++) {
 		float cap = caps[ci];
 		CUfunction fn;
 		CHECK(kuModuleGetFunction(&fn, mod, cap > 0 ?
 		                          "attention_decode_gqa_sc" : "attention_decode_gqa"));
-		for (unsigned li = 0; li < 3; li++) {
+		for (unsigned li = 0; li < sizeof(lens) / sizeof(lens[0]); li++) {
 			int plen = lens[li], start = 0;
+			CHECK(kuMemsetD32(dy, 0x7fc00123u, qn));
 			float scale = 1.0f / sqrt((double)dim);
 			void *plain[] = { &dq, &dk, &dv, &dy, &heads, &kv_heads,
 			                  &dim, &plen, &start, &scale };
@@ -714,7 +715,8 @@ static int run_attention_long(CUmodule mod)
 				for (int p = 0; p < plen; p++) {
 					double s = 0;
 					for (int d = 0; d < dim; d++)
-						s += (double)q[h * dim + d] * k[p * dim + d];
+						s += (double)q[h * dim + d] *
+						     k[(p * kv_heads + h * kv_heads / heads) * dim + d];
 					s *= scale;
 					if (cap > 0)
 						s = cap * tanh(s / cap);
@@ -729,17 +731,19 @@ static int run_attention_long(CUmodule mod)
 				for (int d = 0; d < dim; d++) {
 					double expected = 0;
 					for (int p = 0; p < plen; p++)
-						expected += scores[p] * v[p * dim + d];
+						expected += scores[p] *
+						            v[(p * kv_heads + h * kv_heads / heads) * dim + d];
 					expected /= sum;
 					float tol = 1e-4f * (1.0f + fabs(expected));
-					if (fabs(out[h * dim + d] - expected) > tol) {
+					if (!isfinite(out[h * dim + d]) || fabs(out[h * dim + d] - expected) > tol) {
 						klog("attention long mismatch len=%d cap=%g head=%d dim=%d got=%f expected=%f\n",
 						     plen, cap, h, d, out[h * dim + d], expected);
 						return 1;
 					}
 				}
 			}
-			klog("attention len=%d cap=%g: OK\n", plen, cap);
+			klog("attention heads=%d kv=%d dim=%d len=%d cap=%g: OK\n",
+			     heads, kv_heads, dim, plen, cap);
 		}
 	}
 	kuMemFree(dq); kuMemFree(dk); kuMemFree(dv); kuMemFree(dy);
@@ -789,13 +793,13 @@ static int run_gemv_cols(CUmodule mod, int kind, int cols, const char *name)
 {
 	static const int cases[][2] = {
 		{ 1, 256 }, { 3, 2048 }, { 17, 2048 }, { 33, 256 },
-		{ 257, 2048 }, { 130, 5632 }, { 3, 8192 },
+		{ 257, 2048 }, { 130, 5632 }, { 3, 8192 }, { 3, 8448 },
 		{ 8192, 2048 }, { 9728, 2560 }
 	};
 	int blk = kind ? 210 : 144;
 	CUfunction fn;
 	CHECK(kuModuleGetFunction(&fn, mod, name));
-	int ncases = cols == 2 ? 7 : 9;
+	int ncases = cols == 2 ? 8 : (int)(sizeof(cases) / sizeof(cases[0]));
 	for (int c = 0; c < ncases; c++) {
 		int n = cases[c][0], k = cases[c][1];
 		size_t wn = (size_t)n * (k / 256) * blk;
@@ -844,7 +848,7 @@ static int run_gemv_cols(CUmodule mod, int kind, int cols, const char *name)
 				q4k_reference(w, x + (size_t)col * k, ref, tols, n, k);
 			for (int i = 0; i < n; i++) {
 				float got = out[(size_t)col * n + i];
-				if (fabs(got - ref[i]) > tols[i]) {
+				if (!isfinite(got) || fabs(got - ref[i]) > tols[i]) {
 					klog("%s col=%d N=%d K=%d row=%d: got=%f expected=%f tol=%f\n",
 					     name, col, n, k, i, got, ref[i], tols[i]);
 					return 1;
@@ -869,6 +873,9 @@ static int run_gemv2(CUmodule mod)
 		return 1;
 	if (kuModuleGetFunction(&fn, mod, "q4k_gemvc3s1") == KUDA_SUCCESS &&
 	    run_gemv_cols(mod, 0, 3, "q4k_gemvc3s1"))
+		return 1;
+	if (kuModuleGetFunction(&fn, mod, "q6k_gemvc3") == KUDA_SUCCESS &&
+	    run_gemv_cols(mod, 1, 3, "q6k_gemvc3"))
 		return 1;
 	return 0;
 }
@@ -979,7 +986,9 @@ static int run_q6k_gemv(CUmodule mod)
 {
 	static const int cases[][2] = {
 		{ 1, 256 }, { 2, 256 }, { 3, 2048 }, { 17, 2048 },
-		{ 33, 256 }, { 257, 2048 }, { 130, 2048 }
+		{ 33, 256 }, { 257, 2048 }, { 130, 2048 },
+		{ 3, 768 }, { 130, 5632 }, { 3, 8192 }, { 3, 8448 },
+		{ 8193, 2048 }, { 32768, 2048 }
 	};
 	CUfunction fn;
 	CHECK(kuModuleGetFunction(&fn, mod, "q6k_gemv"));
@@ -1019,7 +1028,7 @@ static int run_q6k_gemv(CUmodule mod)
 		CHECK(kuMemcpyDtoH(out, dy, (size_t)n * sizeof(float)));
 		for (int i = 0; i < n; i++) {
 			float tol = tols[i];
-			if (fabs(out[i] - ref[i]) > tol) {
+			if (!isfinite(out[i]) || fabs(out[i] - ref[i]) > tol) {
 				klog("q6k_gemv mismatch N=%d K=%d row=%d: got=%f expected=%f tol=%f\n",
 				     n, k, i, out[i], ref[i], tol);
 				return 1;
@@ -1585,6 +1594,39 @@ static double bench_now_ms(void)
 	struct timespec ts;
 	clock_gettime(CLOCK_MONOTONIC, &ts);
 	return (double)ts.tv_sec * 1e3 + (double)ts.tv_nsec * 1e-6;
+}
+
+static int run_bench_attention(CUmodule mod)
+{
+	int heads = 32, kv = 8, dim = 64, ctx = 2048;
+	const int lens[] = { 30, 128, 512, 1203, 2048 };
+	const int iters = 64;
+	float scale = 0.125f;
+	CUdeviceptr q, k, v, y;
+	CHECK(kuMemAlloc(&q, (size_t)heads * dim * sizeof(float)));
+	CHECK(kuMemAlloc(&k, (size_t)ctx * kv * dim * sizeof(float)));
+	CHECK(kuMemAlloc(&v, (size_t)ctx * kv * dim * sizeof(float)));
+	CHECK(kuMemAlloc(&y, (size_t)heads * dim * sizeof(float)));
+	CHECK(kuMemsetD32(q, 0x3f000000u, (size_t)heads * dim));
+	CHECK(kuMemsetD32(k, 0x3e800000u, (size_t)ctx * kv * dim));
+	CHECK(kuMemsetD32(v, 0x3f000000u, (size_t)ctx * kv * dim));
+	CUfunction fn;
+	CHECK(kuModuleGetFunction(&fn, mod, "attention_decode_gqa"));
+	for (unsigned i = 0; i < sizeof(lens) / sizeof(lens[0]); i++) {
+		int plen = lens[i];
+		void *args[] = { &q, &k, &v, &y, &heads, &kv, &dim, &plen, &ctx, &scale };
+		for (int j = 0; j < 2; j++)
+			CHECK(kuLaunchKernel(fn, heads, 1, 1, 256, 1, 1, 0, NULL, args, NULL));
+		CHECK(kuCtxSynchronize());
+		double start = bench_now_ms();
+		for (int j = 0; j < iters; j++)
+			CHECK(kuLaunchKernel(fn, heads, 1, 1, 256, 1, 1, 0, NULL, args, NULL));
+		CHECK(kuCtxSynchronize());
+		klog("bench attention heads=%d kv=%d dim=%d plen=%d iterations=%d %.4f ms/iter\n",
+		     heads, kv, dim, plen, iters, (bench_now_ms() - start) / iters);
+	}
+	kuMemFree(q); kuMemFree(k); kuMemFree(v); kuMemFree(y);
+	return 0;
 }
 
 static int bench_warp_cap(void)
@@ -2196,7 +2238,8 @@ int main(int argc, char **argv)
 	if (argc > 2 && strcmp(argv[2], "--bench") == 0) {
 		const char *filter = getenv("KUDA_BENCH_FILTER");
 		int small = !filter || !*filter || !strcmp(filter, "op_");
-		int rc = (small ? run_bench_small(mod) : 0) || run_bench(mod) ||
+		int rc = (filter && !strcmp(filter, "attention") ? run_bench_attention(mod) : 0) ||
+		         (small ? run_bench_small(mod) : 0) || run_bench(mod) ||
 		         run_bench_gemv3(mod) || run_bench_gemv2(mod) ||
 		         run_bench_gemv3x2(mod) || run_bench_gemvnc(mod) ||
 		         (getenv("KUDA_BENCH_ALLOC") ? run_bench_alloc(mod) : 0);
@@ -2210,7 +2253,9 @@ int main(int argc, char **argv)
 	    run_gemv_offset(mod) || run_rms_gemv(mod) || run_q4k_gemv(mod) || run_gemv2(mod) ||
 	    run_q6k_gemv(mod) ||
 	    run_attention(mod, 0) || run_attention(mod, 1) ||
-	    run_attention_offsets(mod) || run_attention_long(mod) || run_eltwise_chain(mod) ||
+	    run_attention_offsets(mod) || run_attention_long(mod, 2, 1, 64) ||
+	    run_attention_long(mod, 32, 8, 64) || run_attention_long(mod, 4, 2, 128) ||
+	    run_attention_long(mod, 2, 2, 63) || run_eltwise_chain(mod) ||
 	    run_qk_incremental(mod) ||
 	    run_add_rmsnorm(mod, 2048) || run_add_rmsnorm(mod, 4100) ||
 	    run_add_rmsnorm(mod, 203) || run_silu_mul(mod) ||
