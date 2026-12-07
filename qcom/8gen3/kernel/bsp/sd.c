@@ -1422,6 +1422,21 @@ int32_t qcom8gen3_ramdisk_read_block(int32_t block, void* buf) {
     return 0;
 }
 
+/* Only the Radxa Dragon Q8B variant of this SoC carries a physical SD slot.
+ * The DTB model comes from the firmware (sys_info_init_arch publishes it into
+ * _sys_info.machine before sd_init runs); panel variants such as TW220 have no
+ * slot, and the no-DTB fallback names the generic board. */
+static int32_t board_has_sd_slot(void) {
+    const char* m = _sys_info.machine;
+    if (m == NULL || m[0] == 0)
+        return 0;
+    for (uint32_t i = 0; i + 2 < MACHINE_MAX && m[i] != 0; i++) {
+        if (m[i] == 'Q' && m[i + 1] == '8' && m[i + 2] == 'B')
+            return 1;
+    }
+    return 0;
+}
+
 int32_t sd_init(void) {
 #ifndef QCOM8GEN3_QEMU_TEST
     /* TW220 has no physical SD slot: with a boot-only initramfs the early
@@ -1430,8 +1445,14 @@ int32_t sd_init(void) {
      * needs SD any more: kernel config and /sbin/init are read from the
      * firmware ramdisk (qcom8gen3_ramdisk_read_block) and the rootfs switch is
      * USB.  Only the legacy flow with no firmware ramdisk (a complete
-     * ROOTFS.IMG booted from the card) still probes the physical card. */
-    if (qcom8gen3_ramdisk_size == 0)
+     * ROOTFS.IMG booted from the card) still probes the physical card.
+     *
+     * Boards that do have a slot must still probe even with a boot-only
+     * initramfs: otherwise nothing publishes pd->sd.state, and the user-space
+     * SD rootfs backend (bsp_sd.c physical_init_from_kernel) falls back to a
+     * cold user-space identify instead of adopting the kernel's result --
+     * which failed to bring the card up on the Dragon Q8B. */
+    if (qcom8gen3_ramdisk_size == 0 || board_has_sd_slot())
         sdcc2_probe();
 #endif
     if ((qcom8gen3_ramdisk_size != 0 &&
