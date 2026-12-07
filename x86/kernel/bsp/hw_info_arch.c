@@ -14,15 +14,15 @@
 
 extern uint32_t interrupt_table_start;
 
-/* arch/x64/boot.S uefi_entry 暂存的 bootinfo 物理地址 (0 = BIOS 引导) */
+/* bootinfo physical address stashed by uefi_entry in arch/x64/boot.S (0 = BIOS boot) */
 extern uint64_t x86_uefi_bootinfo;
 
-/* 内存盘 rootfs 物理区间 (bootinfo v3, 0 = 未提供; bsp/sd.c 消费) */
+/* ramdisk rootfs physical range (bootinfo v3, 0 = not provided; consumed by bsp/sd.c) */
 uint64_t x86_rd_base = 0;
 uint64_t x86_rd_size = 0;
 
-/* 平台特定数据 (sys_info_t.platform_data 的源实例, 供用户态经
- * SYS_GET_SYS_INFO 读取); 布局见 ../include/x86_platform.h */
+/* Platform-specific data (source instance of sys_info_t.platform_data,
+ * read by user space via SYS_GET_SYS_INFO); layout in ../include/x86_platform.h */
 x86_platform_data_t x86_platform_data;
 
 ewokos_addr_t _core_base_offset = 0;
@@ -126,7 +126,7 @@ static const x86_mp_floating_t* x86_find_mp_floating(void) {
     return x86_find_mp_floating_in_range(0xF0000, 0x100000);
 }
 
-/* ---- BIOS 引导扇区 E820 内存图 (0000:5000, 见 bios_boot.S) ---- */
+/* ---- BIOS boot-sector E820 memory map (0000:5000, see bios_boot.S) ---- */
 #define BIOS_E820_ADDR  0x5000ULL
 #define BIOS_E820_MAGIC 0x45383230ULL   /* 'E820' */
 
@@ -151,21 +151,22 @@ static int32_t x86_bios_e820_memory(uint64_t *usable_out) {
         }
     }
     if (usable < 32 * MB) {
-        return -1;                           /* 数据不合理, 弃用 */
+        return -1;                           /* implausible data, discard */
     }
     *usable_out = usable;
     return 0;
 }
 
-/* ---- ACPI MADT 解析 (优先于 MP 表; BIOS: 固件 ACPI 表, UEFI: bootinfo 拷贝) ---- */
+/* ---- ACPI MADT parsing (preferred over MP table; BIOS: firmware ACPI tables, UEFI: bootinfo copy) ---- */
 #define ACPI_SIG_RSDP   0x2052545020445352ULL  /* "RSD PTR " */
 #define ACPI_SIG_APIC   0x43495041             /* "APIC" */
 #define MADT_ENTRY_LAPIC      0
 #define MADT_ENTRY_X2APIC     9
 #define MADT_LAPIC_ENABLED    0x01
-/* 这段在 sys_info_init_arch 中、切到内核页表之前运行, 只能直接读 boot.S 的
- * boot_pd 恒等映射的物理 0-1GB, 表须整体落在其中。RSDP 在 1MB 以下,
- * RSDT/MADT 则常在低端内存顶部 (SeaBIOS 在 -m 512 时约为 0x1FFE0000)。 */
+/* This runs in sys_info_init_arch before switching to the kernel page tables;
+ * it can only read physical 0-1GB identity-mapped by boot.S's boot_pd, so the
+ * tables must lie entirely within it. RSDP is below 1MB, while RSDT/MADT are
+ * usually near the top of low memory (SeaBIOS ~0x1FFE0000 with -m 512). */
 #define ACPI_EARLY_MAP_LIMIT  (1024 * MB)
 
 typedef struct __attribute__((packed)) {
@@ -180,7 +181,7 @@ typedef struct __attribute__((packed)) {
     uint8_t reserved[3];
 } acpi_rsdp_t;
 
-/* 校验 ACPI 表头 (整个表按 length 求和 == 0) */
+/* validate ACPI table header (byte sum over the whole length == 0) */
 static int32_t acpi_table_valid(const volatile uint8_t *tbl) {
     uint8_t sum = 0;
     uint32_t len = *(const volatile uint32_t *)(tbl + 4);
@@ -202,7 +203,7 @@ static int32_t acpi_rsdp_valid(const volatile uint8_t *p) {
     return (sum == 0 && *(const volatile uint64_t *)p == ACPI_SIG_RSDP) ? 0 : -1;
 }
 
-/* 在 [start, end) 中扫描 RSDP */
+/* scan [start, end) for the RSDP */
 static const volatile uint8_t *acpi_find_rsdp(uintptr_t start, uintptr_t end) {
     for (uintptr_t a = start; a + 8 <= end; a += 16) {
         if (*(const volatile uint64_t *)a == ACPI_SIG_RSDP &&
@@ -213,7 +214,7 @@ static const volatile uint8_t *acpi_find_rsdp(uintptr_t start, uintptr_t end) {
     return NULL;
 }
 
-/* 从 RSDP 找 MADT, 返回表指针 (调用方保证 <1GB 可读), 长度经 *len_out */
+/* find MADT via RSDP, return table pointer (caller guarantees readable <1GB), length via *len_out */
 static const volatile uint8_t *acpi_find_madt(const volatile uint8_t *rsdp, uint32_t *len_out) {
     uint32_t rsdt = *(const volatile uint32_t *)(rsdp + 16);
     uint8_t rsdp_rev = rsdp[15];
@@ -229,7 +230,7 @@ static const volatile uint8_t *acpi_find_madt(const volatile uint8_t *rsdp, uint
     uint32_t rsdt_len = rsdt_hdr[1];
     uint32_t n = (rsdt_len - 36) / 4;
     for (i = 0; i < n; ++i) {
-        uint32_t tbl = rsdt_hdr[9 + i];    /* 36 字节头之后 */
+        uint32_t tbl = rsdt_hdr[9 + i];    /* after the 36-byte header */
         if (tbl == 0 || tbl > ACPI_EARLY_MAP_LIMIT - 36) {
             continue;
         }
@@ -243,11 +244,11 @@ static const volatile uint8_t *acpi_find_madt(const volatile uint8_t *rsdp, uint
     return NULL;
 }
 
-/* 解析 MADT: 收集 enabled Local APIC, 填充 SMP 映射 */
+/* parse MADT: collect enabled Local APICs, fill the SMP mapping */
 static uint32_t x86_madt_apic_count;
 
 static void x86_parse_madt_entries(const volatile uint8_t *madt, uint32_t len) {
-    uint32_t off = 44;                       /* 36 头 + LAPIC 基址 + flags */
+    uint32_t off = 44;                       /* 36-byte header + LAPIC base + flags */
     uint32_t count = 0;
     uint8_t bsp_apic = 0xFF;
     uint8_t apics[CPU_MAX_CORES];
@@ -269,10 +270,11 @@ static void x86_parse_madt_entries(const volatile uint8_t *madt, uint32_t len) {
             }
         }
         else if (type == MADT_ENTRY_X2APIC && elen >= 16) {
-            /* 现代固件的 x2APIC MADT 条目 (type 9, 32 位 APIC ID): 真机
-             * 上 type 0/type 9 可能混用甚至只有 type 9。内核以 xAPIC 模式
-             * 运行 (见 bsp/ipi.c x86_lapic_mode_fixup), APIC ID >255 无法
-             * 用 xAPIC 表示, 跳过并记日志 */
+            /* x2APIC MADT entries from modern firmware (type 9, 32-bit APIC
+             * IDs): real hardware may mix type 0/type 9 or use only type 9.
+             * The kernel runs in xAPIC mode (see x86_lapic_mode_fixup in
+             * bsp/ipi.c); APIC IDs >255 cannot be expressed in xAPIC, so
+             * skip them and log */
             uint32_t apic_id = *(const volatile uint32_t *)(madt + off + 4);
             uint32_t flags = *(const volatile uint32_t *)(madt + off + 12);
             if ((flags & MADT_LAPIC_ENABLED) != 0 && count < CPU_MAX_CORES) {
@@ -289,7 +291,7 @@ static void x86_parse_madt_entries(const volatile uint8_t *madt, uint32_t len) {
     if (count == 0) {
         return;
     }
-    /* BSP = 第一个 APIC (MADT 无显式 BSP 标记, 与 MP 表处理一致的做法) */
+    /* BSP = first APIC (MADT has no explicit BSP marker; same approach as the MP table) */
     bsp_apic = apics[0];
     x86_smp_set_apic_id(0, bsp_apic);
     for (uint32_t i = 1; i < count; ++i) {
@@ -297,7 +299,7 @@ static void x86_parse_madt_entries(const volatile uint8_t *madt, uint32_t len) {
     }
 }
 
-/* UEFI bootinfo 拷贝的 MADT (拷贝位于 bootinfo 页内, 低位物理可读) */
+/* MADT copied by UEFI bootinfo (copy lives in the bootinfo page, readable at low physical addresses) */
 static int32_t x86_uefi_madt_pending;
 static const volatile uint8_t *x86_uefi_madt_ptr;
 static uint32_t x86_uefi_madt_len;
@@ -308,7 +310,7 @@ static void x86_uefi_madt_set(const volatile uint8_t *ptr, uint32_t len) {
     x86_uefi_madt_pending = 1;
 }
 
-/* 统一入口: 先 UEFI 拷贝, 再 BIOS 的 ACPI 表; 都没有则回退 MP 表 */
+/* unified entry: UEFI copy first, then BIOS ACPI tables; fall back to the MP table if neither */
 static void x86_detect_mp_topology_inner(void);
 
 static void x86_detect_smp_topology(void) {
@@ -328,7 +330,7 @@ static void x86_detect_smp_topology(void) {
         }
     }
     printf("smp: mp-table fallback\n");
-    x86_detect_mp_topology_inner();                /* MP 表回退 */
+    x86_detect_mp_topology_inner();                /* MP-table fallback */
 }
 
 static void x86_detect_mp_topology_inner(void) {
@@ -404,14 +406,17 @@ static void x86_detect_mp_topology_inner(void) {
 }
 
 /* ------------------------------------------------------------------
- * 内核 AHCI 引导支持: 现代 x86(及 q35 机型)没有 legacy IDE(0x1F0),
- * 根文件系统需经 AHCI DMA 读取。这里在启动最早阶段(boot_pml4 恒等
- * 映射仍生效)完成:
- *   1. PCI 配置空间探测 AHCI(class 0106)控制器, 记录 ABAR 物理地址;
- *   2. 把 ABAR 所在 2MB 区映射到 boot_pml4 的 VA 0xC0000000 区
- *      (PDPT[3] -> boot_pd_spare, 见 boot.S);
- *   3. arch_vm() 对内核正式页表做同样映射 —— 重映射前后 VA 不变,
- *      bsp/sd.c 的 AHCI 路径全程使用该 VA。
+ * Kernel AHCI boot support: modern x86 (and the q35 machine type) has no
+ * legacy IDE (0x1F0), so the root filesystem must be read via AHCI DMA.
+ * Done at the earliest boot stage (while the boot_pml4 identity mapping
+ * is still in effect):
+ *   1. probe PCI config space for an AHCI (class 0106) controller, record
+ *      the ABAR physical address;
+ *   2. map the 2MB region containing the ABAR into the VA 0xC0000000 area
+ *      of boot_pml4 (PDPT[3] -> boot_pd_spare, see boot.S);
+ *   3. arch_vm() makes the same mapping in the proper kernel page tables
+ *      -- the VA is unchanged across the remap, and the AHCI path in
+ *      bsp/sd.c uses that VA throughout.
  * ------------------------------------------------------------------ */
 uint64_t x86_ahci_abar_phys = 0;
 uint64_t x86_nvme_bar_phys = 0;
@@ -436,7 +441,7 @@ static void x86_early_map_pci_mmio(void) {
     volatile uint64_t *pdpt = &boot_pdpt;
     uint32_t i;
 
-    /* PCI 总线扫描: class 0106 (SATA/AHCI) 与 0108 (NVMe) */
+    /* PCI bus scan: class 0106 (SATA/AHCI) and 0108 (NVMe) */
     for (uint32_t bus = 0; bus < 8; bus++) {
         for (uint32_t dev = 0; dev < 32; dev++) {
             for (uint32_t fn = 0; fn < 8; fn++) {
@@ -466,9 +471,9 @@ static void x86_early_map_pci_mmio(void) {
         }
     }
 
-    /* boot_pml4: PDPT[3] -> boot_pd_spare。
-     * entry 0..1  : AHCI ABAR 所在 4MB (2×2MB 大页)
-     * entry 256   : NVMe BAR 所在 2MB (VA 0xE0000000) */
+    /* boot_pml4: PDPT[3] -> boot_pd_spare.
+     * entry 0..1  : 4MB covering the AHCI ABAR (2×2MB large pages)
+     * entry 256   : 2MB covering the NVMe BAR (VA 0xE0000000) */
     pd = &boot_pd_spare;
     pdpt[3] = ((uint64_t)(uintptr_t)&boot_pd_spare) | 0x003;
     if (x86_ahci_abar_phys != 0) {
@@ -493,8 +498,8 @@ static void x86_early_map_pci_mmio(void) {
     }
 }
 
-/* 解析 UEFI stub 传入的 bootinfo: EFI 内存图 → 内存大小, GOP → framebuffer。
- * 解析失败/BIOS 引导时保持默认值, 不影响既有 BIOS 路径。 */
+/* Parse bootinfo passed by the UEFI stub: EFI memory map → memory size, GOP → framebuffer.
+ * On parse failure / BIOS boot the defaults are kept; the existing BIOS path is unaffected. */
 static void x86_parse_bootinfo(void) {
     const x86_bootinfo_t *bi = (const x86_bootinfo_t *)(uintptr_t)x86_uefi_bootinfo;
     uint64_t usable_top = 0;
@@ -519,7 +524,7 @@ static void x86_parse_bootinfo(void) {
         }
     }
 
-    /* RAM 上限仍受 MAX_USABLE_MEM_SIZE 约束(下方统一 clamp) */
+    /* RAM top is still bounded by MAX_USABLE_MEM_SIZE (clamped uniformly below) */
     if (usable_top >= 64 * MB) {
         _sys_info.total_phy_mem_size = usable_top;
     }
@@ -537,9 +542,10 @@ static void x86_parse_bootinfo(void) {
                           bi->madt_len);
     }
 
-    /* v3: 内存盘 rootfs。stub 已保证分配在 <512MB (AllocateMaxAddress),
-     * 这里再校验区间落在可用 RAM 内且不压内核 (内核加载于 0x100000 起,
-     * 镜像 <4MB), 否则忽略。 */
+    /* v3: ramdisk rootfs. The stub already guarantees allocation below 512MB
+     * (AllocateMaxAddress); re-check here that the range lies within usable
+     * RAM and does not overlap the kernel (kernel loaded from 0x100000,
+     * image <4MB), otherwise ignore it. */
     if (bi->version >= 3 && bi->rd_base != 0 && bi->rd_size != 0) {
         uint64_t rd_end = bi->rd_base + bi->rd_size;
         if (rd_end <= _sys_info.total_phy_mem_size && bi->rd_base >= 8 * MB) {
@@ -571,14 +577,14 @@ void sys_info_init_arch(void) {
     _sys_info.phy_offset = 0x00100000;
     _sys_info.vector_base = (ewokos_addr_t)&interrupt_table_start;
     _sys_info.total_phy_mem_size = 512 * MB;
-    /* BIOS 引导: 引导扇区 E820 捕获 (0000:5000, 见 bios_boot.S) */
+    /* BIOS boot: E820 captured by the boot sector (0000:5000, see bios_boot.S) */
     {
         uint64_t e820_usable = 0;
         if (x86_bios_e820_memory(&e820_usable) == 0) {
             _sys_info.total_phy_mem_size = (ewokos_addr_t)e820_usable;
         }
     }
-    /* UEFI 引导: 先用 bootinfo(EFI 内存图/GOP) 修正内存与 fb, 再派生 usable */
+    /* UEFI boot: first fix up memory and fb from bootinfo (EFI memory map/GOP), then derive usable */
     x86_parse_bootinfo();
     _sys_info.total_usable_mem_size = _sys_info.total_phy_mem_size - _sys_info.phy_offset;
     if (_sys_info.total_usable_mem_size > (ewokos_addr_t)(MAX_USABLE_MEM_SIZE - _sys_info.phy_offset)) {
@@ -603,10 +609,10 @@ void sys_info_init_arch(void) {
     _sys_info.cores = get_cpu_cores();
     _sys_info.allocable_phy_mem_top = _sys_info.phy_offset + _sys_info.total_usable_mem_size;
     memcpy(_sys_info.platform_data, &x86_platform_data,
-            sizeof(x86_platform_data));   /* 用户态经 SYS_GET_SYS_INFO 可见 */
+            sizeof(x86_platform_data));   /* visible to user space via SYS_GET_SYS_INFO */
 }
 
-/* 取/建下一级页表 (与 mmu_arch.c next_table 同手法) */
+/* get/create the next-level page table (same approach as next_table in mmu_arch.c) */
 static page_table_entry_t *x86_vm_next_table(page_table_entry_t *tbl, uint32_t idx) {
     page_table_entry_t *t;
 
@@ -628,10 +634,11 @@ static page_table_entry_t *x86_vm_next_table(page_table_entry_t *tbl, uint32_t i
         P2V((ewokos_addr_t)(tbl[idx].Address << 12));
 }
 
-/* 内存盘 2MB 大页映射到 X86_RAMDISK_VA 窗口 (x86_bootinfo.h):
- * 早期内核页表页池容不下 4KB 直映射 128MB 所需的 ~66 张 PT, 且
- * map_allocable_pages 会在同一 VA 区间做 4KB 直映射, 故 ramdisk 的
- * 内核态访问走独立 VA 窗口, 与 PCI MMIO 的 VA 窗口手法一致。 */
+/* Map the ramdisk with 2MB large pages into the X86_RAMDISK_VA window (x86_bootinfo.h):
+ * the early kernel page-table page pool cannot hold the ~66 PTs needed for a
+ * 4KB direct map of 128MB, and map_allocable_pages makes a 4KB direct map over
+ * the same VA range, so kernel-side ramdisk access goes through a separate VA
+ * window, same approach as the PCI MMIO VA window. */
 static void x86_map_ramdisk_vm(page_dir_entry_t* vm) {
     page_table_entry_t *pdpt;
     page_table_entry_t *pd;
@@ -652,9 +659,10 @@ static void x86_map_ramdisk_vm(page_dir_entry_t* vm) {
     if (pd == NULL) {
         return;
     }
-    /* PDPT[2] 的 PD 覆盖 VA 0x80000000-0xBFFFFFFF: 0xB0000000 窗口起始于
-     * PD 索引 384, 绝不能从 0 写起 (pd[0..63] 是内核镜像/直映射的 4KB
-     * PT 指针, 覆盖即取指落 ramdisk 数据) */
+    /* The PD under PDPT[2] covers VA 0x80000000-0xBFFFFFFF: the 0xB0000000
+     * window starts at PD index 384; never write from 0 (pd[0..63] are 4KB
+     * PT pointers for the kernel image/direct map; overwriting them makes
+     * instruction fetches land on ramdisk data) */
     idx = (X86_RAMDISK_VA_BASE >> 21) & 0x1FF;
     for (pa = pstart; pa < pend; pa += 0x200000) {
         if (idx >= 512) {
@@ -665,8 +673,8 @@ static void x86_map_ramdisk_vm(page_dir_entry_t* vm) {
     }
 }
 
-/* GOP 帧缓冲 2MB 大页映射到 X86_FB_VA 窗口 (vgacon GOP 控制台):
- * UEFI 机器 0xB8000 文本区不接显示, 帧缓冲是唯一可见输出 */
+/* Map the GOP framebuffer with 2MB large pages into the X86_FB_VA window (vgacon GOP console):
+ * on UEFI machines the 0xB8000 text area is not wired to the display; the framebuffer is the only visible output */
 static void x86_map_fb_vm(page_dir_entry_t* vm) {
     if (x86_platform_data.fb.phy_base == 0 || x86_platform_data.fb.pitch == 0 ||
             x86_platform_data.fb.height == 0 || x86_platform_data.fb.bpp < 16) {
@@ -697,22 +705,24 @@ static void x86_map_fb_vm(page_dir_entry_t* vm) {
 void arch_vm(page_dir_entry_t* vm) {
     map_pages_size(vm, X86_AP_TRAMPOLINE_VADDR, X86_AP_TRAMPOLINE_PADDR,
             PAGE_SIZE, AP_RW_D, PTE_ATTR_WRBACK);
-    /* VGA 文本缓冲区 (vgacon 第二输出汇点): 挂 PDPT[2] 共享区空闲位,
-     * 内核与所有任务页表通写, 不参与 per-process 页表回收。
-     * AP_RW_RW: console_handoff 后由用户态 vgacond (/dev/vga0) 接管续写 */
+    /* VGA text buffer (vgacon's second output sink): hung off a free slot in
+     * the PDPT[2] shared region, written through by the kernel and all task
+     * page tables, not subject to per-process page-table reclaim.
+     * AP_RW_RW: after console_handoff, user-space vgacond (/dev/vga0) takes over writing */
     map_pages_size(vm, X86_VGA_TEXT_VADDR, X86_VGA_TEXT_PHYS, PAGE_SIZE,
             AP_RW_RW, PTE_ATTR_DEV);
-    /* VGA 文本低恒等页 (VA 0xB8000, 用户可写): 自 kernel.c
-     * clone_kernel_vm 的每进程 map_page_ref 移入 —— 消费者 (vgacond
-     * 文本回退/内核早期) 均已迁移或走 boot_pml4 低恒等, 内核 VM 一次性
-     * 映射即可; 不用 map_page_ref: arch_vm 时 _pages_ref 未初始化 */
+    /* Low identity page for VGA text (VA 0xB8000, user-writable): moved here
+     * from the per-process map_page_ref in kernel.c's clone_kernel_vm --
+     * consumers (vgacond text fallback / early kernel) have all migrated or
+     * use the boot_pml4 low identity map, so a one-time kernel VM mapping
+     * suffices; no map_page_ref: _pages_ref is not initialized at arch_vm time */
     map_pages_size(vm, X86_VGA_TEXT_PHYS, X86_VGA_TEXT_PHYS, PAGE_SIZE,
             AP_RW_RW, PTE_ATTR_DEV);
     x86_map_ramdisk_vm(vm);
-    x86_map_fb_vm(vm);                   /* fb 映射进内核 VM (PDPT[2] 共享);
-          vgacon_fb_ready 由 kernel.c 在 CR3 切换后调用 (boot_pml4 无 fb 窗口) */
-    /* 与 boot_pml4 的 x86_early_map_pci_mmio 保持一致: 重映射后
-     * VA 0xC0000000 仍指向 AHCI ABAR (4KB 页) */
+    x86_map_fb_vm(vm);                   /* map fb into the kernel VM (PDPT[2] shared);
+          vgacon_fb_ready is called by kernel.c after the CR3 switch (boot_pml4 has no fb window) */
+    /* Stay consistent with x86_early_map_pci_mmio in boot_pml4: after the
+     * remap, VA 0xC0000000 still points at the AHCI ABAR (4KB pages) */
     if (x86_ahci_abar_phys != 0) {
         map_pages_size(vm, X86_PCI_MMIO_VA, x86_ahci_abar_phys & ~0x3FFFFFULL,
                 2 * 0x200000, AP_RW_D, PTE_ATTR_DEV);
@@ -726,8 +736,9 @@ void arch_vm(page_dir_entry_t* vm) {
 void kalloc_arch(void) {
     ewokos_addr_t base = _sys_info.allocable_phy_mem_base;
     ewokos_addr_t top = _sys_info.allocable_phy_mem_top;
-    /* 内存盘 rootfs 占用的区间从空闲页表里挖掉 (page-ref 按 allocable
-     * span 建立且 kalloc_append 只登记 free list, 中段空洞安全) */
+    /* Carve the ramdisk rootfs range out of the free page list (page-refs are
+     * built over the allocable span and kalloc_append only registers the free
+     * list, so a hole in the middle is safe) */
     if (x86_rd_size != 0 &&
             x86_rd_base >= base && x86_rd_base + x86_rd_size <= top) {
         kalloc_append(P2V(base), P2V(x86_rd_base));

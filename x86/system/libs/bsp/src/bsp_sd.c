@@ -10,7 +10,7 @@
 #include <stdint.h>
 #include <unistd.h>
 
-/* legacy IDE: primary/secondary × master/slave, LBA48 (与内核 bsp/sd.c 一致) */
+/* legacy IDE: primary/secondary × master/slave, LBA48 (matches kernel bsp/sd.c) */
 static const uint16_t _ata_bases[2] = { 0x1F0, 0x170 };
 static uint16_t _ata_base = 0x1F0;
 static uint16_t _ata_ctl = 0x3F6;
@@ -33,10 +33,12 @@ static uint8_t _ata_drvsel = 0xA0;
 #define ATA_SR_DRQ 0x08
 #define ATA_SR_ERR 0x01
 
-/* 按时间而不是按轮询次数限时: 读一次状态要多久随 CPU 和虚拟化方式而变,
- * 而写扇区后的 FLUSH CACHE 可能要几百 ms. FLUSH 要等写缓存落盘, 给 30 s,
- * 其余命令 5 s. 忙等一两毫秒后, 每次读状态前 usleep(500) 让出 CPU,
- * 和 nvme.c 的轮询一样. */
+/* Time-based timeouts instead of poll-count limits: how long one status read
+ * takes varies with the CPU and virtualization, and FLUSH CACHE after sector
+ * writes can take hundreds of ms. FLUSH waits for the write cache to hit the
+ * disk, allow 30 s; other commands 5 s. After busy-waiting a millisecond or
+ * two, usleep(500) before each status read to yield the CPU, same polling
+ * scheme as nvme.c. */
 #define ATA_TIMEOUT_MS        5000
 #define ATA_FLUSH_TIMEOUT_MS  30000
 #define ATA_SPIN_MS           2
@@ -54,11 +56,11 @@ static int ata_wait_pace(uint64_t waited, uint32_t timeout_ms) {
 static int ata_wait_ready(uint32_t timeout_ms) {
     uint64_t start = kernel_tic_ms(0);
     for (;;) {
-        /* 先取时间再读状态: 到期之后读到的状态仍忙才算超时 */
+        /* take the timestamp before reading status: only a status read after the deadline that is still busy counts as a timeout */
         uint64_t waited = kernel_tic_ms(0) - start;
         uint8_t status = x86_inb(_ata_base + ATA_STATUS);
         if (status == 0xFF) {
-            return -1;  /* 浮空总线: 无 legacy IDE (q35) */
+            return -1;  /* floating bus: no legacy IDE (q35) */
         }
         if ((status & ATA_SR_BSY) == 0) {
             return (status & ATA_SR_ERR) ? -1 : 0;
@@ -111,7 +113,7 @@ static int ata_identify(uint16_t base, uint8_t drvsel) {
     return -1;
 }
 
-/* LBA48 任务文件装载 */
+/* LBA48 task-file load */
 static void ata_tf_lba48(int32_t sector, uint16_t nsect) {
     uint16_t b = _ata_base;
     x86_outb(b + ATA_SECCOUNT0, 0);
@@ -143,10 +145,10 @@ static int ata_wait_drq(void) {
 }
 
 static void ata_select_lba28(uint32_t sector) {
-    (void)sector;   /* 已由 ata_tf_lba48 取代 */
+    (void)sector;   /* superseded by ata_tf_lba48 */
 }
 
-/* ---- 内存盘 rootfs (UEFI 引导 ROOTFS.IMG; 内核挖洞保留, 这里映射读写) ---- */
+/* ---- ramdisk rootfs (UEFI-booted ROOTFS.IMG; kernel carves it out, mapped here for read/write) ---- */
 static uint8_t *_rd_va = NULL;
 static uint32_t _rd_size = 0;
 
@@ -158,7 +160,7 @@ static int32_t rd_init(void) {
     if (pd->rd.size == 0 || pd->rd.phy_base == 0) {
         return -1;
     }
-    /* VA 选在用户地址空间空闲位置 (与 ahci.c map_bar 的 0x50000000 错开) */
+    /* VA picked at a free spot in the user address space (clear of ahci.c map_bar's 0x50000000) */
     ewokos_addr_t va = 0x60000000;
     ret = syscall3(SYS_MEM_MAP_NOCACHE, va, pd->rd.phy_base,
             pd->rd.size);
@@ -185,11 +187,11 @@ static int32_t rd_write_sector(int32_t sector, const void* buf) {
         return -1;
     }
     memcpy(_rd_va + (uint32_t)sector * 512, buf, 512);
-    return 0;   /* 写落 RAM, 重启即失 */
+    return 0;   /* writes land in RAM, lost on reboot */
 }
 
 static int32_t x86_sd_init(void) {
-    /* 全位置探测: pri-mas, pri-sla, sec-mas, sec-sla */
+    /* probe all positions: pri-mas, pri-sla, sec-mas, sec-sla */
     for (uint32_t pos = 0; pos < 4; ++pos) {
         uint16_t base = _ata_bases[pos / 2];
         uint8_t drv = (pos % 2) ? 0xB0 : 0xA0;
@@ -238,11 +240,11 @@ static int32_t x86_sd_write_sector(int32_t sector, const void* buf) {
 }
 
 int bsp_sd_init(void) {
-    /* 内存盘 rootfs 最优先 (ISO/Ventoy 引导无 ATA/AHCI/NVMe 根盘) */
+    /* ramdisk rootfs takes top priority (ISO/Ventoy boot has no ATA/AHCI/NVMe root disk) */
     if (rd_init() == 0) {
         return sd_init(rd_init, rd_read_sector, rd_write_sector);
     }
-    /* legacy ATA PIO 优先; 无 legacy IDE 的平台(q35/现代 x86)回退 AHCI */
+    /* legacy ATA PIO first; platforms without legacy IDE (q35/modern x86) fall back to AHCI */
     if (x86_sd_init() == 0) {
         return sd_init(x86_sd_init, x86_sd_read_sector, x86_sd_write_sector);
     }
