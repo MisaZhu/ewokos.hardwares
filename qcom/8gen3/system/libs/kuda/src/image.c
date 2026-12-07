@@ -35,6 +35,9 @@ CUresult q8b_module_parse(CUmodule mod, const void *image, size_t size_hint,
                           int upload)
 {
     struct q8b_kuda_header hdr;
+    /* size_hint is (size_t)-1 when the caller has no size (kuModuleLoadData) */
+    if (size_hint < sizeof(hdr))
+        return KUDA_ERROR_INVALID_IMAGE;
     memcpy(&hdr, image, sizeof(hdr));
     if (hdr.magic != Q8B_KUDA_MAGIC || hdr.version != Q8B_KUDA_VERSION ||
         hdr.header_bytes != sizeof(hdr) ||
@@ -93,8 +96,13 @@ CUresult q8b_module_parse(CUmodule mod, const void *image, size_t size_hint,
 
         unsigned scalar_count = 0;
         for (unsigned p = 0; p < rec.nparams; p++) {
+            /* the core packs each argument at params[p].offset inside a
+               param_total-byte window: keep every parameter inside it, as
+               the cubin parser does for KPARAM_INFO */
             if (rec.params[p].ordinal != p ||
-                (rec.params[p].size != 4 && rec.params[p].size != 8))
+                (rec.params[p].size != 4 && rec.params[p].size != 8) ||
+                (uint32_t)rec.params[p].offset + rec.params[p].size >
+                    rec.param_total)
                 goto invalid;
             if (rec.params[p].size == 4)
                 scalar_count++;
@@ -112,6 +120,10 @@ CUresult q8b_module_parse(CUmodule mod, const void *image, size_t size_hint,
                 rec.scalars[p].uniform_dword >= rec.uniform_dwords)
                 goto invalid;
         }
+        /* the null mask is one more uniform dword: same bound as a scalar */
+        if (rec.null_mask_present &&
+            rec.null_mask_dword >= rec.uniform_dwords)
+            goto invalid;
 
         struct kuda_kernel_info *k = &mod->kernels[i];
         memcpy(k->name, rec.name, sizeof(k->name));
