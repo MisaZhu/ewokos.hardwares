@@ -395,11 +395,11 @@ MT/s 与 SBL 打印的 MHz 是双倍数据率关系：`4184 ÷ 2 = 2092 MHz`（=
 | SD rootfs 挂载 + switchroot | ✅ 上板确认 | `init: rootfs selected=sd bootnet=0` → `switchroot: bootfs pid=12 /boot` |
 | switchroot 后串口登录 | ✅ 上板确认 | 拿到 `[/dev/tty0:root]:/home/root#` |
 | 卡上离线模型加载 | ✅ 上板确认 | `/bin/llm /models/llama.gguf …` 打印模型行与设备行 |
-| GPU 加速默认开 | ⏳ 仅二进制核对 | 上板看 `kuda: g2d probe rc=0 version=690` + `llm: device 0: Adreno 690 (QCOM8GEN3)` |
+| GPU 加速默认开 | ✅ 上板确认 | `kuda: g2d probe rc=0 version=690` → `llm: device 0: Adreno 690 (QCOM8GEN3)` → `147 tensors, 0.74 GiB on device` |
 | 三模型在 SD 上的速度 | ⏳ 未测 | 第 5 节数字来自 PXE 自测载荷 |
 
 过程中修掉并已提交的三处：hardwares `adeb24d6`（SD 槽探测）、`7cf91d26`（GPU 默认开）、
-`013e1344`（本文档）；根仓 `adeb218ac`（gitlink）。
+`82af4ba9`（本文档）；根仓 `9e2cf29a3`（gitlink）。
 
 ---
 
