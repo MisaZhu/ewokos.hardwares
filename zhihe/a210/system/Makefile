@@ -1,0 +1,73 @@
+# SPDX-License-Identifier: Apache-2.0
+
+export ARCH := riscv
+export HW := a210
+export BSP_LFLAGS := -lbsp
+
+EWOKOS_ROOT_DIR := $(abspath ../../../..)
+SYS_ROOT_DIR := $(EWOKOS_ROOT_DIR)/system
+BUILD_DIR := $(SYS_ROOT_DIR)/build_$(ARCH)/$(HW)
+TARGET_DIR := $(BUILD_DIR)/rootfs
+BOARD_INCLUDE := ../include
+BSP_INCLUDE := libs/bsp/include
+
+MKE2FS ?= mke2fs
+ROOTFS := $(BUILD_DIR)/rootfs.ext2
+
+include $(SYS_ROOT_DIR)/platform/make.inc
+include $(SYS_ROOT_DIR)/platform/$(ARCH)/make.rule
+
+.DEFAULT_GOAL := all
+CFLAGS += -I$(BUILD_DIR)/include -I$(BOARD_INCLUDE) -I$(BSP_INCLUDE) \
+	-I$(SYS_ROOT_DIR)/basic/libs/sd/include
+
+BSP := $(BUILD_DIR)/lib/libbsp.a
+BSP_OBJS := $(addprefix $(ARCH)/libs/bsp/,bsp_ramdisk.o bsp_init.o bsp_nvme.o)
+UARTD := $(TARGET_DIR)/drivers/$(HW)/uartd
+UARTD_OBJS := $(ARCH)/drivers/uartd/uartd.o
+BASIC_DIR := $(SYS_ROOT_DIR)/basic
+BASIC_PROGRAMS := sys/core sys/vfsd sys/init sys/rootfs sbin/sessiond \
+	bin/bgrun bin/session bin/login bin/shell \
+	bin/cat bin/echo bin/ls bin/pwd bin/uname bin/whoami
+
+.PHONY: all rootfs stage headers basic uartd clean
+all: stage
+rootfs: $(ROOTFS)
+
+headers: kernel_heads ewok_heads
+	@mkdir -p $(BUILD_DIR)/include/bsp
+	@cp -p $(BSP_INCLUDE)/bsp/*.h $(BUILD_DIR)/include/bsp/
+
+$(BSP_OBJS): | headers
+$(BSP): $(BSP_OBJS)
+	$(AR) rcs $@ $(BSP_OBJS)
+
+basic: $(BSP)
+	$(MAKE) -C $(BASIC_DIR) mkdirs
+	$(MAKE) -C $(BASIC_DIR)/libc
+	$(MAKE) -C $(BASIC_DIR)/libs sd ext2 ext3 tinyjson
+	@for dir in $(BASIC_PROGRAMS); do \
+		$(MAKE) -C $(BASIC_DIR)/$$dir || exit 1; \
+	done
+
+$(UARTD_OBJS): | headers
+uartd: basic $(UARTD_OBJS)
+	@mkdir -p $(dir $(UARTD))
+	$(LD_BIN) -Ttext=100 $(UARTD_OBJS) -o $(UARTD) -L$(BUILD_DIR)/lib $(EWOK_LIBC)
+
+stage: uartd
+	@cp -Rp etc/. $(TARGET_DIR)/etc/
+	@mkdir -p $(TARGET_DIR)/dev $(TARGET_DIR)/tmp
+
+# 32768 one-kilobyte blocks fit the board's 32 MiB embedded-image limit.
+# Keep these filesystem features compatible with the kernel ext2 reader.
+$(ROOTFS): stage
+	$(MKE2FS) -q -F -t ext2 -b 1024 -O none,filetype,sparse_super,large_file -d $(TARGET_DIR) $@.tmp 32768
+	mv $@.tmp $@
+
+clean:
+	$(MAKE) -C $(BASIC_DIR)/libc clean
+	@for dir in libs/sd libs/ext2 libs/ext3 libs/tinyjson $(BASIC_PROGRAMS); do \
+		$(MAKE) -C $(BASIC_DIR)/$$dir clean || exit 1; \
+	done
+	rm -rf $(ARCH) $(BUILD_DIR)
