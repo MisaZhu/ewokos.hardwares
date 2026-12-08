@@ -63,10 +63,13 @@ link("toqr-check", common + [obj("check", here / "check.c")])
 ops = [obj(p.stem, p, ["-DKUDA_SIM", "-x", "c"]) for p in sorted((kuda / "ops").iterdir())
        if p.suffix in (".cu", ".c")]
 engine = [obj(p.stem, p) for p in sorted((llm / "libs").glob("*/src/*.c"))]
-# Link the libm functions used by libllm and its double-precision test reference.
+# GCC can emit calls that other compilers lower to instructions or supply
+# through their runtimes. Provide those symbols with EwokOS openlibm.
 math_names = ("e_exp", "e_expf", "e_pow", "e_powf", "s_copysign", "s_copysignf", "s_expm1",
               "s_expm1f", "s_scalbn", "s_scalbnf", "s_tanh", "s_tanhf", "e_sqrt", "e_sqrtf",
-              "s_cos", "s_cosf", "s_sin", "s_sinf", "e_rem_pio2", "e_rem_pio2f",
+              "s_fabs", "s_fabsf", "s_fmaxf", "s_floor",
+              "s_cos", "s_cosf", "s_sin", "s_sinf", "s_sincos", "s_sincosf",
+              "e_rem_pio2", "e_rem_pio2f",
               "k_rem_pio2", "k_cos", "k_cosf", "k_sin", "k_sinf")
 math_flags = ["-I" + str(math / "include"), "-I" + str(math / "src")]
 math_objs = [obj(n, math / "src" / (n + ".c"), math_flags) for n in math_names]
