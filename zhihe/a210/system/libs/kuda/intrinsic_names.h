@@ -1,0 +1,10 @@
+#define vfadd_vf_f32m2 __riscv_vfadd_vf_f32m2
+#define vfadd_vf_f32m4 __riscv_vfadd_vf_f32m4
+#define vfadd_vv_f32m2 __riscv_vfadd_vv_f32m2
+#define vfadd_vv_f32m4 __riscv_vfadd_vv_f32m4
+#define vle32_v_f32m2 __riscv_vle32_v_f32m2
+#define vle32_v_f32m4 __riscv_vle32_v_f32m4
+#define vse32_v_f32m2 __riscv_vse32_v_f32m2
+#define vse32_v_f32m4 __riscv_vse32_v_f32m4
+#define vsetvl_e32m2 __riscv_vsetvl_e32m2
+#define vsetvl_e32m4 __riscv_vsetvl_e32m4

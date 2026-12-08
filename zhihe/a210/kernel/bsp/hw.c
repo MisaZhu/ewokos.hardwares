@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 
+#include <arch_context.h>
 #include <dev/sd.h>
 #include <dev/uart.h>
 #include <kernel/hw_info.h>
@@ -37,6 +38,7 @@ void sys_info_init_arch(void)
         a210_boot_fail("ewokos a210: insufficient safe RAM for kernel bootstrap\r\n");
 
     const struct a210_ramdisk ramdisk = {
+        .user_vlenb = riscv_probe_user_vector(),
         .phys = V2P((uintptr_t)a210_ramdisk_start),
         .size = (uintptr_t)a210_ramdisk_end - (uintptr_t)a210_ramdisk_start,
     };

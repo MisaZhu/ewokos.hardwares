@@ -3,6 +3,10 @@ ARCH = rv64
 MACHINE = zhihe_a210
 ARCH_CFLAGS = -march=rv64imac_zicsr_zifencei -mabi=lp64 -I$(CURDIR)/../include
 
+# The generic kernel is still compiled for RV64IMAC. Only trap save/restore
+# and the opt-in user operator use vector instructions.
+ARCH_CFLAGS += -DRV64_USER_VECTOR
+
 OS_IMG = a210-ewokos.img
 OS_ELF = a210-ewokos.elf
 LDS = kernel.ld

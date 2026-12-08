@@ -1,0 +1,86 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Build the two A210 test executables in an initialized EwokOS SDK."""
+import os
+from pathlib import Path
+import shlex
+import shutil
+import subprocess
+import sys
+
+here = Path(__file__).resolve().parent
+top, sdk, shl = (Path(x).resolve() for x in sys.argv[1:4])
+projects = Path(os.environ.get("TOQR_PROJECTS", top / "projects"))
+kuda = projects / "kuda/libs/kuda"
+llm = projects / "llm"
+math = top / "system/basic/libs/openlibm"
+out = sdk / "toqr-obj"
+out.mkdir(exist_ok=True)
+stage = sdk / "rootfs"
+etc = stage / "etc/toqr"
+etc.mkdir(parents=True, exist_ok=True)
+
+def tool(key, default):
+    return shlex.split(os.environ.get(key) or default)
+
+def run(args):
+    subprocess.run(list(map(str, args)), check=True)
+
+base_cc = tool("CC", "riscv64-unknown-elf-gcc")
+vec_cc = tool("RVV_CC", os.environ.get("CC") or "riscv64-unknown-elf-gcc")
+linker = tool("LD_BIN", "riscv64-unknown-elf-ld")
+libgcc = os.environ.get("LIBGCC") or subprocess.check_output(
+    base_cc + ["-march=rv64gc", "-mabi=lp64d", "-print-libgcc-file-name"], text=True).strip()
+inc = [sdk / "include", here, here.parents[2] / "include", kuda / "include", kuda / "src",
+       kuda / "ops", llm / "include"]
+flags = ["-O2", "-mabi=lp64d", "-fPIC", "-ffreestanding", "-fno-math-errno",
+         "-ffunction-sections", "-fdata-sections", "-D__ewokos__=1"]
+def obj(name, source, extra=(), vector=False):
+    target = out / (name + ".o")
+    cc = vec_cc if vector else base_cc
+    march = "-march=rv64gcv" if vector else "-march=rv64gc"
+    run([*cc, march, *flags, *extra, *["-I" + str(p) for p in inc], "-c", source, "-o", target])
+    return target
+
+def link(name, objects):
+    run([*linker, "--gc-sections", "-Ttext=100", *objects, "-L" + str(sdk / "lib"),
+         "--start-group", "-lewoksys", "-lc", "-lgloss", "--end-group", *shlex.split(libgcc),
+         "-o", stage / "bin" / name])
+
+# Compile the upstream SHL dispatcher and arithmetic unchanged with a private,
+# bounded adapter. Other KUDA functions and model operators use ordinary RV64GC.
+shl_add = shl / "source/thead_rvv/fp32/add.c"
+unit = out / "shl-add.c"
+unit.write_text("".join('#include "' + str(p) + '"\n' for p in
+                        (here / "shl-compat/size.c", shl_add, here / "shl_add.c")))
+shl_flags = ["-DSHL_BUILD_RTOS", "-D__fp16=_Float16", "-include", here / "intrinsic_names.h",
+             "-I" + str(here / "shl-compat"), "-I" + str(shl / "include/csinn")]
+common = [obj("shl", unit, shl_flags, vector=True)]
+for name in ("api", "mem", "module", "stream", "launch", "occupancy", "bsp_default", "backend_sim"):
+    common.append(obj(name, kuda / "src" / (name + ".c")))
+common.extend(obj(n, here / (n + ".c")) for n in ("backend", "probe"))
+link("toqr-check", common + [obj("check", here / "check.c")])
+
+ops = [obj(p.stem, p, ["-DKUDA_SIM", "-x", "c"]) for p in sorted((kuda / "ops").iterdir())
+       if p.suffix in (".cu", ".c")]
+engine = [obj(p.stem, p) for p in sorted((llm / "libs").glob("*/src/*.c"))]
+# Link the libm functions used by libllm and its double-precision test reference.
+math_names = ("e_exp", "e_expf", "e_pow", "e_powf", "s_copysign", "s_copysignf", "s_expm1",
+              "s_expm1f", "s_scalbn", "s_scalbnf", "s_tanh", "s_tanhf", "e_sqrt", "e_sqrtf",
+              "s_cos", "s_cosf", "s_sin", "s_sinf", "e_rem_pio2", "e_rem_pio2f",
+              "k_rem_pio2", "k_cos", "k_cosf", "k_sin", "k_sinf")
+math_flags = ["-I" + str(math / "include"), "-I" + str(math / "src")]
+math_objs = [obj(n, math / "src" / (n + ".c"), math_flags) for n in math_names]
+link("toqr-bench", common + ops + engine + math_objs + [obj("bench", here / "bench.c")])
+for manifest in here.glob("*.toqr"):
+    shutil.copy(manifest, etc)
+
+# Generate the upstream's tiny Q4_K/Q6_K Llama fixture using the host compiler.
+cli = (llm / "bin/llm/llm.c").read_text()
+(out / "llama-fixture.inc").write_text(cli[cli.index("static uint32_t lcg ="):cli.index("static void k4_u(")])
+host = tool("HOSTCC", "cc")
+strip = "-Wl,-dead_strip" if sys.platform == "darwin" else "-Wl,--gc-sections"
+run([*host, "-O2", "-ffunction-sections", "-fdata-sections", strip, "-I" + str(out),
+     "-I" + str(llm / "include"), "-I" + str(kuda / "ops"), "-I" + str(kuda / "include"),
+     here / "gen-fixture.c", llm / "libs/gguf/src/gguf.c", llm / "libs/gguf/src/quant.c",
+     "-lm", "-o", out / "gen-fixture"])
+run([out / "gen-fixture", etc / "tiny-llama.gguf"])

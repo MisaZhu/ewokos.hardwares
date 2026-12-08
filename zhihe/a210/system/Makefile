@@ -55,6 +55,14 @@ uartd: basic $(UARTD_OBJS)
 	@mkdir -p $(dir $(UARTD))
 	$(LD_BIN) -Ttext=100 $(UARTD_OBJS) -o $(UARTD) -L$(BUILD_DIR)/lib $(EWOK_LIBC)
 
+ifneq ($(strip $(TOQR_SHL_DIR)),)
+.PHONY: toqr
+toqr: basic
+	CC="$(CC)" LD_BIN="$(LD_BIN)" LIBGCC="$(LIBGCC)" python3 libs/kuda/compile_toqr.py \
+		"$(EWOKOS_ROOT_DIR)" "$(BUILD_DIR)" "$(TOQR_SHL_DIR)"
+stage: toqr
+endif
+
 stage: uartd
 	@cp -Rp etc/. $(TARGET_DIR)/etc/
 	@mkdir -p $(TARGET_DIR)/dev $(TARGET_DIR)/tmp

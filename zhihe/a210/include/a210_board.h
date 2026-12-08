@@ -14,6 +14,7 @@
 struct a210_ramdisk {
     uint32_t phys;
     uint32_t size;
+    uint32_t user_vlenb;
 };
 
 #endif
