@@ -1,12 +1,37 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 
 #include <ewoksys/mmio.h>
+#include <ewoksys/proc.h>
 #include <ewoksys/vdevice.h>
+#include <ewoksys/vfs.h>
 #include <string.h>
 
 #include "a210_uart.h"
 
 static volatile uint32_t* uart;
+
+static uint32_t uart_check_poll_events(vdevice_t* dev, int fd, int from_pid,
+        fsinfo_t* node, void* data)
+{
+    (void)dev;
+    (void)fd;
+    (void)from_pid;
+    (void)node;
+    (void)data;
+
+    return (uart[A210_UART_LSR] & A210_UART_LSR_DR) ? VFS_EVT_RD : 0;
+}
+
+static int uart_loop_step(vdevice_t* dev, void* data)
+{
+    (void)data;
+
+    /* UART4 is polled. Keep bytes in the FIFO for the read handler. */
+    if (uart[A210_UART_LSR] & A210_UART_LSR_DR)
+        vdevice_wakeup(dev, VFS_EVT_RD);
+    proc_block_timeout(0, 1000);
+    return 0;
+}
 
 static int uart_read(vdevice_t* dev, int fd, int from_pid, fsinfo_t* node,
         void* buf, int size, off_t offset, void* data)
@@ -60,5 +85,7 @@ int main(int argc, char** argv)
     strcpy(dev.desc, "a210_uart4");
     dev.read = uart_read;
     dev.write = uart_write;
+    dev.check_poll_events = uart_check_poll_events;
+    dev.loop_step = uart_loop_step;
     return device_run(&dev, path, FS_TYPE_CHAR, 0666, false);
 }

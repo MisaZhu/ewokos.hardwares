@@ -28,7 +28,8 @@ hardwares/
 ├── lego.ev3/               # LEGO Mindstorms EV3 (ARM926EJ-S)
 ├── miyoo/                  # Miyoo 复古掌机 (Allwinner sunxi)
 ├── nvidia/
-│   └── orin.nano/          # NVIDIA Jetson Orin Nano (Tegra234, GA10B GPU)
+│   ├── orin.nano/          # NVIDIA Jetson Orin Nano (Tegra234, GA10B GPU)
+│   └── orin.nx/            # NVIDIA Jetson Orin NX 16GB on HDMI carriers (orin.nano user space)
 ├── orangepi/               # Orange Pi (Allwinner)
 ├── qcom/
 │   └── 8gen3/              # Radxa Dragon QCOM8GEN3 (SC8280XP, Adreno 690 GPU)
@@ -91,6 +92,7 @@ rootfs 按层组装 —— `basic` → `network` → `gui` → `x` —— `sd` �
 | `raspix/3rd/clockwork/uconsole/` | ClockworkPi uConsole · Raspberry Pi CM4 (BCM2711) | `aarch64` v8 | VideoCore VI（继承 `raspix`） | yes | 真实硬件 | `raspix` 的 overlay |
 | `qcom/8gen3/` | Radxa Dragon QCOM8GEN3 · Qualcomm SC8280XP (8cx Gen3) | `aarch64` v8 | **Adreno 690** (a6xx) 2D/3D + 计算；Hexagon NPU | yes | 真实硬件（UEFI + PXE 启动，NVMe rootfs） | 活跃硬件移植 |
 | `nvidia/orin.nano/` | NVIDIA Jetson Orin Nano · Tegra234 | `aarch64` v8 | **GA10B** (Ampere, sm_87) 计算 + 3D；VIC 2D | yes | 真实硬件（UEFI loader） | bring-up 移植，GPU 已上板验证 |
+| `nvidia/orin.nx/` | NVIDIA Jetson Orin NX 16GB · Tegra234 | `aarch64` v8 | **GA10B**（沿用 `orin.nano`） | yes | 真实硬件（UEFI loader，HDMI） | GPU 与 LLM 已上板验证 |
 | `clockwork/picocalc/` | ClockworkPi PicoCalc · Rockchip RK3506 | `arm` v7 | 无（framebuffer） | yes | QEMU (`raspi2b`) + 真实硬件 | 专用板卡移植 |
 | `x2lite.rk3128/` | Rockchip RK3128 板卡 | `arm` v7 | 无（framebuffer） | yes | QEMU (`raspi2b`) + 真实硬件 | 在树移植 |
 | `miyoo/` | Miyoo 掌机 · Allwinner sunxi | `arm` v7 (Cortex-A7) | 无（framebuffer） | yes | 真实硬件 | 活跃掌机移植 |
@@ -200,6 +202,15 @@ EV3、RISC-V 和 x86 移植驱动普通 framebuffer，走软件/NEON/SSE 的
 - **docs/**：`ga10b-3d-handover.md`、`nvcompiler-handover.md`、
   `vic-2d-handover.md`、`display-4k-handover.md` —— 整个 bring-up 的
   寄存器级证据。
+
+### `nvidia/orin.nx/` — NVIDIA Jetson Orin NX 16GB (Tegra234)
+
+- **配置**：`ARCH=aarch64` v8、`SMP=yes`（8 个 A78AE 核，cluster1 与
+  cluster2）；系统以 `HW=orin.nano` 构建，用户态、GPU 库和 projects 都沿用
+  orin.nano。
+- **自有部分**：内核 MPIDR 表；loader 接管 UEFI 已在驱动的 HDMI 扫描输出，
+  并可从 NVMe extent 读取大于 ESP 的启动 ramfs；配套的 `libs/bsp` 和
+  `fbdisplayd`。详见该目录 README。
 
 ### `clockwork/picocalc/` — ClockworkPi PicoCalc (Rockchip RK3506)
 
