@@ -20,7 +20,8 @@ def main():
     with model.open("rb") as source:
         if source.read(4) != b"GGUF":
             raise SystemExit("Model must be an uncompressed GGUF file")
-    size_mib = (size + MIB - 1) // MIB + 32
+    # Include the staged system plus ext2 inode tables and block metadata.
+    size_mib = (size + MIB - 1) // MIB + 64
     if size_mib * MIB > MAX_IMAGE:
         raise SystemExit(f"Model rootfs exceeds the {MAX_IMAGE // MIB} MiB board window")
 
