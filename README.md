@@ -31,7 +31,8 @@ hardwares/
 ├── lego.ev3/               # LEGO Mindstorms EV3 (ARM926EJ-S)
 ├── miyoo/                  # Miyoo retro handheld (Allwinner sunxi)
 ├── nvidia/
-│   └── orin.nano/          # NVIDIA Jetson Orin Nano (Tegra234, GA10B GPU)
+│   ├── orin.nano/          # NVIDIA Jetson Orin Nano (Tegra234, GA10B GPU)
+│   └── orin.nx/            # NVIDIA Jetson Orin NX 16GB on HDMI carriers (orin.nano user space)
 ├── orangepi/               # Orange Pi (Allwinner)
 ├── qcom/
 │   └── 8gen3/              # Radxa Dragon QCOM8GEN3 (SC8280XP, Adreno 690 GPU)
@@ -95,6 +96,7 @@ validation depth varies by board.
 | `raspix/3rd/clockwork/uconsole/` | ClockworkPi uConsole · Raspberry Pi CM4 (BCM2711) | `aarch64` v8 | VideoCore VI (inherits `raspix`) | yes | Real HW | Overlay on `raspix` |
 | `qcom/8gen3/` | Radxa Dragon QCOM8GEN3 · Qualcomm SC8280XP (8cx Gen3) | `aarch64` v8 | **Adreno 690** (a6xx) 2D/3D + compute; Hexagon NPU | yes | Real HW (UEFI + PXE boot, NVMe rootfs) | Active HW port |
 | `nvidia/orin.nano/` | NVIDIA Jetson Orin Nano · Tegra234 | `aarch64` v8 | **GA10B** (Ampere, sm_87) compute + 3D; VIC 2D | yes | Real HW (UEFI loader) | Bring-up port, GPU board-verified |
+| `nvidia/orin.nx/` | NVIDIA Jetson Orin NX 16GB · Tegra234 | `aarch64` v8 | **GA10B** (inherits `orin.nano`) | yes | Real HW (UEFI loader, HDMI) | GPU and LLM board-verified |
 | `clockwork/picocalc/` | ClockworkPi PicoCalc · Rockchip RK3506 | `arm` v7 | none (framebuffer) | yes | QEMU (`raspi2b`) + real HW | Specialized board port |
 | `x2lite.rk3128/` | Rockchip RK3128 board | `arm` v7 | none (framebuffer) | yes | QEMU (`raspi2b`) + real HW | In-tree port |
 | `miyoo/` | Miyoo handheld · Allwinner sunxi | `arm` v7 (Cortex-A7) | none (framebuffer) | yes | Real HW | Active handheld port |
@@ -204,6 +206,15 @@ RISC-V, and x86 ports drive a plain framebuffer with the software/NEON/SSE
 - **docs/**: `ga10b-3d-handover.md`, `nvcompiler-handover.md`,
   `vic-2d-handover.md`, `display-4k-handover.md` — register-level evidence
   for the whole bring-up.
+
+### `nvidia/orin.nx/` — NVIDIA Jetson Orin NX 16GB (Tegra234)
+
+- **Config**: `ARCH=aarch64` v8, `SMP=yes` (8 A78AE cores, clusters 1 and 2);
+  the system builds with `HW=orin.nano`, so the user space, GPU libraries and
+  projects are orin.nano's.
+- **Own parts**: the kernel MPIDR table, a loader that adopts the HDMI
+  scan-out UEFI already drives and can read a large boot ramfs from NVMe
+  extents, plus `libs/bsp` and `fbdisplayd` for that scan-out. See its README.
 
 ### `clockwork/picocalc/` — ClockworkPi PicoCalc (Rockchip RK3506)
 
