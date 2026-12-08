@@ -76,7 +76,7 @@ SYSTEM_FILES = \
 # Bring-up debug/inspection utilities for the serial rescue shell: register
 # peek/poke (mmio), kernel state (sysinfo/svcinfo), device commands (devcmd),
 # process/memory/fs inspection.  All are shared basic outputs (~4MB total).
-DEBUG_TOOLS = mmio sysinfo svcinfo devcmd ps top dump elfinfo \
+DEBUG_TOOLS = mmio sysinfo svcinfo devcmd ps top dump elfinfo nvprobe \
 	cat ls echo grep find head more wc df mount \
 	uname pwd rm mkdir cp kill killall sleep date clear vi md5sum test reboot
 SYSTEM_FILES += $(addprefix $(SYSTEM_ROOT)/bin/,$(DEBUG_TOOLS))

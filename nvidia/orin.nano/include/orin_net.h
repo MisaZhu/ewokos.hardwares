@@ -150,12 +150,35 @@
 #define ORIN_C1_RESET_CORE      117u
 #define ORIN_C1_RESET_APB       121u
 #define ORIN_C1_PG              9u    /* PCIEX1A */
+/* C7 (second M.2 Key-M slot, x2, pcie@141e0000) */
+#define ORIN_C7_CLK_CORE        171u  /* PEX2_C7_CORE */
+#define ORIN_C7_CLK_MONITOR     244u  /* PEX2_C7_CORE_M */
+#define ORIN_C7_RESET_CORE      14u   /* PEX2_CORE_7 */
+#define ORIN_C7_RESET_APB       15u   /* PEX2_CORE_7_APB */
+#define ORIN_C7_PG              16u   /* PCIEX8B */
+/* C4 (M.2 Key-M NVMe, pcie@14160000) */
+#define ORIN_C4_CLK_CORE        224u  /* PEX0_C4_CORE */
+#define ORIN_C4_CLK_MONITOR     233u  /* PEX0_C4_CORE_M */
+#define ORIN_C4_RESET_CORE      120u  /* PEX0_CORE_4 */
+#define ORIN_C4_RESET_APB       125u  /* PEX0_CORE_4_APB */
+#define ORIN_C4_PG              8u    /* PCIEX4BB */
 /* C8 (Ethernet, pcie@140a0000) */
 #define ORIN_C8_CLK_CORE        172u  /* PEX2_C8_CORE */
 #define ORIN_C8_CLK_M           245u
 #define ORIN_C8_RESET_CORE      25u
 #define ORIN_C8_RESET_APB       26u
 #define ORIN_C8_PG              13u   /* PCIEX4CA */
+
+/* PCIe C4 register windows (pcie@14160000).  4 lanes, linux,pci-domain 4. */
+#define ORIN_PCIE_C4_APPL_PHY   0x14160000ULL
+#define ORIN_PCIE_C4_CFG_PHY    0x36000000ULL
+#define ORIN_PCIE_C4_ATU_PHY    0x36040000ULL
+#define ORIN_PCIE_C4_DBI_PHY    0x36080000ULL
+#define ORIN_PCIE_C4_ECAM_PHY   0x2430000000ULL
+/* C4 non-prefetchable MMIO: PCI 0x40000000 -> CPU 0x2428000000 (128MB). */
+#define ORIN_PCIE_C4_MMIO_PCI   0x40000000ULL
+#define ORIN_PCIE_C4_MMIO_PHY   0x2428000000ULL
+#define ORIN_PCIE_C4_MMIO_SIZE  0x08000000ULL
 
 /* PCIe C1 register windows (pcie@14100000). */
 #define ORIN_PCIE_C1_APPL_PHY   0x14100000ULL
@@ -172,6 +195,40 @@
 /* C8 P2U (gbe_2/3), 2 lane. */
 #define ORIN_C8_P2U0_PHY        0x03f40000ULL
 #define ORIN_C8_P2U1_PHY        0x03f50000ULL
+/* C7 register windows (pcie@141e0000).  The SoC dtsi declares 8 lanes but
+ * the p3768 board tree wires only two PHYs, matching the x2 Key-M slot. */
+#define ORIN_PCIE_C7_APPL_PHY   0x141e0000ULL
+#define ORIN_PCIE_C7_CFG_PHY    0x3e000000ULL
+#define ORIN_PCIE_C7_ATU_PHY    0x3e040000ULL
+#define ORIN_PCIE_C7_DBI_PHY    0x3e080000ULL
+#define ORIN_PCIE_C7_ECAM_PHY   0x3230000000ULL
+/* C7 non-prefetchable MMIO: PCI 0x40000000 -> CPU 0x3228000000 (128MB). */
+#define ORIN_PCIE_C7_MMIO_PCI   0x40000000ULL
+#define ORIN_PCIE_C7_MMIO_PHY   0x3228000000ULL
+#define ORIN_PCIE_C7_MMIO_SIZE  0x08000000ULL
+/* C7 P2U pads: p2u_gbe_0 / p2u_gbe_1 (the x2 Key-M slot). */
+#define ORIN_C7_P2U0_PHY        0x03f20000ULL
+#define ORIN_C7_P2U1_PHY        0x03f30000ULL
+#define ORIN_C7_MAX_LINK_SPEED  3u
+
+/* C4 P2U pads, one per lane (4 lanes).  From the L4T board device tree
+ * tegra234-p3768-0000.dtsi: pcie@14160000 has
+ *   phys = <&p2u_hsio_4>, <&p2u_hsio_5>, <&p2u_hsio_6>, <&p2u_hsio_7>;
+ *   phy-names = "p2u-0", "p2u-1", "p2u-2", "p2u-3";
+ * i.e. HSIO UPHY lanes 4-7, ascending.  (The p3740 carrier lists the same
+ * pads in descending order -- do not mix the two.) */
+#define ORIN_C4_P2U0_PHY        0x03e40000ULL
+#define ORIN_C4_P2U1_PHY        0x03e50000ULL
+#define ORIN_C4_P2U2_PHY        0x03e60000ULL
+#define ORIN_C4_P2U3_PHY        0x03e70000ULL
+
+/* Link-speed cap for C4, in the PCIe LNKCAP/LNKCTL2 encoding
+ * (1 = Gen1 2.5 GT/s, 2 = Gen2 5 GT/s, 3 = Gen3 8 GT/s, 4 = Gen4 16 GT/s).
+ * NVIDIA's tegra234-p3767-sku-handling.dtsi caps every Orin Nano module SKU
+ * at Gen3; Gen4 x4 is only validated on Orin NX.  Raise this to 4 to try
+ * Gen4 here, but confirm stability with `nvprobe verify` before trusting
+ * it -- a marginal Gen4 link corrupts data silently. */
+#define ORIN_C4_MAX_LINK_SPEED  3u
 
 /* RTL8822CE WiFi (PCIe C1): enumerable, but softmac -- needs an 802.11 stack
  * EwokOS does not have.  Recorded for the enumeration snapshot only. */
