@@ -1379,8 +1379,28 @@ static int root_link_up(void) {
 	return root_link_up_at(DBI_VA);
 }
 
+static void program_payload_sizes(uintptr_t cfg, uint8_t cap) {
+	uint32_t devcap;
+	unsigned mps_cap, mps;
+	uint16_t ctl;
+
+	if (!cap)
+		return;
+	devcap = rd(cfg + cap + 0x04);
+	mps_cap = devcap & 0x7u;             /* 0=128B .. 5=4096B */
+	mps = mps_cap > 1u ? 1u : mps_cap;  /* 256B, the largest the RC needs */
+	ctl = (uint16_t)rd(cfg + cap + 0x08);
+	ctl &= (uint16_t)~((7u << 5) | (7u << 12));
+	ctl |= (uint16_t)(mps << 5) | (uint16_t)(5u << 12);  /* MRRS 4096B */
+	*(volatile uint16_t *)(cfg + cap + 0x08) = ctl;
+	__asm__ volatile("dsb sy" ::: "memory");
+	klog("pcie: payload mps_cap=%u devctl=%04x->%04x\n", mps_cap,
+			(uint16_t)rd(cfg + cap + 0x08), ctl);
+}
+
 static void configure_root_at(uintptr_t parf, uintptr_t dbi,
-		uint64_t dbi_pa, unsigned generation, unsigned subordinate) {
+		uint64_t dbi_pa, unsigned generation, unsigned subordinate,
+		unsigned max_width) {
 	uint8_t cap;
 
 	/* These are the same DWC/Qualcomm host settings as qcom_pcie_host_init:
@@ -1396,9 +1416,11 @@ static void configure_root_at(uintptr_t parf, uintptr_t dbi,
 	update(parf + PARF_NO_SNOOP_OVERRIDE, 0, BIT(1) | BIT(3));
 
 	update(dbi + DBI_RO_WR_EN, 0, 1);
-	/* Max payload/read request and extended tag settings used by the mainline
-	 * DWC host.  Keep the low-half writes separate from W1C link status. */
-	update(dbi + 0x710, 0x3f0000u | BIT(7), BIT(16) | BIT(5));
+	/* 0x710 is PCIE_PORT_LINK_CTRL: bits 21:16 are LINK_CAPABLE, the number
+	 * of lanes the root port may train.  Leaving it at the 1-lane default
+	 * caps an x2 endpoint at half its bandwidth. */
+	update(dbi + 0x710, 0x3f0000u | BIT(7),
+			((max_width ? max_width : 1u) << 16) | BIT(5));
 	update(dbi + 0x80c, 0x1f00u, BIT(8) | BIT(17));
 	update(dbi + 0x8, 0xffffff00u, 0x06040000u);
 	/* The controller's DBI represents the Qualcomm root port.  The external
@@ -1408,17 +1430,23 @@ static void configure_root_at(uintptr_t parf, uintptr_t dbi,
 	cap = find_pcie_cap(dbi);
 	if (cap) {
 		update(dbi + cap + 0x0c, 0xfu | BIT(10), generation);
+		/* LNKCAP's Maximum Link Width keeps the DesignWare reset default
+		 * (one lane) unless the host writes it, which caps an x2 endpoint
+		 * at half its bandwidth.  0 leaves the field alone. */
+		if (max_width)
+			update(dbi + cap + 0x0c, 0x3fu << 4, max_width << 4);
 		wr(dbi + cap + 0x10,
 				(rd(dbi + cap + 0x10) & 0xffffu) & ~3u);
 		wr(dbi + cap + 0x30,
 				(rd(dbi + cap + 0x30) & 0xffffu & ~0xfu) |
 				generation);
+		program_payload_sizes(dbi, cap);
 	}
 	update(dbi + DBI_RO_WR_EN, 1, 0);
 }
 
 static void configure_root(unsigned generation) {
-	configure_root_at(PARF_VA, DBI_VA, PCIE4_DBI, generation, 1);
+	configure_root_at(PARF_VA, DBI_VA, PCIE4_DBI, generation, 1, 0);
 }
 
 static void configure_equalization(uintptr_t dbi, unsigned generation) {
@@ -1758,7 +1786,7 @@ static int start_pcie4(unsigned generation) {
  */
 static int start_pcie2a(unsigned generation) {
 	uintptr_t phy, pcs;
-	uint32_t handoff_id;
+	uint32_t handoff_id = 0xffffffffu;
 
 	if (generation < 1 || generation > 3 || map_controller_registers())
 		return -1;
@@ -1776,6 +1804,20 @@ static int start_pcie2a(unsigned generation) {
 				!map_window(ECAM_VA, 0x3c100000ULL, 0x00100000u))
 			_ecam_va[QCOM8GEN3_PCIE2A] = ECAM_VA;
 		handoff_id = _ecam_va[QCOM8GEN3_PCIE2A] ? rd(ECAM_VA) : 0xffffffffu;
+		if (handoff_id == 0xffffffffu || (uint16_t)handoff_id == 0) {
+			/* The firmware may route CFG0 through its own aperture, so the
+			 * endpoint does not answer at ours yet.  Programming the outbound
+			 * iATU does not disturb a trained link, so adopt the firmware's
+			 * width and speed instead of resetting the endpoint back to a
+			 * single lane. */
+			if (configure_outbound_atu_at(DBI2A_VA, 0, 0x3c100000ULL,
+					0x00100000ULL, 0x00100000ULL, 4) == 0 &&
+					configure_outbound_atu_at(DBI2A_VA, 2, 0x3c300000ULL,
+					0x3c300000ULL, 0x01d00000ULL, 0) == 0) {
+				handoff_id = _ecam_va[QCOM8GEN3_PCIE2A] ?
+						rd(ECAM_VA) : 0xffffffffu;
+			}
+		}
 		if (handoff_id != 0xffffffffu && (uint16_t)handoff_id != 0) {
 			_pcie2a_up = true;
 			slog("qcom8gen3 pcie: PCIe2A firmware handoff kept link up id=%08x\n",
@@ -1785,6 +1827,13 @@ static int start_pcie2a(unsigned generation) {
 		/* A live root without a usable CFG0 target is not a complete handoff;
 		 * fall through to the bounded cold initialization below.  Keep the
 		 * mapping if it was installed; the cold path reprograms the same iATU. */
+	}
+	{
+		uint8_t rcap = find_pcie_cap(DBI2A_VA);
+		klog("pcie2a: bringup handoff_id=%08x rc_cap=%u lnkcap=%08x lnksta=%08x\n",
+				handoff_id, rcap,
+				rcap ? rd(DBI2A_VA + rcap + 0x0c) : 0,
+				rcap ? rd(DBI2A_VA + rcap + 0x10) : 0);
 	}
 
 	slog("qcom8gen3 pcie: PCIe2A NVMe power-on begin\n");
@@ -1880,7 +1929,7 @@ static int start_pcie2a(unsigned generation) {
 
 	if (!find_pcie_cap(DBI2A_VA))
 		goto fail;
-	configure_root_at(PARF2A_VA, DBI2A_VA, PCIE2A_DBI, generation, 1);
+	configure_root_at(PARF2A_VA, DBI2A_VA, PCIE2A_DBI, generation, 1, 2);
 	configure_equalization(DBI2A_VA, generation);
 	/* Linux's "config" resource is 0x3c100000.  CFG0 translates that CPU
 	 * window to PCI bus 1; 0x3c200000 is the separate IO range. */
@@ -1911,6 +1960,12 @@ static int start_pcie2a(unsigned generation) {
 		}
 	}
 	_pcie2a_up = true;
+	{
+		uint8_t rcap = find_pcie_cap(DBI2A_VA);
+		klog("pcie2a: cold link up lnkcap=%08x lnksta=%08x\n",
+				rcap ? rd(DBI2A_VA + rcap + 0x0c) : 0,
+				rcap ? rd(DBI2A_VA + rcap + 0x10) : 0);
+	}
 	slog("qcom8gen3 pcie: PCIe2A NVMe link up\n");
 	return 0;
 
@@ -2072,7 +2127,7 @@ static int start_pcie3a(unsigned generation) {
 	/* DBI capability fields are valid only after PHY power-on.  Keep all DBI
 	 * reads/writes after the no-CSR release so a reset-time access cannot turn
 	 * into an EL2 external abort. */
-	configure_root_at(PARF3A_VA, DBI3A_VA, PCIE3A_DBI, generation, 0xff);
+	configure_root_at(PARF3A_VA, DBI3A_VA, PCIE3A_DBI, generation, 0xff, 0);
 	configure_equalization(DBI3A_VA, generation);
 	if (configure_outbound_atu_at(DBI3A_VA, 0, 0x480100000ULL, 0,
 			0x100000, 4) ||
@@ -2310,6 +2365,8 @@ static void fill_device(enum qcom8gen3_pcie_controller controller, unsigned bus,
 				cap + 0x10) >> 16;
 		out->link_speed = (uint8_t)(link & 0xfu);
 		out->link_width = (uint8_t)((link >> 4) & 0x3fu);
+		program_payload_sizes(cfg_addr(controller, bus, device, function, 0),
+				cap);
 	}
 }
 
@@ -2503,19 +2560,25 @@ static int assign_host_resources(enum qcom8gen3_pcie_controller c,
 	if (controller_window(c, &w))
 		return -1;
 	next = w.mem32_bus;
-	/* All decode and DMA remain disabled until the whole plan is installed. */
+	/* The DesignWare root port is published on bus 0 and is the host itself:
+	 * its own BARs and command register are not part of the endpoint plan. */
 	for (int i = 0; i < count; i++) {
 		qcom8gen3_pcie_device_t *d = &devices[i];
+		if (d->bus == 0)
+			continue;
 		d->command &= ~7u;
 		cfg_write16(c, d->bus, d->device, d->function, PCI_COMMAND, d->command);
 	}
 	for (int i = 0; i < count; i++)
-		if (size_function_bars(&devices[i], attr[i]))
+		if (devices[i].bus != 0 &&
+				size_function_bars(&devices[i], attr[i]))
 			return -1;
 	if (plan_bus_resources(devices, count, 1, 0, &next, windows))
 		return -1;
 	for (int i = 0; i < count; i++) {
 		qcom8gen3_pcie_device_t *d = &devices[i];
+		if (d->bus == 0)
+			continue;
 		for (unsigned bar = 0; bar < 6; bar++) {
 			if (!d->bar_size[bar])
 				continue;
@@ -2539,9 +2602,11 @@ static int assign_host_resources(enum qcom8gen3_pcie_controller c,
 			return -1;
 	}
 	/* DBI is the real root port; ECAM bus 0 is not its alias on QCOM8GEN3. */
-	uintptr_t dbi = c == QCOM8GEN3_PCIE3A ? DBI3A_VA : DBI_VA;
+	uintptr_t dbi = c == QCOM8GEN3_PCIE3A ? DBI3A_VA :
+			c == QCOM8GEN3_PCIE2A ? DBI2A_VA : DBI_VA;
 	wr(dbi + 0x20, next > w.mem32_bus ?
-			0x4000u | ((uint32_t)(next - 1) & 0xfff00000u) : 0x0000fff0u);
+			(((uint32_t)(w.mem32_bus >> 16) & 0xfff0u) |
+			 ((uint32_t)(next - 1) & 0xfff00000u)) : 0x0000fff0u);
 	wr(dbi + 0x24, 0x0000fff0u);
 	wr(dbi + 0x28, 0);
 	wr(dbi + 0x2c, 0);
@@ -2550,6 +2615,8 @@ static int assign_host_resources(enum qcom8gen3_pcie_controller c,
 	__asm__ volatile("dsb sy" ::: "memory");
 	for (int i = 0; i < count; i++) {
 		qcom8gen3_pcie_device_t *d = &devices[i];
+		if (d->bus == 0)
+			continue;
 		if (flags & QCOM8GEN3_PCIE_ENABLE_MEMORY)
 			d->command |= PCI_COMMAND_MEMORY;
 		if (flags & QCOM8GEN3_PCIE_ENABLE_MASTER)
@@ -2729,7 +2796,8 @@ int qcom8gen3_pcie_probe(enum qcom8gen3_pcie_controller controller,
 		return -2;
 	}
 	bool assign = (flags & QCOM8GEN3_PCIE_ASSIGN_RESOURCES) &&
-			(controller == QCOM8GEN3_PCIE3A || controller == QCOM8GEN3_PCIE4);
+			(controller == QCOM8GEN3_PCIE3A || controller == QCOM8GEN3_PCIE4 ||
+			 controller == QCOM8GEN3_PCIE2A);
 	int found = 0;
 	unsigned first_bus;
 	unsigned last_bus;

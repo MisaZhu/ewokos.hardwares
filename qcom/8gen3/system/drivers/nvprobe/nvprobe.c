@@ -16,8 +16,33 @@
 
 #include <ewoksys/kernel_tic.h>
 #include <bsp/nvme.h>
+#include <bsp/pcie.h>
 
 #define DEFAULT_BENCH_MB 64
+
+/* Dump the whole pcied snapshot, not just the NVMe-class functions the
+ * slot scan filters for: an NVMe that the firmware trained but the host
+ * service never published is invisible to `scan`. */
+static void dump_snapshot(void) {
+	int count = qcom8gen3_pcie_service_get_count();
+	printf("nvprobe: pcie snapshot: %d device(s)\n", count);
+	for (int i = 0; i < count; i++) {
+		qcom8gen3_pcie_device_t d;
+		if (qcom8gen3_pcie_service_get_device((unsigned)i, &d) != 0) {
+			printf("  [%d] get_device failed\n", i);
+			continue;
+		}
+		printf("  [%d] ctrl=%u %02x:%02x.%u %04x:%04x class=%06x "
+				"sub=%04x:%04x cmd=%04x bar0=%llx->%llx size=%u "
+				"pcie_cap=%u link=gen%u x%u\n", i,
+				(unsigned)d.controller, d.bus, d.device, d.function,
+				d.vendor_id, d.device_id, d.class_code,
+				d.subsystem_vendor, d.subsystem_device, d.command,
+				(unsigned long long)d.bar[0],
+				(unsigned long long)d.bar_phys[0], d.bar_size[0],
+				d.pcie_cap, d.link_speed, d.link_width);
+	}
+}
 
 static const char* slot_name(int slot) {
 	return slot == NVME_SLOT_PCIE2A ? "pcie2a (M-key x4)"
@@ -229,6 +254,11 @@ int main(int argc, char** argv) {
 	setbuf(stdout, NULL);
 	memset(&dev, 0, sizeof(dev));
 
+	if (strcmp(mode, "pci") == 0) {
+		dump_snapshot();
+		return 0;
+	}
+
 	printf("nvprobe: scanning QCOM8GEN3 M.2 slots\n");
 	int n2a = scan_slot(NVME_SLOT_PCIE2A, &dev);
 	/* pcie3b is only touched on demand: if the slot is empty the
@@ -272,6 +302,29 @@ int main(int argc, char** argv) {
 	if (strcmp(mode, "scan") == 0) {
 		nvme_close();
 		return 0;
+	}
+
+	if (strcmp(mode, "bigread") == 0) {
+		/* One buffer only: the two-buffer bench cannot allocate enough to
+		 * exercise a large sequential read. */
+		uint64_t bytes = (argc > 2 ? strtoull(argv[2], NULL, 0) : 64) *
+				1024ull * 1024ull;
+		uint8_t* buf = (uint8_t*)malloc(bytes);
+		if (buf == NULL) {
+			printf("nvprobe: out of memory for %llu MiB\n",
+					(unsigned long long)(bytes >> 20));
+			nvme_close();
+			return 1;
+		}
+		uint64_t t0 = ns_now();
+		int got = nvme_read(0, buf, (uint32_t)(bytes / info.block_size));
+		uint64_t t1 = ns_now();
+		printf("nvprobe: bigread %d blocks %6.1f MiB/s (%llu us)\n", got,
+				mbps((uint64_t)got * info.block_size, t1 - t0),
+				(unsigned long long)((t1 - t0) / 1000));
+		free(buf);
+		nvme_close();
+		return got > 0 ? 0 : 1;
 	}
 
 	if (strcmp(mode, "gpt") == 0) {
@@ -322,7 +375,7 @@ int main(int argc, char** argv) {
 	printf("\nnvprobe: benchmark %.0f MiB from LBA 0\n", (double)bench_mb);
 
 	printf("-- raw (destination stays in the DMA arena, no copy) --\n");
-	uint32_t chunks[] = { 64 * 1024, 128 * 1024, 256 * 1024 };
+	uint32_t chunks[] = { 64 * 1024, 128 * 1024, 256 * 1024, 512 * 1024 };
 	uint32_t depths[] = { 1, 4, 8, 16, 31 };
 	for (unsigned ci = 0; ci < sizeof(chunks) / sizeof(chunks[0]); ci++) {
 		if (chunks[ci] > info.max_xfer)
@@ -337,6 +390,17 @@ int main(int argc, char** argv) {
 	printf("-- copy-out (into cached malloc buffer, practical path) --\n");
 	for (unsigned di = 0; di < sizeof(depths) / sizeof(depths[0]); di++) {
 		run_bench(bench_bytes, info.max_xfer, depths[di], true, a);
+	}
+
+	printf("-- nvme_read (sdfsd block path) --\n");
+	{
+		uint32_t blocks = (uint32_t)(bench_bytes / info.block_size);
+		uint64_t t0 = ns_now();
+		int got = nvme_read(0, a, blocks);
+		uint64_t t1 = ns_now();
+		printf("  nvme_read %d/%u blocks  %6.1f MiB/s  (%llu us)\n", got,
+				blocks, mbps((uint64_t)got * info.block_size, t1 - t0),
+				(unsigned long long)((t1 - t0) / 1000));
 	}
 
 	/* Integrity: same range read with two queue depths must match. */

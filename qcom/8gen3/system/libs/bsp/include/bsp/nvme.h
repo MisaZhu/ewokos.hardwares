@@ -28,7 +28,7 @@ extern "C" {
 #define NVME_SLOT_PCIE2A 0   /* M.2 M-key Gen3 x4 */
 #define NVME_SLOT_PCIE3B 1   /* M.2 M-key Gen3 x2 */
 
-#define NVME_MAX_XFER     (256U * 1024U)
+#define NVME_MAX_XFER     (512U * 1024U)
 #define NVME_IO_QSIZE     64U
 #define NVME_ADMIN_QSIZE  16U
 

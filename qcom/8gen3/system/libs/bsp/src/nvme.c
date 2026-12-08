@@ -128,6 +128,11 @@ typedef struct {
 #define NVME_PRP_SIZE    (NVME_IO_QSIZE * 0x1000u)
 #define NVME_DATA_SIZE   (NVME_IO_QSIZE * NVME_MAX_XFER)
 
+/* Reads at least this large are pipelined; smaller ones keep the single
+ * command path, where the extra submission work does not pay for itself. */
+#define NVME_STREAM_MIN_BYTES (1024u * 1024u)
+#define NVME_STREAM_DEPTH     4u
+
 static struct {
 	bool     opened;
 	ewokos_addr_t bar;
@@ -141,6 +146,9 @@ static struct {
 	uint64_t prp_phys;
 	uint8_t* data;
 	uint64_t data_phys;
+	bool     data_cached;
+	uint8_t* wdata;
+	uint64_t wdata_phys;
 
 	nvme_sqe_t* asq;
 	nvme_cqe_t* acq;
@@ -923,22 +931,38 @@ static void nvme_recover(const char* why) {
 static int nvme_dma_setup(void) {
 	_c.ctrl = (uint8_t*)dma_alloc(NVME_CTRL_SIZE);
 	_c.prp = (uint8_t*)dma_alloc(NVME_PRP_SIZE);
-	_c.data = (uint8_t*)dma_alloc(NVME_DATA_SIZE);
-	if (_c.ctrl == NULL || _c.prp == NULL || _c.data == NULL) {
-		slog("nvme: dma alloc failed (ctrl=%p prp=%p data=%p)\n",
-				_c.ctrl, _c.prp, _c.data);
+	/* The data arena is read far more often than it is written, so a
+	 * cacheable mapping turns the copy-out from a non-cacheable read stream
+	 * into a normal memcpy.  Falls back to the uncached pool on a kernel
+	 * without the cached allocation. */
+	_c.data = (uint8_t*)dma_alloc_cached(NVME_DATA_SIZE);
+	_c.data_cached = _c.data != NULL;
+	if (_c.data == NULL)
+		_c.data = (uint8_t*)dma_alloc(NVME_DATA_SIZE);
+	/* Writes keep the uncached pool: they never needed the copy-out speed,
+	 * and an uncached source needs no cache maintenance before the device
+	 * reads it. */
+	_c.wdata = (uint8_t*)dma_alloc(NVME_MAX_XFER);
+	if (_c.ctrl == NULL || _c.prp == NULL || _c.data == NULL ||
+			_c.wdata == NULL) {
+		slog("nvme: dma alloc failed (ctrl=%p prp=%p data=%p wdata=%p)\n",
+				_c.ctrl, _c.prp, _c.data, _c.wdata);
 		return -1;
 	}
 	_c.ctrl_phys = dma_phy_addr((ewokos_addr_t)_c.ctrl);
 	_c.prp_phys = dma_phy_addr((ewokos_addr_t)_c.prp);
 	_c.data_phys = dma_phy_addr((ewokos_addr_t)_c.data);
-	slog("nvme: dma ctrl=0x%llx prp=0x%llx data=0x%llx\n",
+	_c.wdata_phys = dma_phy_addr((ewokos_addr_t)_c.wdata);
+	slog("nvme: dma ctrl=0x%llx prp=0x%llx data=0x%llx wdata=0x%llx\n",
 			(unsigned long long)_c.ctrl_phys,
 			(unsigned long long)_c.prp_phys,
-			(unsigned long long)_c.data_phys);
+			(unsigned long long)_c.data_phys,
+			(unsigned long long)_c.wdata_phys);
 	if (nvme_dma_range_ok("ctrl", _c.ctrl, _c.ctrl_phys, NVME_CTRL_SIZE) ||
 			nvme_dma_range_ok("prp", _c.prp, _c.prp_phys, NVME_PRP_SIZE) ||
-			nvme_dma_range_ok("data", _c.data, _c.data_phys, NVME_DATA_SIZE))
+			nvme_dma_range_ok("data", _c.data, _c.data_phys, NVME_DATA_SIZE) ||
+			nvme_dma_range_ok("wdata", _c.wdata, _c.wdata_phys,
+				NVME_MAX_XFER))
 		return -1;
 	memset(_c.ctrl, 0, NVME_CTRL_SIZE);
 
@@ -1282,6 +1306,17 @@ int nvme_find_root_partition(uint64_t* start_lba, uint64_t* block_count) {
 /*  PRP and single-command I/O                                         */
 /* ------------------------------------------------------------------ */
 
+/* Cache maintenance for the cacheable data arena.  The device writes
+ * straight to DRAM, so any line the CPU still holds for that range would
+ * shadow the fresh data: drop them before the command is submitted.  The
+ * CPU never writes the arena on the read path, so nothing is lost. */
+static void nvme_data_inval(uint64_t buf_phys, uint32_t bytes) {
+	if (!_c.data_cached || bytes == 0)
+		return;
+	sys_cache_op(_c.data + (buf_phys - _c.data_phys), bytes,
+			SYS_CACHE_OP_INVAL);
+}
+
 static void nvme_fill_prp(nvme_sqe_t* sqe, uint64_t phys, uint32_t bytes,
 		uint64_t list_phys) {
 	uint32_t pages = (bytes + 4095u) / 4096u;
@@ -1319,6 +1354,9 @@ static int nvme_io_single(uint8_t opcode, uint64_t lba, uint32_t bytes,
 	sqe->cdw11 = (uint32_t)(lba >> 32);
 	sqe->cdw12 = blocks - 1u;
 
+	if (opcode == NVME_NVM_READ)
+		nvme_data_inval(buf_phys, bytes);
+
 	return nvme_submit(_c.iosq, &_c.iosq_tail, _c.iocq, &_c.iocq_head,
 			&_c.iocq_phase, NVME_IO_SQID, NVME_IO_QSIZE, 5000, NULL);
 }
@@ -1354,6 +1392,15 @@ int nvme_read(uint64_t lba, void* dst, uint32_t blocks) {
 	if (lba + blocks > _info.nsze)
 		return -1;
 	(void)nvme_wake();
+
+	/* A multi-megabyte range issued one command at a time leaves the link
+	 * idle while the CPU copies the previous chunk out.  Hand those to the
+	 * pipelined path, which keeps two batches in flight. */
+	if (bytes >= NVME_STREAM_MIN_BYTES) {
+		int got = nvme_read_stream(lba, dst, bytes, _info.max_xfer,
+				NVME_STREAM_DEPTH, true);
+		return got == (int)bytes ? (int)blocks : -1;
+	}
 
 	while (done < bytes) {
 		uint32_t chunk = _info.max_xfer;
@@ -1393,10 +1440,10 @@ int nvme_write(uint64_t lba, const void* src, uint32_t blocks) {
 		if (chunk == 0)
 			chunk = bs;
 
-		memcpy(_c.data, in + done, chunk);
+		memcpy(_c.wdata, in + done, chunk);
 		nvme_dmb();
 		if (nvme_io_single(NVME_NVM_WRITE, lba + done / bs, chunk,
-				_c.data_phys, _c.prp_phys) != 0)
+				_c.wdata_phys, _c.prp_phys) != 0)
 			return -1;
 		done += chunk;
 	}
@@ -1479,6 +1526,8 @@ static uint32_t nvme_batch_submit(uint64_t lba, uint64_t byte_off,
 		sqe->cdw10 = (uint32_t)(l & 0xffffffffu);
 		sqe->cdw11 = (uint32_t)(l >> 32);
 		sqe->cdw12 = (nbytes / bs) - 1u;
+		nvme_data_inval(_c.data_phys + arena + (uint64_t)i * chunk,
+				nbytes);
 
 		uint16_t next = _c.iosq_tail + 1u;
 		if (next >= NVME_IO_QSIZE)

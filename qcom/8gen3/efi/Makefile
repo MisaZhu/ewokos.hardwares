@@ -77,6 +77,7 @@ SYSTEM_FILES = \
 	$(SYSTEM_ROOT)/bin/login \
 	$(SYSTEM_ROOT)/bin/session \
 	$(SYSTEM_ROOT)/bin/bgrun \
+	$(SYSTEM_ROOT)/bin/nvprobe \
 	$(SYSTEM_ROOT)/drivers/8gen3/usbhostd \
 	$(SYSTEM_ROOT)/drivers/8gen3/usbfat32fsd \
 	$(SYSTEM_ROOT)/drivers/8gen3/net \
@@ -213,6 +214,7 @@ endif
 		"$(SYSTEM_ROOT)/bin/session" \
 		"$(SYSTEM_ROOT)/bin/bgrun" \
 		"$(RAMFS_STAGING)/bin/"
+	@cp -p "$(SYSTEM_ROOT)/bin/nvprobe" "$(RAMFS_STAGING)/bin/"
 	@cp -p "$(SYSTEM_ROOT)/drivers/8gen3/usbhostd" \
 		"$(SYSTEM_ROOT)/drivers/8gen3/usbfat32fsd" \
 		"$(SYSTEM_ROOT)/drivers/8gen3/net" \

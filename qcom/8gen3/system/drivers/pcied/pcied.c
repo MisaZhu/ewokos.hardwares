@@ -262,7 +262,8 @@ int main(int argc, char **argv) {
         int n = qcom8gen3_pcie_probe(controller, devices + device_count,
                 PCIE_MAX_DEVICES - (size_t)device_count,
                 QCOM8GEN3_PCIE_ENABLE_MEMORY | QCOM8GEN3_PCIE_ENABLE_MASTER |
-                QCOM8GEN3_PCIE_DISABLE_ASPM);
+                QCOM8GEN3_PCIE_DISABLE_ASPM |
+                QCOM8GEN3_PCIE_ASSIGN_RESOURCES);
         if (n > 0)
             device_count += n;
         else if (n == 0)
