@@ -34,7 +34,13 @@
 
 #define nvme_dmb() __asm__ volatile("dmb sy" ::: "memory")
 
-#define NVME_BAR_VA(slot)  (0x54800000ULL + (ewokos_addr_t)(slot) * 0x1000000ULL)
+/* The BAR is mapped into the calling process, whose sbrk heap grows from 0
+ * up to the loader window and can therefore cover any user-half address.  A
+ * 2 GiB malloc reaches 0x54800000 and silently replaced the doorbell
+ * registers with heap RAM, so the drive never saw a submission and every
+ * read timed out.  Keep the BAR above the user half, next to the kernel's
+ * own device windows. */
+#define NVME_BAR_VA(slot)  (0x5400000000ULL + (ewokos_addr_t)(slot) * 0x1000000ULL)
 #define NVME_BAR_MAP_SIZE  0x4000u
 
 /* ------------------------------------------------------------------ */
@@ -1579,8 +1585,26 @@ static int nvme_batch_reap(uint32_t slot, uint32_t count) {
 		}
 		if ((++spins & 0xfffffu) == 0 &&
 				kernel_tic_ms(0) - start > 5000) {
-			slog("nvme: batch timeout slot=%u seen=%u/%u\n",
-					slot, _c.slot_seen[slot], count);
+			{
+				uint32_t sp = 0, wd = 0;
+				int link = qcom8gen3_pcie_link(NVME_SLOT_PCIE2A, 0, 0, 0,
+						&sp, &wd);
+				uint16_t last = (uint16_t)((_c.iosq_tail +
+						NVME_IO_QSIZE - 1u) % NVME_IO_QSIZE);
+				klog("nvme: batch timeout slot=%u seen=%u/%u head=%u "
+						"phase=%u sqtail=%u link=%d gen%u x%u\n",
+						slot, _c.slot_seen[slot], count, _c.iocq_head,
+						_c.iocq_phase, _c.iosq_tail, link, sp, wd);
+				for (unsigned i = 0; i < 4; i++)
+					klog("nvme: cqe[%u] cid=%u status=%04x\n", i,
+							_c.iocq[i].cid,
+							_c.iocq[i].status);
+				klog("nvme: sqe[%u] op=%u cid=%u prp1=%llx cdw12=%u\n",
+						last, _c.iosq[last].opcode,
+						_c.iosq[last].cid,
+						(unsigned long long)_c.iosq[last].prp1,
+						_c.iosq[last].cdw12);
+			}
 #if NVME_RECOVER_ON_TIMEOUT
 			nvme_recover("batch timeout");
 #endif

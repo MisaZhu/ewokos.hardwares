@@ -23,6 +23,9 @@
 /* Dump the whole pcied snapshot, not just the NVMe-class functions the
  * slot scan filters for: an NVMe that the firmware trained but the host
  * service never published is invisible to `scan`. */
+static uint8_t* _prealloc_buf;
+static uint64_t _prealloc_bytes;
+
 static void dump_snapshot(void) {
 	int count = qcom8gen3_pcie_service_get_count();
 	printf("nvprobe: pcie snapshot: %d device(s)\n", count);
@@ -254,6 +257,17 @@ int main(int argc, char** argv) {
 	setbuf(stdout, NULL);
 	memset(&dev, 0, sizeof(dev));
 
+	/* bigpre allocates the destination before the controller is opened, so
+	 * the kernel's page-zeroing storm finishes before the drive is set up. */
+	if (argc > 2 && strcmp(argv[1], "bigpre") == 0) {
+		uint64_t bytes = strtoull(argv[2], NULL, 0) * 1024ull * 1024ull;
+		uint64_t t0 = ns_now();
+		_prealloc_buf = (uint8_t*)malloc(bytes);
+		_prealloc_bytes = bytes;
+		printf("nvprobe: bigpre buf=%p malloc=%llu us\n", _prealloc_buf,
+				(unsigned long long)((ns_now() - t0) / 1000));
+	}
+
 	if (strcmp(mode, "pci") == 0) {
 		dump_snapshot();
 		return 0;
@@ -308,23 +322,49 @@ int main(int argc, char** argv) {
 
 	if (strcmp(mode, "bigread") == 0) {
 		/* One buffer only: the two-buffer bench cannot allocate enough to
-		 * exercise a large sequential read. */
+		 * exercise a large sequential read.  argv[4] pre-touches every page
+		 * before the read, which separates first-touch page faults from the
+		 * read itself. */
 		uint64_t bytes = (argc > 2 ? strtoull(argv[2], NULL, 0) : 64) *
 				1024ull * 1024ull;
 		uint64_t lba = argc > 3 ? strtoull(argv[3], NULL, 0) : 0;
+		bool touch = argc > 4 && strtoull(argv[4], NULL, 0) != 0;
+		/* argv[5] keeps the buffer allocated but skips the copy-out, which
+		 * separates "the destination exists" from "the copy writes into it". */
+		bool nocopy = argc > 5 && strtoull(argv[5], NULL, 0) != 0;
+		uint64_t tm0 = ns_now();
 		uint8_t* buf = (uint8_t*)malloc(bytes);
+		uint64_t tm1 = ns_now();
 		if (buf == NULL) {
 			printf("nvprobe: out of memory for %llu MiB\n",
 					(unsigned long long)(bytes >> 20));
 			nvme_close();
 			return 1;
 		}
+		if (touch) {
+			for (uint64_t off = 0; off < bytes; off += 4096)
+				buf[off] = 0;
+		}
+		uint64_t tm2 = ns_now();
+		printf("nvprobe: bigread buf=%p malloc=%llu us touch=%llu us\n",
+				buf, (unsigned long long)((tm1 - tm0) / 1000),
+				(unsigned long long)((tm2 - tm1) / 1000));
+		uint32_t delay = argc > 6 ? (uint32_t)strtoull(argv[6], NULL, 0) : 0;
+		if (delay > 0) {
+			printf("nvprobe: bigread sleeping %u s before the read\n",
+					delay);
+			sleep(delay);
+		}
 		uint64_t t0 = ns_now();
-		int got = nvme_read(lba, buf, (uint32_t)(bytes / info.block_size));
+		int got = nocopy ?
+				nvme_read_stream(lba, NULL, bytes, info.max_xfer, 4, false) :
+				nvme_read(lba, buf, (uint32_t)(bytes / info.block_size));
 		uint64_t t1 = ns_now();
+		uint64_t done_bytes = nocopy ? bytes :
+				(uint64_t)got * info.block_size;
 		printf("nvprobe: bigread lba=%llu %d blocks %6.1f MiB/s (%llu us)\n",
 				(unsigned long long)lba, got,
-				mbps((uint64_t)got * info.block_size, t1 - t0),
+				mbps(done_bytes, t1 - t0),
 				(unsigned long long)((t1 - t0) / 1000));
 		free(buf);
 		nvme_close();
@@ -399,6 +439,21 @@ int main(int argc, char** argv) {
 		free(buf);
 		nvme_close();
 		return got == total ? 0 : 1;
+	}
+
+	if (strcmp(mode, "bigpre") == 0) {
+		uint64_t lba = argc > 3 ? strtoull(argv[3], NULL, 0) : 0;
+		uint64_t t0 = ns_now();
+		int got = nvme_read(lba, _prealloc_buf,
+				(uint32_t)(_prealloc_bytes / info.block_size));
+		uint64_t t1 = ns_now();
+		printf("nvprobe: bigpre lba=%llu %d blocks %6.1f MiB/s (%llu us)\n",
+				(unsigned long long)lba, got,
+				mbps((uint64_t)got * info.block_size, t1 - t0),
+				(unsigned long long)((t1 - t0) / 1000));
+		free(_prealloc_buf);
+		nvme_close();
+		return got > 0 ? 0 : 1;
 	}
 
 	if (strcmp(mode, "gpt") == 0) {
