@@ -311,6 +311,7 @@ int main(int argc, char** argv) {
 		 * exercise a large sequential read. */
 		uint64_t bytes = (argc > 2 ? strtoull(argv[2], NULL, 0) : 64) *
 				1024ull * 1024ull;
+		uint64_t lba = argc > 3 ? strtoull(argv[3], NULL, 0) : 0;
 		uint8_t* buf = (uint8_t*)malloc(bytes);
 		if (buf == NULL) {
 			printf("nvprobe: out of memory for %llu MiB\n",
@@ -319,14 +320,85 @@ int main(int argc, char** argv) {
 			return 1;
 		}
 		uint64_t t0 = ns_now();
-		int got = nvme_read(0, buf, (uint32_t)(bytes / info.block_size));
+		int got = nvme_read(lba, buf, (uint32_t)(bytes / info.block_size));
 		uint64_t t1 = ns_now();
-		printf("nvprobe: bigread %d blocks %6.1f MiB/s (%llu us)\n", got,
+		printf("nvprobe: bigread lba=%llu %d blocks %6.1f MiB/s (%llu us)\n",
+				(unsigned long long)lba, got,
 				mbps((uint64_t)got * info.block_size, t1 - t0),
 				(unsigned long long)((t1 - t0) / 1000));
 		free(buf);
 		nvme_close();
 		return got > 0 ? 0 : 1;
+	}
+
+	/* chunk x depth matrix without any copy-out, so the numbers are the
+	 * drive and link alone.  argv[3] picks the start LBA, which separates
+	 * NAND-bound regions from ones the drive answers without flash access. */
+	if (strcmp(mode, "sweep") == 0) {
+		uint64_t lba = argc > 3 ? strtoull(argv[3], NULL, 0) : 0;
+		uint64_t bytes = bench_mb * 1024ull * 1024ull;
+		uint32_t chunks[] = { 64 * 1024, 128 * 1024, 256 * 1024 };
+		uint32_t depths[] = { 1, 2, 4, 8, 16, 31 };
+
+		printf("nvprobe: sweep %.0f MiB from lba=%llu (raw, no copy-out)\n",
+				(double)bench_mb, (unsigned long long)lba);
+		for (unsigned ci = 0; ci < sizeof(chunks) / sizeof(chunks[0]); ci++) {
+			if (chunks[ci] > info.max_xfer)
+				continue;
+			for (unsigned di = 0; di < sizeof(depths) / sizeof(depths[0]);
+					di++) {
+				uint64_t t0 = ns_now();
+				int r = nvme_read_stream(lba, NULL, bytes, chunks[ci],
+						depths[di], false);
+				uint64_t t1 = ns_now();
+				printf("  chunk=%6u qd=%2u  %s %6.1f MiB/s  (%llu us)\n",
+						chunks[ci], depths[di],
+						r == (int)bytes ? "ok  " : "FAIL",
+						mbps((uint64_t)bytes, t1 - t0),
+						(unsigned long long)((t1 - t0) / 1000));
+			}
+		}
+		nvme_close();
+		return 0;
+	}
+
+	/* Long copy-out read with a small destination: argv[3] is the piece
+	 * size in MiB, argv[4] the start LBA.  Keeps the memory footprint flat
+	 * so a multi-GiB range can be measured without a multi-GiB buffer. */
+	if (strcmp(mode, "chunked") == 0) {
+		uint64_t total = bench_mb * 1024ull * 1024ull;
+		uint64_t piece = (argc > 3 ? strtoull(argv[3], NULL, 0) : 256) *
+				1024ull * 1024ull;
+		uint64_t lba = argc > 4 ? strtoull(argv[4], NULL, 0) : 0;
+		uint8_t* buf = (uint8_t*)malloc(piece);
+
+		if (buf == NULL) {
+			printf("nvprobe: out of memory for %llu MiB\n",
+					(unsigned long long)(piece >> 20));
+			nvme_close();
+			return 1;
+		}
+		uint64_t got = 0;
+		uint64_t t0 = ns_now();
+		while (got < total) {
+			uint64_t n = total - got < piece ? total - got : piece;
+			int r = nvme_read(lba + got / info.block_size, buf,
+					(uint32_t)(n / info.block_size));
+			if (r <= 0)
+				break;
+			got += (uint64_t)r * info.block_size;
+		}
+		uint64_t t1 = ns_now();
+		printf("nvprobe: chunked %llu/%llu MiB in %llu MiB pieces from "
+				"lba=%llu  %6.1f MiB/s  (%llu us)\n",
+				(unsigned long long)(got >> 20),
+				(unsigned long long)bench_mb,
+				(unsigned long long)(piece >> 20),
+				(unsigned long long)lba, mbps(got, t1 - t0),
+				(unsigned long long)((t1 - t0) / 1000));
+		free(buf);
+		nvme_close();
+		return got == total ? 0 : 1;
 	}
 
 	if (strcmp(mode, "gpt") == 0) {
