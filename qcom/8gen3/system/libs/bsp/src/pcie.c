@@ -1888,8 +1888,12 @@ static int start_pcie2a(unsigned generation) {
 	update(PARF2A_VA + PARF_AXI_MSTR_WR_ADDR_HALT_V2, 0, BIT(31));
 	wr(PARF2A_VA + PARF_Q2A_FLUSH, 0);
 
-	/* QMP v5 Gen3x2 RC table.  The same two lanes are the ones Linux reports
-	 * for the TW220 WDC SN520 (Gen3 x2); lanes 3/4 remain unused. */
+	/* QMP v5 Gen3x2 RC table.  The slot and the endpoint are both x4, but
+	 * pcie2a_phy only leaves 2-lane mode when qcom,4ln-config-sel (TCSR
+	 * 0x1fc0000+0xa044) holds 0.  Measured: it reads 1, and writing it
+	 * raises an external abort from non-secure access under both Device and
+	 * Non-Cacheable mappings, so only the firmware can select 4 lanes.
+	 * Two lanes is the ceiling until that register is writable. */
 	phy = PHY2A_VA;
 	pcs = PHY2A_VA + 0x200;
 	update(pcs + 0x40, 0, BIT(0) | BIT(1));
@@ -2340,6 +2344,14 @@ static void fill_device(enum qcom8gen3_pcie_controller controller, unsigned bus,
 	}
 	uint8_t cap = find_pcie_cap(cfg_addr(controller, bus, device, function, 0));
 	out->pcie_cap = cap;
+	if (cap) {
+		uint32_t lnkcap = cfg32(controller, bus, device, function,
+				cap + 0x0c);
+		klog("pcie: %02x:%02x.%u %04x:%04x lnkcap=%08x max_speed=gen%u "
+				"max_width=x%u\n", bus, device, function,
+				out->vendor_id, out->device_id, lnkcap,
+				lnkcap & 0xfu, (lnkcap >> 4) & 0x3fu);
+	}
 	out->vpd_cap = find_cap(cfg_addr(controller, bus, device, function, 0),
 		PCI_CAP_ID_VPD);
 	if (out->vendor_id == QCOM8GEN3_PCIE_WLAN_VENDOR_ID &&

@@ -277,7 +277,9 @@ int main(int argc, char** argv) {
 	printf("\nnvprobe: opening %s %02x:%02x.%x\n",
 			slot_name(dev.slot), dev.bus, dev.dev, dev.fn);
 	if (nvme_open(&info, &dev) != 0) {
-		printf("nvprobe: nvme_open failed\n");
+		printf("nvprobe: nvme_open failed stage=%d cc=0x%08x csts=0x%08x\n",
+				nvme_last_init_stage(), nvme_last_cc(),
+				nvme_last_csts());
 		return 1;
 	}
 	printf("  model   : %s\n", info.model);

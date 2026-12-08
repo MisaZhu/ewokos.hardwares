@@ -450,7 +450,7 @@ static int nvme_submit(nvme_sqe_t* sq, uint16_t* tail, nvme_cqe_t* cq,
 				*result = (uint32_t)rsp->result;
 #endif
 			if (status != 0) {
-				slog("nvme: cmd 0x%02x cid=%u status=0x%04x\n",
+				klog("nvme: cmd 0x%02x cid=%u status=0x%04x\n",
 						opcode, cid, status);
 				return -1;
 			}
@@ -458,7 +458,7 @@ static int nvme_submit(nvme_sqe_t* sq, uint16_t* tail, nvme_cqe_t* cq,
 		}
 		if ((spins & 0xfffffu) == 0 &&
 				kernel_tic_ms(0) - start > timeout_ms) {
-			slog("nvme: cmd 0x%02x cid=%u timeout CSTS=0x%08x "
+			klog("nvme: cmd 0x%02x cid=%u timeout CSTS=0x%08x "
 					"sq_tail=%u\n", opcode, cid,
 					nvme_rd32(NVME_REG_CSTS), *tail);
 #if NVME_RECOVER_ON_TIMEOUT
@@ -600,9 +600,12 @@ static void nvme_power_init(const uint8_t* id) {
 	memset(&sqe, 0, sizeof(sqe));
 	sqe.opcode = NVME_ADMIN_SET_FEATURES;
 	sqe.cid = _c.cid++;
-	sqe.prp1 = _c.ctrl_phys + 0x4000;
 	sqe.cdw10 = NVME_FEAT_APST;
 	sqe.cdw11 = 0;                  /* APSTE: disable */
+	/* The APST table pointer is only defined when APSTE is set.  Handing a
+	 * buffer to a controller that is being told to ignore the table makes
+	 * some firmware (SM2263XT) never complete the command. */
+	sqe.prp1 = 0;
 	_pm.apst = nvme_admin(&sqe) == 0 ? APST_DISABLED : APST_SET_FAILED;
 
 	/* Read the feature back (Get Features cdw0 bit0 = APSTE) so the report
@@ -922,9 +925,9 @@ static void nvme_recover(const char* why) {
 		return;
 	}
 	_last_reset_ms = now;
-	slog("nvme: %s, resetting controller\n", why);
+	klog("nvme: %s, resetting controller\n", why);
 	if (nvme_reset() != 0)
-		slog("nvme: recovery failed, next I/O will retry\n");
+		klog("nvme: recovery failed, next I/O will retry\n");
 }
 #endif /* NVME_RECOVER_ON_TIMEOUT */
 
