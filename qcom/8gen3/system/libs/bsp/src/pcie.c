@@ -102,6 +102,14 @@ static int pcie_seq_verbose;
 #define PARF2A_VA               0x5c000000ULL
 #define DBI2A_VA                0x5c004000ULL
 #define PHY2A_VA                0x5c008000ULL
+/* pcie2a_phy's second reg entry: lanes 3/4 of the Gen3x4 QMP, 0x2000 above
+ * port A and inside the same 16 KiB mapping. */
+#define PHY2A_PORT_B_VA         (PHY2A_VA + 0x2000u)
+/* qcom,4ln-config-sel = <&tcsr 0xa044 0>: the 16 KiB page holding the
+ * register, which sits 0x2044 into it.  Read-only for non-secure access. */
+#define TCSR_4LN_PAGE           0x01fc8000ULL
+#define TCSR_4LN_VA             0x5c00c000ULL
+#define TCSR_4LN_CONFIG_SEL     0x2044u
 /* Four 16-MB controller slots: [0x61000000, 0x65000000).  The 0x60000000
  * window belongs to the bootfs/ramdisk aliases and 0x68000000 is reserved
  * by the Adreno MMIO client; never let ECAM overwrite either mapping. */
@@ -1416,11 +1424,12 @@ static void configure_root_at(uintptr_t parf, uintptr_t dbi,
 	update(parf + PARF_NO_SNOOP_OVERRIDE, 0, BIT(1) | BIT(3));
 
 	update(dbi + DBI_RO_WR_EN, 0, 1);
-	/* 0x710 is PCIE_PORT_LINK_CTRL: bits 21:16 are LINK_CAPABLE, the number
-	 * of lanes the root port may train.  Leaving it at the 1-lane default
-	 * caps an x2 endpoint at half its bandwidth. */
+	/* 0x710 is PCIE_PORT_LINK_CTRL: bits 21:16 are LINK_CAPABLE, a mask of
+	 * the lanes the root port may train (x1=0x1, x2=0x3, x4=0x7), not a
+	 * count.  Leaving it at the 1-lane default caps a wider endpoint, and a
+	 * raw count of 4 is not a valid encoding and stalls the LTSSM in Detect. */
 	update(dbi + 0x710, 0x3f0000u | BIT(7),
-			((max_width ? max_width : 1u) << 16) | BIT(5));
+			(((1u << (max_width ? max_width : 1u)) - 1u) << 16) | BIT(5));
 	update(dbi + 0x80c, 0x1f00u, BIT(8) | BIT(17));
 	update(dbi + 0x8, 0xffffff00u, 0x06040000u);
 	/* The controller's DBI represents the Qualcomm root port.  The external
@@ -1431,8 +1440,8 @@ static void configure_root_at(uintptr_t parf, uintptr_t dbi,
 	if (cap) {
 		update(dbi + cap + 0x0c, 0xfu | BIT(10), generation);
 		/* LNKCAP's Maximum Link Width keeps the DesignWare reset default
-		 * (one lane) unless the host writes it, which caps an x2 endpoint
-		 * at half its bandwidth.  0 leaves the field alone. */
+		 * (one lane) unless the host writes it, which caps a wider
+		 * endpoint.  0 leaves the field alone. */
 		if (max_width)
 			update(dbi + cap + 0x0c, 0x3fu << 4, max_width << 4);
 		wr(dbi + cap + 0x10,
@@ -1779,14 +1788,58 @@ static int start_pcie4(unsigned generation) {
 	return -4;
 }
 
+/* qcom,sc8280xp-qmp-gen3x4-pcie-phy muxes the PCIe2B lane pair into PCIe2A
+ * when the firmware sets bit 0 of the TCSR 4-lane select; that is what
+ * makes the M-key slot x4.  A failed map reads as two lanes. */
+static bool pcie2a_four_lane(void) {
+	static int cached = -1;
+
+	if (cached < 0)
+		cached = map_window(TCSR_4LN_VA, TCSR_4LN_PAGE, 0x4000) == 0 &&
+				(rd(TCSR_4LN_VA + TCSR_4LN_CONFIG_SEL) & BIT(0));
+	return cached;
+}
+
+/* One two-lane port of the QMP v5 Gen3 RC PHY, as qmp_pcie_init_registers()
+ * and qmp_pcie_init_port_b() program it.  In 4-lane mode both ports take the
+ * full table plus the 4ln SerDes override. */
+static void pcie2a_phy_port_init(uintptr_t phy, bool four_lane) {
+	for (size_t i = 0; i < ARRAY_SIZE(qcom8gen3_pcie3a_serdes_values); i++)
+		wr(phy + qcom8gen3_pcie3a_serdes_values[i].offset,
+				qcom8gen3_pcie3a_serdes_values[i].value);
+	for (size_t i = 0; i < ARRAY_SIZE(qcom8gen3_pcie3a_tx_values); i++) {
+		wr(phy + qcom8gen3_pcie3a_tx_values[i].offset,
+				qcom8gen3_pcie3a_tx_values[i].value);
+		wr(phy + 0x800 + qcom8gen3_pcie3a_tx2_values[i].offset,
+				qcom8gen3_pcie3a_tx2_values[i].value);
+	}
+	for (size_t i = 0; i < ARRAY_SIZE(qcom8gen3_pcie3a_rx_values); i++) {
+		wr(phy + qcom8gen3_pcie3a_rx_values[i].offset,
+				qcom8gen3_pcie3a_rx_values[i].value);
+		wr(phy + 0x800 + qcom8gen3_pcie3a_rx_values[i].offset,
+				qcom8gen3_pcie3a_rx_values[i].value);
+	}
+	for (size_t i = 0; i < ARRAY_SIZE(qcom8gen3_pcie3a_pcs_values); i++)
+		wr(phy + qcom8gen3_pcie3a_pcs_values[i].offset,
+				qcom8gen3_pcie3a_pcs_values[i].value);
+	for (size_t i = 0; i < ARRAY_SIZE(qcom8gen3_pcie3a_pcs_misc_values); i++)
+		wr(phy + qcom8gen3_pcie3a_pcs_misc_values[i].offset,
+				qcom8gen3_pcie3a_pcs_misc_values[i].value);
+	/* sc8280xp_qmp_gen3x4_pcie_serdes_4ln_tbl: BIAS_EN_CLKBUFLR_EN. */
+	if (four_lane)
+		wr(phy + 0x0044, 0x1c);
+}
+
 /* Linux describes TW220 PCIe2A as a normal qcom,pcie-sc8280xp host rather
  * than a firmware-managed port.  Reproduce the 2.7.0 host transition here:
- * enable VCC3_SSD, clocks and resets, initialize the Gen3x2 QMP path used by
- * the installed NVMe drive, then route CFG0 through the 1 MiB config resource.
+ * enable VCC3_SSD, clocks and resets, initialize the Gen3 QMP path at the
+ * lane count the firmware selected, then route CFG0 through the 1 MiB config
+ * resource.
  */
 static int start_pcie2a(unsigned generation) {
-	uintptr_t phy, pcs;
+	uintptr_t pcs;
 	uint32_t handoff_id = 0xffffffffu;
+	bool four_lane;
 
 	if (generation < 1 || generation > 3 || map_controller_registers())
 		return -1;
@@ -1827,13 +1880,6 @@ static int start_pcie2a(unsigned generation) {
 		/* A live root without a usable CFG0 target is not a complete handoff;
 		 * fall through to the bounded cold initialization below.  Keep the
 		 * mapping if it was installed; the cold path reprograms the same iATU. */
-	}
-	{
-		uint8_t rcap = find_pcie_cap(DBI2A_VA);
-		klog("pcie2a: bringup handoff_id=%08x rc_cap=%u lnkcap=%08x lnksta=%08x\n",
-				handoff_id, rcap,
-				rcap ? rd(DBI2A_VA + rcap + 0x0c) : 0,
-				rcap ? rd(DBI2A_VA + rcap + 0x10) : 0);
 	}
 
 	slog("qcom8gen3 pcie: PCIe2A NVMe power-on begin\n");
@@ -1888,36 +1934,14 @@ static int start_pcie2a(unsigned generation) {
 	update(PARF2A_VA + PARF_AXI_MSTR_WR_ADDR_HALT_V2, 0, BIT(31));
 	wr(PARF2A_VA + PARF_Q2A_FLUSH, 0);
 
-	/* QMP v5 Gen3x2 RC table.  The slot and the endpoint are both x4, but
-	 * pcie2a_phy only leaves 2-lane mode when qcom,4ln-config-sel (TCSR
-	 * 0x1fc0000+0xa044) holds 0.  Measured: it reads 1, and writing it
-	 * raises an external abort from non-secure access under both Device and
-	 * Non-Cacheable mappings, so only the firmware can select 4 lanes.
-	 * Two lanes is the ceiling until that register is writable. */
-	phy = PHY2A_VA;
+	/* QMP v5 Gen3 RC tables.  Power-down, reset release and start are only
+	 * ever driven through port A's PCS; port B just needs its tables. */
+	four_lane = pcie2a_four_lane();
 	pcs = PHY2A_VA + 0x200;
 	update(pcs + 0x40, 0, BIT(0) | BIT(1));
-	for (size_t i = 0; i < ARRAY_SIZE(qcom8gen3_pcie3a_serdes_values); i++)
-		wr(phy + qcom8gen3_pcie3a_serdes_values[i].offset,
-				qcom8gen3_pcie3a_serdes_values[i].value);
-	for (size_t i = 0; i < ARRAY_SIZE(qcom8gen3_pcie3a_tx_values); i++) {
-		wr(phy + qcom8gen3_pcie3a_tx_values[i].offset,
-				qcom8gen3_pcie3a_tx_values[i].value);
-		wr(phy + 0x800 + qcom8gen3_pcie3a_tx2_values[i].offset,
-				qcom8gen3_pcie3a_tx2_values[i].value);
-	}
-	for (size_t i = 0; i < ARRAY_SIZE(qcom8gen3_pcie3a_rx_values); i++) {
-		wr(phy + qcom8gen3_pcie3a_rx_values[i].offset,
-				qcom8gen3_pcie3a_rx_values[i].value);
-		wr(phy + 0x800 + qcom8gen3_pcie3a_rx_values[i].offset,
-				qcom8gen3_pcie3a_rx_values[i].value);
-	}
-	for (size_t i = 0; i < ARRAY_SIZE(qcom8gen3_pcie3a_pcs_values); i++)
-		wr(phy + qcom8gen3_pcie3a_pcs_values[i].offset,
-				qcom8gen3_pcie3a_pcs_values[i].value);
-	for (size_t i = 0; i < ARRAY_SIZE(qcom8gen3_pcie3a_pcs_misc_values); i++)
-		wr(phy + qcom8gen3_pcie3a_pcs_misc_values[i].offset,
-				qcom8gen3_pcie3a_pcs_misc_values[i].value);
+	pcie2a_phy_port_init(PHY2A_VA, four_lane);
+	if (four_lane)
+		pcie2a_phy_port_init(PHY2A_PORT_B_VA, true);
 	update(GCC_VA + 0x9d05c, BIT(0) | BIT(1), 0);
 	update(GCC_VA + 0x52010, 0, BIT(14));
 	update(GCC_VA + 0x52018, 0, BIT(22));
@@ -1926,14 +1950,15 @@ static int start_pcie2a(unsigned generation) {
 	update(pcs + 0x44, 0, BIT(0) | BIT(1));
 	usleep(1000);
 	if (wait_bits(pcs + 0x14, BIT(6), 0, 10000)) {
-		slog("qcom8gen3 pcie: PCIe2A PHY ready timeout status=%08x\n",
+		klog("pcie2a: PHY ready timeout status=%08x\n",
 			rd(pcs + 0x14));
 		goto fail;
 	}
 
 	if (!find_pcie_cap(DBI2A_VA))
 		goto fail;
-	configure_root_at(PARF2A_VA, DBI2A_VA, PCIE2A_DBI, generation, 1, 2);
+	configure_root_at(PARF2A_VA, DBI2A_VA, PCIE2A_DBI, generation, 1,
+			four_lane ? 4 : 2);
 	configure_equalization(DBI2A_VA, generation);
 	/* Linux's "config" resource is 0x3c100000.  CFG0 translates that CPU
 	 * window to PCI bus 1; 0x3c200000 is the separate IO range. */
@@ -1948,16 +1973,18 @@ static int start_pcie2a(unsigned generation) {
 	pcie2a_perst(true);
 	usleep(100000);
 	update(PARF2A_VA + PARF_LTSSM, 0, LTSSM_ENABLE);
-	slog("qcom8gen3 pcie: PCIe2A LTSSM enabled, waiting for NVMe link\n");
+	klog("pcie2a: LTSSM enabled on %u lanes, waiting for link\n",
+			four_lane ? 4u : 2u);
 	{
 		uint8_t cap = find_pcie_cap(DBI2A_VA);
 		int result = cap ? wait_bits(DBI2A_VA + cap + 0x10,
 				LINK_DLL_ACTIVE << 16, LINK_DLL_ACTIVE << 16,
 				PCIE_LINK_TIMEOUT_MS) : -1;
 		if (!cap || result) {
-			slog("qcom8gen3 pcie: PCIe2A link diagnostics ltssm=%08x phy=%08x "
+			klog("pcie2a: link diagnostics ltssm=%08x phy=%08x/%08x "
 					"gpio135/142/143/145=%08x/%08x/%08x/%08x\n",
 				rd(PARF2A_VA + PARF_LTSSM), rd(pcs + 0x14),
+				four_lane ? rd(PHY2A_PORT_B_VA + 0x200 + 0x14) : 0,
 				rd(gpio_reg(135) + 4), rd(gpio_reg(142)),
 				rd(gpio_reg(143) + 4), rd(gpio_reg(145) + 4));
 			goto fail;
@@ -1970,13 +1997,13 @@ static int start_pcie2a(unsigned generation) {
 				rcap ? rd(DBI2A_VA + rcap + 0x0c) : 0,
 				rcap ? rd(DBI2A_VA + rcap + 0x10) : 0);
 	}
-	slog("qcom8gen3 pcie: PCIe2A NVMe link up\n");
+	klog("pcie2a: link up\n");
 	return 0;
 
 fail:
 	_pcie2a_up = false;
 	pcie2a_perst(false);
-	slog("qcom8gen3 pcie: PCIe2A NVMe link training failed\n");
+	klog("pcie2a: link training failed\n");
 	return -4;
 }
 
