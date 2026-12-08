@@ -24,6 +24,12 @@ typedef struct {
     uint32_t _pad;
 } qcom8gen3_fb_info_t;
 
+/* Orin: the loader publishes its board flags in fb._pad -- this block is
+ * exactly PLATFORM_DATA_SIZE, so there is no room for a field of its own.
+ * bit0: the loader handed over the scan-out UEFI is already driving, so user
+ * space must not run a DCE modeset (Orin NX on HDMI carriers). */
+#define ORIN_FB_PAD_SCANOUT_ADOPTED (1u << 0)
+
 typedef struct {
     uint32_t size;       /* INITRAMFS.IMG/ROOTFS.IMG size, 0 = no ramdisk */
     uint32_t flags;      /* QCOM8GEN3_RD_FLAG_* */

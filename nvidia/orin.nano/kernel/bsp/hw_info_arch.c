@@ -59,8 +59,10 @@ orin_bootinfo_t* orin_bootinfo(void) {
 static void bootinfo_load(void) {
     orin_bootinfo_t* src = orin_bootinfo();
 
-    if (src->magic != ORIN_BOOTINFO_MAGIC ||
-            src->version != ORIN_BOOTINFO_VERSION) {
+    /* A v1 hand-off (older loader) is still accepted: only v2 carries the
+     * core table and board flags, and both readers fall back on their own. */
+    if (src->magic != ORIN_BOOTINFO_MAGIC || src->version == 0 ||
+            src->version > ORIN_BOOTINFO_VERSION) {
         _bi_valid = 0;
         /* Bring-up robustness: a broken hand-off is exactly when diagnostics
          * matter most.  UARTC is always wired on the Orin Nano devkit (J14),
@@ -124,7 +126,7 @@ void sys_info_init_arch(void) {
     _sys_info.sys_dma.size = 0;      /* generic sizing in sys_info_config() */
 
 #ifdef KERNEL_SMP
-    _sys_info.cores = ORIN_CORES;
+    _sys_info.cores = orin_core_count();
 #else
     _sys_info.cores = 1;
 #endif
@@ -142,7 +144,10 @@ void sys_info_init_arch(void) {
     pd.fb.pitch = _bi.fb_pitch;
     pd.fb.bpp = _bi.fb_bpp;
     pd.fb.format = _bi.fb_format;
-    pd.fb._pad = _bi._pad_fb;
+    /* qcom8gen3_platform_data_t is exactly PLATFORM_DATA_SIZE, so the board
+     * flags ride in the fb info's spare word: bit0 tells user space that the
+     * loader handed over the firmware scan-out and no DCE modeset may run. */
+    pd.fb._pad = (_bi.version >= 2) ? _bi.board_flags : 0;
     pd.rd.phy_base = _bi.rd_base;
     pd.rd.size = (uint32_t)_bi.rd_size;
     pd.rd.flags = _bi.rd_flags;

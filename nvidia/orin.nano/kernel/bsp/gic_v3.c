@@ -102,32 +102,81 @@ static inline void isb(void) {
 }
 
 /* Redistributor frame per logical core, resolved by affinity walk. */
-static volatile uint8_t* _gicr[ORIN_CORES];
+static volatile uint8_t* _gicr[ORIN_MAX_CORES];
 /* Affinity value SPIs are routed to (the boot core). */
 static uint64_t _spi_route_aff;
 static uint32_t _boot_core;
 
-const uint64_t orin_core_mpidr[ORIN_CORES] = {
-    0x00000ULL, 0x00100ULL, 0x00200ULL, 0x00300ULL,   /* cluster0: 4 cores */
-    0x10200ULL, 0x10300ULL,                           /* cluster1: 2 cores */
-};
+/* Core table handed over by the loader (firmware DTB /cpus/cpu@*).  Index is
+ * the logical core id and index 0 is the boot core, which is what boot.S
+ * assumes; early_vectors.S resolves ids from the same bootinfo page with the
+ * MMU off, so both sides must agree byte for byte. */
+static uint64_t _core_mpidr[ORIN_MAX_CORES];
+static uint32_t _core_count;
+static int _cores_loaded;
+
+_Static_assert(__builtin_offsetof(orin_bootinfo_t, magic) ==
+        ORIN_BOOTINFO_OFF_MAGIC, "early_vectors.S magic offset");
+_Static_assert(__builtin_offsetof(orin_bootinfo_t, version) ==
+        ORIN_BOOTINFO_OFF_VERSION, "early_vectors.S version offset");
+_Static_assert(__builtin_offsetof(orin_bootinfo_t, core_count) ==
+        ORIN_BOOTINFO_OFF_CORE_COUNT, "early_vectors.S core_count offset");
+_Static_assert(__builtin_offsetof(orin_bootinfo_t, core_mpidr) ==
+        ORIN_BOOTINFO_OFF_CORE_MPIDR, "early_vectors.S core_mpidr offset");
+
+void orin_cores_init(void) {
+    if (_cores_loaded)
+        return;
+    _cores_loaded = 1;
+
+    const orin_bootinfo_t* bi = orin_bootinfo();
+    if (bi->magic == ORIN_BOOTINFO_MAGIC && bi->version >= 2 &&
+            bi->core_count > 0 && bi->core_count <= ORIN_MAX_CORES) {
+        for (uint32_t i = 0; i < bi->core_count; i++)
+            _core_mpidr[i] = bi->core_mpidr[i] & 0xFFFFFFULL;
+        _core_count = bi->core_count;
+        return;
+    }
+
+    /* No table (pre-v2 loader, DTB without /cpus, parse failure): stay on the
+     * boot core alone.  early_vectors.S resolves every core to 0 in that case
+     * and count 1 keeps the kernel from starting any secondary. */
+    uint64_t self;
+    __asm__ volatile("mrs %0, mpidr_el1" : "=r"(self));
+    _core_mpidr[0] = self & 0xFFFFFFULL;
+    _core_count = 1;
+}
+
+uint32_t orin_core_count(void) {
+    orin_cores_init();
+    return _core_count;
+}
+
+uint64_t orin_core_mpidr(uint32_t core) {
+    orin_cores_init();
+    if (core >= _core_count)
+        return 0;
+    return _core_mpidr[core];
+}
 
 uint32_t orin_core_id(void) {
+    orin_cores_init();
     uint64_t mpidr;
     __asm__ volatile("mrs %0, mpidr_el1" : "=r"(mpidr));
     /* Aff0/Aff1/Aff2 (bits 23:0); Aff2 is the cluster and must be kept. */
     mpidr &= 0xFFFFFFULL;
-    for (uint32_t i = 0; i < ORIN_CORES; i++) {
-        if ((orin_core_mpidr[i] & 0xFFFFFFULL) == mpidr)
+    for (uint32_t i = 0; i < _core_count; i++) {
+        if (_core_mpidr[i] == mpidr)
             return i;
     }
     return 0;
 }
 
 static void gicr_discover(void) {
-    for (uint32_t i = 0; i < ORIN_CORES; i++)
+    for (uint32_t i = 0; i < ORIN_MAX_CORES; i++)
         _gicr[i] = 0;
 
+    uint32_t cores = orin_core_count();
     uint32_t frames = ORIN_GICR_SIZE / ORIN_GICR_STRIDE;
     for (uint32_t f = 0; f < frames; f++) {
         volatile uint8_t* rd = GICR + (uint64_t)f * ORIN_GICR_STRIDE;
@@ -139,8 +188,8 @@ static void gicr_discover(void) {
          * like MPIDR[31:0] (Aff0 low).  Aff3 is 0 on Tegra234, so keep
          * Aff0/Aff1/Aff2 and match against the MPIDR table. */
         uint64_t aff = hi & 0xFFFFFFULL;
-        for (uint32_t i = 0; i < ORIN_CORES; i++) {
-            if ((orin_core_mpidr[i] & 0xFFFFFFULL) == aff) {
+        for (uint32_t i = 0; i < cores; i++) {
+            if (orin_core_mpidr(i) == aff) {
                 _gicr[i] = rd;
                 break;
             }
@@ -151,7 +200,7 @@ static void gicr_discover(void) {
 }
 
 static volatile uint8_t* gicr_rd(uint32_t core) {
-    if (core < ORIN_CORES && _gicr[core] != 0)
+    if (core < orin_core_count() && _gicr[core] != 0)
         return _gicr[core];
     /* Fallback: architectural stride order (should not be needed). */
     return GICR + (uint64_t)core * ORIN_GICR_STRIDE;
@@ -232,14 +281,15 @@ static void spi_irq_disable(uint32_t irq) {
  * interrupt sources (SGI0 for IPIs, PPI27 for the virtual timer).
  */
 void gic_v3_init(void) {
+    uint32_t cores = orin_core_count();
     _boot_core = orin_core_id();
-    _spi_route_aff = orin_core_mpidr[_boot_core] & 0xFFFFFFULL;
+    _spi_route_aff = orin_core_mpidr(_boot_core) & 0xFFFFFFULL;
     gicr_discover();
 
     /* Bring-up diagnostics: a missing redistributor match means the GICR
      * affinity walk disagreed with the MPIDR table (wrong cluster layout). */
     uint32_t matched = 0;
-    for (uint32_t c = 0; c < ORIN_CORES; c++)
+    for (uint32_t c = 0; c < cores; c++)
         if (_gicr[c] != 0)
             matched++;
     orin_dbg_puts("orin: gic boot-core=");
@@ -247,11 +297,11 @@ void gic_v3_init(void) {
     orin_dbg_puts(" gicr=");
     orin_dbg_dec(matched);
     orin_dbg_puts("/");
-    orin_dbg_dec(ORIN_CORES);
+    orin_dbg_dec(cores);
     orin_dbg_puts(" spi-aff=");
     orin_dbg_hex(_spi_route_aff);
     orin_dbg_puts("\n");
-    if (matched != ORIN_CORES)
+    if (matched != cores)
         orin_dbg_puts("orin: WARNING gicr affinity match incomplete\n");
 
     /* Enable system-register access if the firmware has not done it yet. */
@@ -290,7 +340,7 @@ void gic_v3_init(void) {
             GICD_CTLR_ENABLE_G1NS);
     gicd_wait_rwp();
 
-    for (uint32_t c = 0; c < ORIN_CORES; c++) {
+    for (uint32_t c = 0; c < cores; c++) {
         redist_wake(c);
         redist_irq_enable(c, ORIN_GIC_IPI_IRQ);
         if (c == _boot_core)
@@ -354,15 +404,15 @@ void gic_v3_eoi(uint32_t irq) {
 }
 
 void gic_v3_send_sgi(int core, int irq) {
-    if (core < 0 || core >= ORIN_CORES)
+    if (core < 0 || (uint32_t)core >= orin_core_count())
         return;
     /*
      * ICC_SGI1R_EL1: Aff0 target list in bits 15:0, Aff1 in 23:16, INTID in
-     * 27:24, Aff2 in 39:32.  Orin Nano MPIDRs are 0x000..0x300 (cluster0,
-     * Aff2=0) and 0x10200/0x10300 (cluster1, Aff2=1), so Aff2 MUST be set
-     * or an IPI to a cluster1 core would be routed into cluster0.
+     * 27:24, Aff2 in 39:32.  Orin MPIDRs put the cluster in Aff2 (Nano uses
+     * clusters 0/1, NX 1/2), so Aff2 MUST be set or an IPI to a cluster1
+     * core would be routed into cluster0.
      */
-    uint64_t mpidr = orin_core_mpidr[core];
+    uint64_t mpidr = orin_core_mpidr((uint32_t)core);
     uint64_t aff0 = mpidr & 0xFF;
     uint64_t aff1 = (mpidr >> 8) & 0xFF;
     uint64_t aff2 = (mpidr >> 16) & 0xFF;

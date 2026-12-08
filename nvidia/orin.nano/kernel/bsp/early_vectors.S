@@ -17,13 +17,20 @@ orin_install_vectors:
     .size orin_install_vectors, . - orin_install_vectors
 
 /*
- * Tegra234 logical core id from MPIDR.  The generic boot.S merge
- * (Aff0 | Aff1) drops Aff2 (the cluster), so Orin Nano cluster1 cores
- * (Aff2=1, Aff1=2/3) merge to the same ids as cluster0 cores 2/3.  The
- * MPIDR constants are encoded as immediates (not loaded from the BSP table)
- * so boot.S can call this at entry with the MMU off, before the high-half
- * is mapped.  Returns the logical id 0..5 in x0; 6 for an unknown MPIDR
- * (treated as a secondary).  Clobbers x0-x2 only.
+ * Tegra234 logical core id from MPIDR, resolved against the core table the
+ * loader extracted from the firmware DTB (/cpus/cpu@*, boot core first).
+ * The generic boot.S merge (Aff0 | Aff1) drops Aff2 (the cluster), so it
+ * collides on both Orin layouts (Nano 4+2 across clusters 0/1, NX 4+4 across
+ * clusters 1/2) and cannot be used.
+ *
+ * The table is read straight from the bootinfo page at its physical address:
+ * at entry the MMU is off, so no mapping is needed and no data has to be
+ * reachable through the high-half.  Returns the logical id in x0.  A core
+ * that is not in the table parks here instead of entering the kernel with a
+ * bogus id (boot.S would index the per-core stack array with it).  When the
+ * hand-off carries no table (old loader, DTB parse failure) the caller is the
+ * only core the kernel will start, so 0 is the safe answer; orin_cores_init()
+ * in gic_v3.c takes the same fallback.  Clobbers x0-x5.
  */
     .section ".init"
     .align 3
@@ -34,28 +41,36 @@ orin_resolve_core_id:
     /* keep Aff0/Aff1/Aff2 (bits 23:0).  Aff2 is the cluster on Tegra234 and
      * MUST be kept: 0x10200 (cluster1) and 0x200 (cluster0) share bits 15:0. */
     and x1, x1, #0xffffff
+
+    ldr x2, =0x90070000            /* ORIN_BOOTINFO_PHYS */
+    ldr w3, [x2, #0]               /* ORIN_BOOTINFO_OFF_MAGIC */
+    mov w4, #0x4f45
+    movk w4, #0x4e52, lsl #16      /* ORIN_BOOTINFO_MAGIC 0x4e524f45 */
+    cmp w3, w4
+    b.ne 1f
+    ldr w3, [x2, #4]               /* ORIN_BOOTINFO_OFF_VERSION */
+    cmp w3, #2                     /* v1 has no core table */
+    b.lt 1f
+    ldr w4, [x2, #680]             /* ORIN_BOOTINFO_OFF_CORE_COUNT */
+    cbz w4, 1f
+    cmp w4, #8                     /* ORIN_MAX_CORES */
+    b.ls 2f
+    mov w4, #8
+2:
+    add x2, x2, #688               /* ORIN_BOOTINFO_OFF_CORE_MPIDR */
     mov x0, #0
-    cbz x1, 9f
-    mov x0, #1
-    cmp x1, #0x100
+3:
+    ldr x5, [x2, x0, lsl #3]
+    cmp x5, x1
     b.eq 9f
-    mov x0, #2
-    cmp x1, #0x200
-    b.eq 9f
-    mov x0, #3
-    cmp x1, #0x300
-    b.eq 9f
-    mov x0, #4
-    movz x2, #0x0200
-    movk x2, #0x1, lsl #16          /* 0x10200 */
-    cmp x1, x2
-    b.eq 9f
-    mov x0, #5
-    movz x2, #0x0300
-    movk x2, #0x1, lsl #16          /* 0x10300 */
-    cmp x1, x2
-    b.eq 9f
-    mov x0, #6
+    add x0, x0, #1
+    cmp x0, x4
+    b.lt 3b
+4:
+    wfi
+    b 4b
+1:
+    mov x0, #0
 9:
     ret
     .size orin_resolve_core_id, . - orin_resolve_core_id

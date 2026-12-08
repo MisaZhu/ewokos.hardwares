@@ -160,37 +160,50 @@ static int dce_bringup(void) {
 }
 
 static int32_t init(uint32_t w, uint32_t h, uint32_t dep) {
-    /* Light up the panel end-to-end in-process (no separate dceprobe launch):
-     * the bring-up programs the window onto the shared scan-out FB and clears
-     * it, then bsp_fb_init maps the same buffer for desktop rendering. */
-    if (dce_bringup() != 0) {
-        klog("fbdisplayd: DCE bring-up failed\n");
-        return -1;
-    }
-    int32_t r = bsp_fb_init(w, h, dep);
-    if (r != 0)
-        return r;
-
-    /* The reserved FB is sized for 4K, but the modeset adapts to what the
-     * sink and the display clock allow, and window 0 then scans out only
-     * the top-left mode-sized part (same pitch).  Report the size the
-     * hardware armed so the desktop renders exactly the visible area. */
-    disp_info_t* fbinfo = bsp_get_fbinfo();
-    uint32_t armed = drd(WIN_ARMED(0) + 0x224U);
-    uint32_t mw = armed & 0xffffU, mh = armed >> 16;
-    if (mw != 0 && mh != 0 && mw <= fbinfo->width && mh <= fbinfo->height &&
-            (mw != fbinfo->width || mh != fbinfo->height)) {
-        klog("fbdisplayd: scan-out window %ux%u inside %ux%u fb (pitch %u)\n",
-                mw, mh, fbinfo->width, fbinfo->height, fbinfo->pitch);
-        fbinfo->width = fbinfo->vwidth = mw;
-        fbinfo->height = fbinfo->vheight = mh;
-    }
-
     sys_info_t sysinfo;
     if (sys_get_sys_info(&sysinfo) != 0)
         return -1;
     const qcom8gen3_platform_data_t* pd =
         (const qcom8gen3_platform_data_t*)sysinfo.platform_data;
+
+    /* The loader hands over the scan-out UEFI is already driving on boards
+     * that must not run a DCE modeset (Orin NX on HDMI carriers); every other
+     * board gets the full bring-up onto the loader-reserved FB. */
+    int scanout_adopted = (pd->fb._pad & ORIN_FB_PAD_SCANOUT_ADOPTED) != 0;
+
+    if (scanout_adopted) {
+        klog("fbdisplayd: firmware scan-out adopted, no DCE modeset\n");
+    } else {
+        /* Light up the panel end-to-end in-process (no separate dceprobe launch):
+         * the bring-up programs the window onto the shared scan-out FB and clears
+         * it, then bsp_fb_init maps the same buffer for desktop rendering. */
+        if (dce_bringup() != 0) {
+            klog("fbdisplayd: DCE bring-up failed\n");
+            return -1;
+        }
+    }
+
+    int32_t r = bsp_fb_init(w, h, dep);
+    if (r != 0)
+        return r;
+
+    if (!scanout_adopted) {
+        /* The reserved FB is sized for 4K, but the modeset adapts to what the
+         * sink and the display clock allow, and window 0 then scans out only
+         * the top-left mode-sized part (same pitch).  Report the size the
+         * hardware armed so the desktop renders exactly the visible area. */
+        disp_info_t* fbinfo = bsp_get_fbinfo();
+        uint32_t armed = drd(WIN_ARMED(0) + 0x224U);
+        uint32_t mw = armed & 0xffffU, mh = armed >> 16;
+        if (mw != 0 && mh != 0 && mw <= fbinfo->width && mh <= fbinfo->height &&
+                (mw != fbinfo->width || mh != fbinfo->height)) {
+            klog("fbdisplayd: scan-out window %ux%u inside %ux%u fb (pitch %u)\n",
+                    mw, mh, fbinfo->width, fbinfo->height, fbinfo->pitch);
+            fbinfo->width = fbinfo->vwidth = mw;
+            fbinfo->height = fbinfo->vheight = mh;
+        }
+    }
+
     _swap_rb = (pd->fb.format == 0);   /* PixelRedGreenBlue... */
     return 0;
 }

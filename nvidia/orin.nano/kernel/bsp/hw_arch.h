@@ -64,14 +64,15 @@
 #define ORIN_GIC_TIMER_IRQ   27             /* virtual timer PPI (CNTV) */
 #define ORIN_GIC_IPI_IRQ     0              /* SGI0 */
 
-/* Orin Nano: 6 Cortex-A78AE cores, two clusters (4+2).  Tegra234 MPIDR
- * affinity is Aff2=cluster, Aff1=core-in-cluster, Aff0=0.  Values from
- * tegra234.dtsi cpu nodes as pruned for p3767, cross-checked against the
- * hvisor Orin Nano board config (BOARD_MPIDR_MAPPINGS) and its zone0.dts:
- * cluster0 (Aff2=0) Aff1=0..3, cluster1 (Aff2=1) Aff1=2..3.  The generic
- * Aff0|Aff1 core-id merge drops Aff2 and collides, so the BSP resolves
- * logical ids through this table.  Logical core id == table index. */
-#define ORIN_CORES           6
+/* Core topology is NOT compiled in: the loader walks the firmware DTB
+ * /cpus/cpu@* nodes and hands the MPIDR list over in the bootinfo, so one
+ * kernel serves both the Orin Nano (6 cores, clusters 0 and 1, boot core
+ * 0x0) and the Orin NX 16GB (8 cores, clusters 1 and 2, boot core 0x10000).
+ * Tegra234 MPIDR affinity is Aff2=cluster, Aff1=core-in-cluster, Aff0=0;
+ * the generic Aff0|Aff1 merge drops Aff2 and collides, so logical ids come
+ * from the table (logical id == table index, index 0 == boot core).
+ * ORIN_MAX_CORES only sizes the tables; MAX_CORE_NUM (sysinfo.h) is 8. */
+#define ORIN_MAX_CORES       8
 
 /* 8GB module (p3767-0003/-0005).  Firmware-owned holes are filtered
  * through the final UEFI memory map before pages are published. */
@@ -93,7 +94,18 @@
  * qcom8gen3_platform.h) consumes it unchanged.  Keep in sync with ../efi/main.c.
  */
 #define ORIN_BOOTINFO_MAGIC   0x4e524f45u   /* "EORN" little-endian */
-#define ORIN_BOOTINFO_VERSION 1
+#define ORIN_BOOTINFO_VERSION 2
+
+/* board_flags */
+#define ORIN_BOARD_FLAG_SCANOUT_ADOPTED (1u << 0)
+
+/* Byte offsets early_vectors.S reads with the MMU off.  gic_v3.c static-
+ * asserts them against the struct, so a layout change cannot silently
+ * desync the resolver from the C side. */
+#define ORIN_BOOTINFO_OFF_MAGIC      0
+#define ORIN_BOOTINFO_OFF_VERSION    4
+#define ORIN_BOOTINFO_OFF_CORE_COUNT 680
+#define ORIN_BOOTINFO_OFF_CORE_MPIDR 688
 
 typedef struct {
     uint32_t type;
@@ -151,10 +163,19 @@ typedef struct {
 
     /* Device model from the firmware DTB /model. */
     char model[32];
+
+    /* Core topology from the firmware DTB /cpus/cpu@* nodes, boot core
+     * first: index == logical core id, so core_mpidr[0] is the core UEFI
+     * started on (boot.S treats logical id 0 as the boot core). */
+    uint32_t core_count;      /* valid entries in core_mpidr[] */
+    uint32_t board_flags;     /* ORIN_BOARD_FLAG_* */
+    uint64_t core_mpidr[ORIN_MAX_CORES];
 } orin_bootinfo_t;
 
-/* MPIDR affinity per logical core (index == logical core id). */
-extern const uint64_t orin_core_mpidr[ORIN_CORES];
+/* Runtime core table (gic_v3.c), filled from the bootinfo on first use. */
+void orin_cores_init(void);
+uint32_t orin_core_count(void);
+uint64_t orin_core_mpidr(uint32_t core);
 
 /* Logical core id of the calling CPU (MPIDR table lookup). */
 uint32_t orin_core_id(void);

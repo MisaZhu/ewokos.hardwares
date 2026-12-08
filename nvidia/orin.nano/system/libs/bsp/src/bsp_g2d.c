@@ -3,6 +3,10 @@
 #include <g2dclient/g2dclient.h>
 #include <g2d_arch.h>
 #include <ewoksys/klog.h>
+#include <ewoksys/sys.h>
+#include <ewoksys/syscall.h>
+#include <sysinfo.h>
+#include <qcom8gen3_platform.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -251,6 +255,76 @@ int32_t bsp_g2d_rotate(uint32_t* argb_src, ewokos_addr_t src_phy, int32_t src_w,
 	return arch_g2d_rotate(argb_src, src_phy, src_w, src_h, argb_dst, dst_phy, dst_w, dst_h, degree);
 }
 
+/* Scan-out push gate.  When the loader adopted the firmware scan-out (Orin
+ * NX on HDMI carriers) that FB is the firmware's early-boot buffer, not a
+ * kernel-reserved one, and the VIC selftest only covers low canvases: the
+ * first push landing on FB (0,0) is checked -- the CPU marks that pixel, VIC
+ * copies over it, the CPU reads it back.  A miss declines every later push
+ * for good (displayd's CPU flush owns the scan-out); a hit unlocks the VIC
+ * path.  On a loader-reserved FB there is nothing to prove, so the state
+ * latches to "verified" without probing.  Callers are serialized by
+ * displayd's synchronous flush IPC, so the state needs no lock. */
+#define SCANOUT_PROBE_VA 0x6a000000ULL
+static int g_scanout_state;              /* 0 unchecked, 1 VIC reaches it, -1 not */
+static int g_scanout_adopted = -1;       /* -1 unknown, 0 reserved FB, 1 firmware */
+static volatile uint32_t* g_scanout_px0;   /* FB pixel (0,0), mapped once */
+
+static int scanout_adopted(void) {
+	if (g_scanout_adopted >= 0)
+		return g_scanout_adopted;
+	g_scanout_adopted = 0;
+	sys_info_t sysinfo;
+	if (sys_get_sys_info(&sysinfo) == 0) {
+		const qcom8gen3_platform_data_t* pd =
+			(const qcom8gen3_platform_data_t*)sysinfo.platform_data;
+		if (pd->fb._pad & ORIN_FB_PAD_SCANOUT_ADOPTED)
+			g_scanout_adopted = 1;
+	}
+	return g_scanout_adopted;
+}
+
+static int scanout_state(void) {
+	if (g_scanout_state == 0 && !scanout_adopted())
+		g_scanout_state = 1;   /* loader-reserved FB: nothing to prove */
+	return g_scanout_state;
+}
+
+static volatile uint32_t* scanout_probe_px0(ewokos_addr_t dst_phy)
+{
+	if (g_scanout_px0 != NULL)
+		return g_scanout_px0;
+
+	ewokos_addr_t mapped = syscall3(SYS_MEM_MAP_NOCACHE,
+			(ewokos_addr_t)SCANOUT_PROBE_VA, dst_phy, (ewokos_addr_t)0x1000);
+	if (mapped != (ewokos_addr_t)SCANOUT_PROBE_VA) {
+		klog("orin g2d: scan-out probe map failed pa=0x%llx\n",
+				(unsigned long long)dst_phy);
+		g_scanout_state = -1;
+		return NULL;
+	}
+	g_scanout_px0 = (volatile uint32_t*)SCANOUT_PROBE_VA;
+
+	return g_scanout_px0;
+}
+
+static int scanout_probe_check(ewokos_addr_t dst_phy, uint32_t got,
+		uint32_t want)
+{
+	got &= 0x00ffffffu;
+	if (got != want) {
+		klog("orin g2d: VIC push to scan-out 0x%llx not visible "
+				"(got=%06x want=%06x), CPU flush owns scan-out\n",
+				(unsigned long long)dst_phy, got, want);
+		g_scanout_state = -1;
+		return -1;
+	}
+	klog("orin g2d: VIC push to scan-out 0x%llx verified\n",
+			(unsigned long long)dst_phy);
+	g_scanout_state = 1;
+
+	return 0;
+}
+
 int32_t bsp_g2d_blt_phy(uint32_t* argb_src, ewokos_addr_t src_phy, int32_t src_w, int32_t src_h,
 			int32_t sx, int32_t sy, int32_t sw, int32_t sh,
 			ewokos_addr_t dst_phy, uint32_t dst_size, int32_t dst_w, int32_t dst_h,
@@ -258,6 +332,9 @@ int32_t bsp_g2d_blt_phy(uint32_t* argb_src, ewokos_addr_t src_phy, int32_t src_w
 			int32_t dx, int32_t dy, int32_t dw, int32_t dh) {
 	(void)argb_src;
 	if (!vic_available())
+		return G2D_ERR_NOT_SUPPORTED;
+	int state = scanout_state();
+	if (state < 0)
 		return G2D_ERR_NOT_SUPPORTED;
 	if (sw != dw || sh != dh)
 		return G2D_ERR_FAILED;   /* no scaled scan-out push yet */
@@ -270,9 +347,28 @@ int32_t bsp_g2d_blt_phy(uint32_t* argb_src, ewokos_addr_t src_phy, int32_t src_w
 	if (dst_w <= 0 || dst_h <= 0 ||
 			(uint64_t)dst_h * dst_pitch > dst_size)
 		return G2D_ERR_FAILED;
+	volatile uint32_t* probe = NULL;
+	uint32_t want = 0;
+	if (state == 0) {
+		/* the probe pixel is FB (0,0): until a push lands on it, other
+		   rects take displayd's CPU path for that frame only */
+		if (argb_src == NULL || dx != 0 || dy != 0 || sx >= src_w || sy >= src_h)
+			return G2D_ERR_FAILED;
+		probe = scanout_probe_px0(dst_phy);
+		if (probe == NULL)
+			return G2D_ERR_NOT_SUPPORTED;
+		want = argb_src[(uint32_t)sy * (uint32_t)src_w + (uint32_t)sx] & 0x00ffffffu;
+		*probe = ~want & 0x00ffffffu;
+		klog("orin g2d: scan-out probe marked 0x%llx, VIC push %dx%d\n",
+				(unsigned long long)dst_phy, sw, sh);
+	}
 	int rc = bsp_vic_blit_xrgb(src_phy, (uint32_t)src_w * 4u, src_w, src_h,
 			sx, sy, sw, sh, dst_phy, dst_pitch, dst_w, dst_h, dx, dy, 0);
+	if (probe != NULL)
+		klog("orin g2d: scan-out probe VIC rc=%d\n", rc);
 	if (rc == 0) {
+		if (probe != NULL && scanout_probe_check(dst_phy, *probe, want) != 0)
+			return G2D_ERR_NOT_SUPPORTED;
 		__atomic_fetch_add(&g_n_phy, 1, __ATOMIC_RELAXED);
 		return G2D_OK;
 	}
@@ -288,6 +384,9 @@ int32_t bsp_g2d_rotate_phy(uint32_t* argb_src, ewokos_addr_t src_phy, int32_t sr
 		int32_t dx, int32_t dy, int32_t degree) {
 	(void)argb_src;
 	if (!vic_available())
+		return G2D_ERR_NOT_SUPPORTED;
+	/* only after bsp_g2d_blt_phy proved the engine reaches this FB */
+	if (scanout_state() <= 0)
 		return G2D_ERR_NOT_SUPPORTED;
 	degree = ((degree % 360) + 360) % 360;
 	if (degree != 0 && degree != 90 && degree != 180 && degree != 270)

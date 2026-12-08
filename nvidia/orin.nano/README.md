@@ -20,14 +20,19 @@ classes and SDHCI switchroot integration are follow-ups.
 | GICv3 GICD / GICR | `0x0f400000` / `0x0f440000` (2MB, stride `0x20000`) |
 | Debug UART (UARTC, AON) | `0x0c280000`, 16550-compatible, reg-shift=2, 115200 8N1 |
 | Timer | ARM generic virtual timer (CNTV), PPI 27, CNTFRQ 31.25MHz |
-| Cores | 6, MPIDR affinity {0x0, 0x100, 0x200, 0x300, 0x10200, 0x10300} |
+| Cores | from the firmware DTB `/cpus` (6 on Orin Nano, 8 on Orin NX 16GB) |
 | PSCI | TF-A BL31, SMC `0xC4000003` (CPU_ON) |
 
 Tegra234 MPIDR layout is **Aff2=cluster, Aff1=core-in-cluster, Aff0=0**
-(cluster0: Aff1 0..3; cluster1: Aff1 2..3). The generic Aff0|Aff1 core-id
-merge drops Aff2 and collides across clusters, so the BSP resolves logical
-ids through an MPIDR table (`bsp/gic_v3.c`, `bsp/early_vectors.S`) and GIC
-SGIs carry Aff2.
+(Nano: cluster0 Aff1 0..3 + cluster1 Aff1 2..3; NX 16GB: clusters 1 and 2,
+Aff1 0..3 each). The generic Aff0|Aff1 core-id merge drops Aff2 and collides
+across clusters, so logical ids come from an MPIDR table: the loader walks
+the firmware DTB `/cpus/cpu@*` nodes, puts the core it runs on first and
+publishes the list in the bootinfo (v2). `bsp/gic_v3.c` loads that table and
+`bsp/early_vectors.S` resolves the id with the MMU off by reading the
+bootinfo page at its physical address; GIC SGIs carry Aff2. One build
+therefore boots both boards, and the loader also picks the display policy
+from the board identity (see the framebuffer hand-off below).
 
 Kernel VM: `KERNEL_BASE=0x4000000000`, 16K pages. The shared kernel caps the
 user MMIO window at 128MB, so the window is anchored on the AON cluster
@@ -109,7 +114,7 @@ e2fsprogs (`mke2fs`, `e2cp`; Homebrew paths on macOS).
 ```sh
 export PATH=/path/to/aarch64-none-elf/bin:/opt/homebrew/bin:$PATH
 
-make -C machines/nvidia/orin.nano/kernel          # kernel.bin (SMP, 6 cores)
+make -C machines/nvidia/orin.nano/kernel          # kernel.bin (SMP, cores from the DTB)
 make -C machines/nvidia/orin.nano/kernel SMP=no   # kernel_up.bin (optional)
 make -C machines/nvidia/orin.nano/system          # build_aarch64/ rootfs
 make -C machines/nvidia/orin.nano/efi             # BOOTAA64.EFI + kernel.bin
@@ -168,12 +173,14 @@ NOT verified (needs the board):
 
 Assumptions to check first on hardware:
 
-- UEFI boots on MPIDR `0x0` (logical core 0); the shared kernel hardcodes
-  boot-core 0 in places.
+- The boot core is whatever UEFI started on; the loader puts it at logical id
+  0, which is what the shared kernel's boot path assumes.
 - The kernel window `0x90080000` (RAM base + 256MB) is free DRAM on the
   production firmware (above the low TZ/OP-TEE carveouts); the loader
   claims it with AllocatePages and refuses to overwrite live buffers.
-- PSCI CPU_ON with the table MPIDRs wakes all 6 cores.
+- PSCI CPU_ON with the DTB MPIDRs wakes every core the firmware lists (6 on
+  the Nano, 8 on an NX 16GB). A DTB the loader cannot parse degrades to the
+  boot core alone and says so on the console.
 
 Firmware state (cross-checked against upstream `tegra234.dtsi`):
 

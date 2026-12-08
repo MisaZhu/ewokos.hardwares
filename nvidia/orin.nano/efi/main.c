@@ -28,7 +28,14 @@
 #define ORIN_USABLE_LIMIT    (8ULL * 1024 * 1024 * 1024)
 
 #define ORIN_BOOTINFO_MAGIC   0x4e524f45u   /* "EORN" little-endian */
-#define ORIN_BOOTINFO_VERSION 1
+#define ORIN_BOOTINFO_VERSION 2
+
+#define ORIN_MAX_CORES 8
+
+/* board_flags: the loader handed over the scan-out UEFI is already driving,
+ * so user space must not run a DCE modeset (Orin NX on HDMI carriers). */
+#define ORIN_BOARD_FLAG_SCANOUT_ADOPTED (1u << 0)
+
 #define ORIN_RD_FLAG_BOOT_ONLY (1u << 0)
 
 #define ORIN_BOOT_SOURCE_UNKNOWN 0u
@@ -88,6 +95,13 @@ typedef struct {
     uint64_t dtb_size;
 
     char model[32];
+
+    /* Core topology from the firmware DTB /cpus/cpu@* nodes, boot core
+     * first: index == logical core id, so core_mpidr[0] is the core UEFI
+     * started on (boot.S treats logical id 0 as the boot core). */
+    uint32_t core_count;
+    uint32_t board_flags;     /* ORIN_BOARD_FLAG_* */
+    uint64_t core_mpidr[ORIN_MAX_CORES];
 } orin_bootinfo_t;
 
 static EFI_SYSTEM_TABLE* gST;
@@ -262,8 +276,11 @@ static void con_dec(uint64_t v) {
 /* hidden carveout (a UEFI memory-map hole), so the kernel reserves it */
 /* via the fb handoff and maps it Normal-Non-Cacheable.                */
 /* ------------------------------------------------------------------ */
+/* Inside the T234 DRAM aperture (up to 64GB on AGX Orin).  A 16GB Orin NX
+ * hands out UEFI objects and the provider FB above 0x300000000, so the
+ * ceiling must not be a fixed 12GB boundary. */
 static int plausible_ptr(uint64_t p) {
-    return p >= 0x80000000ULL && p < 0x300000000ULL;
+    return p >= 0x80000000ULL && p < 0x80000000ULL + 64ULL * 1024 * 1024 * 1024;
 }
 
 static uint64_t g_prov_fb_phys;
@@ -362,6 +379,114 @@ static void fdt_model(uint64_t dtb, char* out, uint64_t cap) {
             break;
         }
     }
+}
+
+static int fdt_str_prefix(const char* s, const char* pre);
+
+static int fdt_parse_hex(const char* s, uint64_t* out) {
+    uint64_t v = 0;
+    int any = 0;
+    while (*s) {
+        char c = *s++;
+        uint32_t d;
+        if (c >= '0' && c <= '9')
+            d = (uint32_t)(c - '0');
+        else if (c >= 'a' && c <= 'f')
+            d = (uint32_t)(c - 'a') + 10;
+        else if (c >= 'A' && c <= 'F')
+            d = (uint32_t)(c - 'A') + 10;
+        else
+            break;
+        v = (v << 4) | d;
+        any = 1;
+    }
+    if (!any)
+        return 0;
+    *out = v;
+    return 1;
+}
+
+/* MPIDR affinity of every /cpus/cpu@* node, in firmware order.  Linux puts
+ * the affinity in the node name (cpu@10000 == MPIDR 0x10000), which avoids
+ * depending on the cpus node's #address-cells. */
+static uint32_t fdt_cores(uint64_t dtb, uint64_t* out, uint32_t cap) {
+    uint32_t n = 0;
+    if (!dtb || !cap)
+        return 0;
+    const uint8_t* f = (const uint8_t*)(uintptr_t)dtb;
+    if (fdt_be32(f) != 0xd00dfeed)
+        return 0;
+    uint32_t totalsize = fdt_be32(f + 4);
+    if (totalsize < 40 || totalsize > 16u * 1024 * 1024)
+        return 0;
+    uint32_t off_struct = fdt_be32(f + 8);
+    uint32_t off_str = fdt_be32(f + 12);
+    uint32_t size_str = fdt_be32(f + 32);
+    if (off_struct + 4 > totalsize || off_str > totalsize ||
+            size_str > totalsize || off_str + size_str > totalsize)
+        return 0;
+    const uint8_t* st = f + off_struct;
+    uint32_t p = 0;
+    int depth = 0, in_cpus = 0;
+    char namebuf[48];
+    while (p + 4 <= totalsize - off_struct) {
+        uint32_t tok = fdt_be32(st + p);
+        p += 4;
+        if (tok == 1) {                       /* FDT_BEGIN_NODE */
+            uint32_t q = p;
+            while (q + 1 < totalsize - off_struct && st[q] != 0)
+                q++;
+            uint32_t nlen = q - p;
+            if (nlen >= sizeof(namebuf))
+                nlen = sizeof(namebuf) - 1;
+            memcpy(namebuf, st + p, nlen);
+            namebuf[nlen] = 0;
+            p = (q + 1 + 3) & ~3u;
+            depth++;
+            /* root is depth 1, so /cpus is depth 2 and its cpu nodes depth 3 */
+            if (depth == 2)
+                in_cpus = fdt_str_eq(namebuf, "cpus");
+            else if (in_cpus && depth == 3 &&
+                    fdt_str_prefix(namebuf, "cpu@")) {
+                uint64_t mpidr = 0;
+                if (fdt_parse_hex(namebuf + 4, &mpidr) && n < cap)
+                    out[n++] = mpidr & 0xFFFFFFULL;
+            }
+        } else if (tok == 3) {                /* FDT_PROP */
+            if (p + 8 > totalsize - off_struct)
+                break;
+            uint32_t len = fdt_be32(st + p);
+            p = (uint32_t)(p + 8 + len);
+            p = (p + 3) & ~3u;
+        } else if (tok == 2) {                /* FDT_END_NODE */
+            if (depth == 2)
+                in_cpus = 0;
+            depth--;
+        } else if (tok == 4) {                /* FDT_NOP */
+            continue;
+        } else {                              /* FDT_END / garbage */
+            break;
+        }
+    }
+    return n;
+}
+
+/* Affinity of the core this loader runs on: the kernel needs it as logical
+ * id 0, whatever core UEFI picked. */
+static uint64_t read_mpidr(void) {
+    uint64_t v;
+    __asm__ volatile("mrs %0, mpidr_el1" : "=r"(v));
+    return v & 0xFFFFFFULL;
+}
+
+/* "Orin NX" in the DTB /model or the SMBIOS product name.  "Nano" does not
+ * contain "NX", so a plain scan is enough. */
+static int str_has_nx(const char* s) {
+    for (; *s; s++) {
+        if ((s[0] == 'N' || s[0] == 'n') && (s[1] == 'X' || s[1] == 'x'))
+            return 1;
+    }
+    return 0;
 }
 
 static int fdt_str_prefix(const char* s, const char* pre) {
@@ -1605,6 +1730,24 @@ uint64_t efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE* SystemTable) {
     EFI_GRAPHICS_OUTPUT_PROTOCOL* gop = 0;
     EFI_STATUS gop_st = gBS->LocateProtocol((EFI_GUID*)&gop_guid, 0,
             (void**)&gop);
+    /* No GOP yet: BDS may have left the display controller unconnected on
+     * this boot (seen on Orin NX after a power cycle).  Connect every handle
+     * recursively (UEFI spec 7.3 ConnectController, the "connect all" BDS
+     * step) and look again. */
+    if (EFI_ERROR(gop_st) || !gop) {
+        UINTN na = 0;
+        EFI_HANDLE* ha = 0;
+        if (!EFI_ERROR(gBS->LocateHandleBuffer(0 /* AllHandles */, 0, 0,
+                &na, &ha)) && ha) {
+            for (UINTN i = 0; i < na; i++)
+                gBS->ConnectController(ha[i], 0, 0, 1);
+            gBS->FreePool(ha);
+        }
+        gop = 0;
+        gop_st = gBS->LocateProtocol((EFI_GUID*)&gop_guid, 0, (void**)&gop);
+        con_puts("[uefi] connect-all: gop ");
+        con_puts(!EFI_ERROR(gop_st) && gop ? "found\n" : "still missing\n");
+    }
     /* edk2-nvidia may install a BltOnly proxy GOP (fmt=3, fbbase=0) on one
      * handle and a real linear-FB display GOP on another; LocateProtocol
      * returns only the first.  Prefer a handle that exposes a linear FB so
@@ -1669,41 +1812,10 @@ uint64_t efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE* SystemTable) {
      * iface (pre-EBS); published to the kernel via the fb handoff below. */
     read_provider_fb(gop);
 
-    /* Reserve a 3840x2160 32bpp scan-out FB (pitch 15360 = 3840*4, 64-aligned)
-     * for the DCE modeset path.  The kernel publishes this region as pd.fb;
-     * dceprobe programs the display window to scan it out and fbdisplayd
-     * renders the desktop into the same buffer, so both sides share one FB.
-     * EfiReservedMemoryType keeps it out of kernel RAM reclaim (the kernel
-     * also ADD_EXCLs the orin_fb range).  Allocated before the final
-     * GetMemoryMap so the reservation is present in the handed-over map.
-     * Headless boots (no GOP and no provider FB) skip this and keep fb_addr=0.
-     * On Orin the GOP is a BltOnly proxy (FrameBufferBase=0), so the real
-     * scan-out FB is the provider iface FB (g_prov_fb_phys) -- treat its
-     * presence as "display attached" too. */
-    if (fb_addr != 0 || g_prov_fb_phys != 0) {
-        UINTN pages4k = (UINTN)((15360ULL * 2160ULL + EFI_PAGE_SIZE - 1) /
-                EFI_PAGE_SIZE);
-        EFI_PHYSICAL_ADDRESS fb4k = 0;
-        EFI_STATUS as = gBS->AllocatePages(AllocateAnyPages,
-                EfiReservedMemoryType, pages4k, &fb4k);
-        if (!EFI_ERROR(as) && fb4k != 0) {
-            fb_addr = (uint64_t)fb4k;
-            fb_w = 3840;
-            fb_h = 2160;
-            fb_pitch = 15360;
-            fb_bpp = 32;
-            fb_format = 1;   /* B,G,R,X in memory: fbdisplayd does no R/B swap */
-            con_puts("[uefi] 4k scan-out fb reserved 3840x2160 @");
-            con_hex(fb_addr);
-            con_puts("\n");
-        } else {
-            con_puts("[uefi] 4k fb alloc failed st=");
-            con_hex((uint64_t)as);
-            con_puts(" (keep GOP fb)\n");
-        }
-    }
-
-    /* ---- firmware device tree: record it and extract /model ---- */
+    /* ---- firmware device tree: record it, extract /model and the core
+     * topology.  This runs before the framebuffer policy because the board
+     * identity decides whether the loader reserves its own scan-out FB or
+     * adopts the one UEFI is already driving. ---- */
     uint64_t dtb_addr = 0, dtb_size = 0;
     char board_model[32] = {0};
     if (SystemTable->ConfigurationTable) {
@@ -1734,6 +1846,117 @@ uint64_t efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE* SystemTable) {
     con_puts("[uefi] platform model: ");
     con_puts(board_model[0] ? board_model : "unknown (no DTB model)");
     con_puts("\n");
+
+    /* Core topology for the kernel: boot core first, then the DTB cpu nodes
+     * in firmware order.  The boot core has to be logical id 0 -- boot.S
+     * treats id 0 as the boot core and indexes the per-core stacks with it --
+     * so it is placed explicitly even when the DTB lists it elsewhere. */
+    uint64_t core_mpidr[ORIN_MAX_CORES];
+    uint32_t core_count = 0;
+    {
+        uint64_t boot_mpidr = read_mpidr();
+        uint64_t dtb_mpidr[ORIN_MAX_CORES];
+        uint32_t dtb_n = fdt_cores(dtb_addr, dtb_mpidr, ORIN_MAX_CORES);
+        int boot_listed = 0;
+
+        core_mpidr[core_count++] = boot_mpidr;
+        for (uint32_t i = 0; i < dtb_n && core_count < ORIN_MAX_CORES; i++) {
+            if (dtb_mpidr[i] == boot_mpidr) {
+                boot_listed = 1;
+                continue;
+            }
+            core_mpidr[core_count++] = dtb_mpidr[i];
+        }
+        con_puts("[uefi] cores=");
+        con_dec(core_count);
+        con_puts(" boot-mpidr=");
+        con_hex(boot_mpidr);
+        if (!boot_listed)
+            con_puts(" (boot core not listed in DTB /cpus)");
+        con_puts("\n");
+        for (uint32_t i = 0; i < core_count; i++) {
+            con_puts("[uefi]   core ");
+            con_dec(i);
+            con_puts(" mpidr=");
+            con_hex(core_mpidr[i]);
+            con_puts("\n");
+        }
+    }
+
+    /* Board identity.  An Orin NX (8 cores over clusters 1/2, HDMI carrier)
+     * must not run a DCE modeset: the loader hands over the scan-out UEFI is
+     * already driving.  Everything else -- including a failed DTB parse --
+     * keeps the Orin Nano path, so an undetected board degrades to the
+     * behaviour that has been verified on the devkit. */
+    int board_scanout_adopt = str_has_nx(board_model) || core_count > 6;
+    uint32_t board_flags = 0;
+    con_puts("[uefi] board policy: ");
+    con_puts(board_scanout_adopt ? "adopt firmware scan-out (no DCE)\n" :
+            "reserve own scan-out fb (DCE modeset)\n");
+
+    if (board_scanout_adopt) {
+        /* HDMI carrier: no DCE modeset afterwards, so hand the kernel the
+         * surface UEFI is scanning out right now.  The BltOnly GOP reports no
+         * pixel layout; the firmware's scan-out is x8r8g8b8 (B,G,R,X in
+         * memory), the same surface Linux simplefb reports. */
+        if (fb_addr == 0 && g_prov_fb_phys != 0 && g_prov_fb_w != 0 &&
+                g_prov_fb_h != 0 && g_prov_fb_pitch != 0) {
+            fb_addr = g_prov_fb_phys;
+            fb_w = g_prov_fb_w;
+            fb_h = g_prov_fb_h;
+            fb_pitch = g_prov_fb_pitch;
+            fb_bpp = 32;
+            fb_format = 1;
+            con_puts("[uefi] provider scan-out fb adopted ");
+            con_dec(fb_w);
+            con_puts("x");
+            con_dec(fb_h);
+            con_puts(" pitch=");
+            con_dec(fb_pitch);
+            con_puts(" @");
+            con_hex(fb_addr);
+            con_puts("\n");
+        }
+        if (fb_addr != 0)
+            board_flags |= ORIN_BOARD_FLAG_SCANOUT_ADOPTED;
+        else
+            con_puts("[uefi] no firmware scan-out to adopt (headless?)\n");
+    } else {
+        /* Reserve a 3840x2160 32bpp scan-out FB (pitch 15360 = 3840*4,
+         * 64-aligned) for the DCE modeset path.  The kernel publishes this
+         * region as pd.fb; dceprobe programs the display window to scan it out
+         * and fbdisplayd renders the desktop into the same buffer, so both
+         * sides share one FB.  EfiReservedMemoryType keeps it out of kernel
+         * RAM reclaim (the kernel also ADD_EXCLs the orin_fb range).
+         * Allocated before the final GetMemoryMap so the reservation is
+         * present in the handed-over map.  Headless boots (no GOP and no
+         * provider FB) skip this and keep fb_addr=0.  On Orin the GOP is a
+         * BltOnly proxy (FrameBufferBase=0), so the real scan-out FB is the
+         * provider iface FB (g_prov_fb_phys) -- treat its presence as
+         * "display attached" too. */
+        if (fb_addr != 0 || g_prov_fb_phys != 0) {
+            UINTN pages4k = (UINTN)((15360ULL * 2160ULL + EFI_PAGE_SIZE - 1) /
+                    EFI_PAGE_SIZE);
+            EFI_PHYSICAL_ADDRESS fb4k = 0;
+            EFI_STATUS as = gBS->AllocatePages(AllocateAnyPages,
+                    EfiReservedMemoryType, pages4k, &fb4k);
+            if (!EFI_ERROR(as) && fb4k != 0) {
+                fb_addr = (uint64_t)fb4k;
+                fb_w = 3840;
+                fb_h = 2160;
+                fb_pitch = 15360;
+                fb_bpp = 32;
+                fb_format = 1;   /* B,G,R,X in memory: fbdisplayd does no R/B swap */
+                con_puts("[uefi] 4k scan-out fb reserved 3840x2160 @");
+                con_hex(fb_addr);
+                con_puts("\n");
+            } else {
+                con_puts("[uefi] 4k fb alloc failed st=");
+                con_hex((uint64_t)as);
+                con_puts(" (keep GOP fb)\n");
+            }
+        }
+    }
 
     /* simplefb fallback: when GOP exposes no linear framebuffer, NVIDIA UEFI
      * may hand off via a /simple-framebuffer DT node instead (the "simplefb"
@@ -1924,6 +2147,10 @@ uint64_t efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE* SystemTable) {
     bi->dtb_addr = dtb_addr;
     bi->dtb_size = dtb_size;
     memcpy(bi->model, board_model, sizeof(bi->model));
+    bi->core_count = core_count;
+    bi->board_flags = board_flags;
+    for (uint32_t i = 0; i < ORIN_MAX_CORES; i++)
+        bi->core_mpidr[i] = (i < core_count) ? core_mpidr[i] : 0;
 
     /* Record firmware-reserved ranges inside the usable window so the
      * kernel allocator can punch them out.  Tegra firmware carves out many

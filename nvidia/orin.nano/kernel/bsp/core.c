@@ -20,7 +20,7 @@ void cpu_core_ready(uint32_t core_id) {
 }
 
 inline uint32_t get_cpu_cores(void) {
-    return ORIN_CORES;
+    return orin_core_count();
 }
 
 /* PSCI CPU_ON (SMCCC SMC, arm64 calling convention). Jetson UEFI hands off
@@ -41,13 +41,13 @@ extern void arm_smccc_smc(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3,
 extern char __entry[];
 
 void start_core(uint32_t core_id) {
-    if (core_id >= ORIN_CORES)
+    if (core_id >= orin_core_count())
         return;
 
-    /* Orin Nano is 4+2 across two clusters (Aff2=cluster); cluster1 cores
-     * are 0x10200/0x10300, so the PSCI target MPIDR must come from the
-     * table, not core_id << 8. */
-    uint64_t target_mpidr = orin_core_mpidr[core_id];
+    /* Aff2 is the cluster on Tegra234 (Nano spreads 6 cores over clusters
+     * 0/1, NX 8 cores over 1/2), so the PSCI target MPIDR must come from the
+     * loader's table, not from core_id << 8. */
+    uint64_t target_mpidr = orin_core_mpidr(core_id);
     arm_smccc_res_t res;
 
     flush_dcache();
