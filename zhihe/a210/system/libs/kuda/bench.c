@@ -49,9 +49,20 @@ int main(int argc, char **argv)
 {
     if (argc == 2 && !strcmp(argv[1], "--check"))
         return check_fixture();
-    if (argc != 3 || (strcmp(argv[2], "scalar") && strcmp(argv[2], "rvv"))) {
-        puts("usage: toqr-bench model.gguf scalar|rvv");
+    if ((argc != 3 && argc != 4) || (strcmp(argv[2], "scalar") && strcmp(argv[2], "rvv"))) {
+        puts("usage: toqr-bench model.gguf scalar|rvv [2-96 tokens]");
         return 1;
+    }
+    enum { max_tokens = 96 };
+    int tokens = max_tokens;
+    if (argc == 4) {
+        char *end;
+        long count = strtol(argv[3], &end, 10);
+        if (*end != '\0' || count < 2 || count > max_tokens) {
+            puts("TOQR: token count must be between 2 and 96");
+            return 1;
+        }
+        tokens = (int)count;
     }
     int vector = !strcmp(argv[2], "rvv");
     const char *image = vector ? "/etc/toqr/llama-shl-rvv.toqr" :
@@ -63,14 +74,14 @@ int main(int argc, char **argv)
     llm_set_ignore_eos(1);
     /* Match llm --gen's one user turn and greedy sampling. */
     const tok_msg turn = {"user", "Explain in one paragraph why the sky appears blue during the day."};
-    int ids[96], nids = 0;
-    llm_params params = {.max_tokens = 96, .temperature = 0, .out_ids = ids,
-                         .n_out_ids = &nids, .out_ids_cap = 96};
+    int ids[max_tokens], nids = 0;
+    llm_params params = {.max_tokens = tokens, .temperature = 0, .out_ids = ids,
+                         .n_out_ids = &nids, .out_ids_cap = max_tokens};
     llm_stats stats = {0};
     unsigned long start = toqr_shl_launches();
     int rc = llm_chat(engine, &turn, 1, &params, NULL, NULL, &stats);
     unsigned long shl = toqr_shl_launches() - start;
-    if (rc || nids != 96 || stats.gen_tokens != 96 || !stats.decode_steps ||
+    if (rc || nids != tokens || stats.gen_tokens != tokens || !stats.decode_steps ||
         stats.prefill_ms <= 0 || stats.decode_ms <= 0 || (!!shl != vector)) {
         printf("TOQR bench incomplete rc=%d tokens=%d shl=%lu\n", rc, nids, shl);
         llm_free(engine);

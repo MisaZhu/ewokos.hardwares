@@ -61,6 +61,12 @@ toqr: basic
 	CC="$(CC)" LD_BIN="$(LD_BIN)" LIBGCC="$(LIBGCC)" python3 libs/kuda/compile_toqr.py \
 		"$(EWOKOS_ROOT_DIR)" "$(BUILD_DIR)" "$(TOQR_SHL_DIR)"
 stage: toqr
+
+.PHONY: model-rootfs
+model-rootfs: stage
+	@test -n "$(TOQR_MODEL)" || { echo "set TOQR_MODEL to a local GGUF"; exit 1; }
+	python3 libs/kuda/model_rootfs.py "$(TARGET_DIR)" "$(TOQR_MODEL)" \
+		"$(BUILD_DIR)/toqr-model.ext2" "$(MKE2FS)"
 endif
 
 stage: uartd

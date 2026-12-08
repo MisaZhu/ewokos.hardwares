@@ -10,7 +10,6 @@
 #include "a210_board.h"
 
 #define EXT2_SUPER_END 2048U
-#define ROOT_IMAGE_MAX_SIZE (32U * 1024U * 1024U)
 
 static uint32_t ramdisk_size;
 
@@ -24,11 +23,12 @@ int bsp_bootfs_map(void)
         return -1;
 
     memcpy(&ramdisk, info.platform_data, sizeof(ramdisk));
+    const uint32_t max_size = ramdisk.external ? A210_BOOTFS_INITRD_MAX : A210_BOOTFS_EMBEDDED_MAX;
     if (ramdisk.phys == 0 || ramdisk.size < EXT2_SUPER_END ||
-            ramdisk.size > ROOT_IMAGE_MAX_SIZE ||
+            ramdisk.size > max_size ||
             ramdisk.phys % info.page_size != 0 ||
             ramdisk.size % info.page_size != 0 ||
-            (uint64_t)ramdisk.phys + ramdisk.size > UINT32_MAX)
+            (uint64_t)ramdisk.phys + ramdisk.size > (UINT64_C(1) << 32))
         return -1;
 
     if (syscall3(SYS_MEM_MAP_NOCACHE, A210_RAMDISK_MAP,
