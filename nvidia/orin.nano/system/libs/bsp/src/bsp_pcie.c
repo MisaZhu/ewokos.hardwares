@@ -834,6 +834,12 @@ static void pcie_set_payload(int ctl, uint8_t bus, uint8_t dev, uint8_t func) {
             128u << mps, 128u << mrrs);
 }
 
+/* Next free PCI address inside each controller's non-prefetchable MMIO
+ * window.  BARs have to be handed out sequentially: deriving every
+ * function's address from the window base alone puts two functions on the
+ * same BAR, and the second one then answers at the first one's registers. */
+static uint64_t _bar_next[ORIN_PCIE_CTL_COUNT];
+
 /* Assign the first MEM BAR of one function inside the controller's MMIO
  * window and enable memory space + bus master.  Cold-own hot-resets the
  * endpoint, so UEFI's BAR assignment is gone and has to be redone.  Returns
@@ -850,7 +856,16 @@ static int setup_function(int ctl, uint8_t bus, uint8_t dev, uint8_t func,
         klog("orin pcie: ctl%d %02x:%02x.%x no MEM BAR\n", ctl, bus, dev, func);
         return -1;
     }
-    uint64_t bar_pci = (c->mmio_pci + bar_size - 1) & ~(bar_size - 1);
+    /* Align to this BAR's own size, then claim it, so the next function
+     * lands after it instead of on top of it. */
+    uint64_t bar_pci = (_bar_next[ctl] + bar_size - 1) & ~(bar_size - 1);
+    if (bar_pci + bar_size > c->mmio_pci + c->mmio_size) {
+        klog("orin pcie: ctl%d MMIO window exhausted at %llx (need %llx)\n",
+                ctl, (unsigned long long)_bar_next[ctl],
+                (unsigned long long)bar_size);
+        return -1;
+    }
+    _bar_next[ctl] = bar_pci + bar_size;
     cfg_write32(bus, dev, func, bar_reg, (uint32_t)bar_pci);
     if (bar64)
         cfg_write32(bus, dev, func, bar_reg + 4, (uint32_t)(bar_pci >> 32));
@@ -900,6 +915,7 @@ static int prepare_scan(int ctl) {
     }
     _cfg_phys = c->cfg;
     _cfg_bus = _cfg_dev = _cfg_func = -1;
+    _bar_next[ctl] = c->mmio_pci;
     return 0;
 }
 
@@ -911,10 +927,15 @@ int bsp_pcie_find_class(int ctl, uint32_t class_code, orin_pcie_dev_t* out,
         return -1;
 
     int found = 0;
-    /* The root port is bus 0 (DBI); the endpoint is normally bus 1 dev 0.
-     * Scan a small range to tolerate firmware bus-numbering differences. */
+    /* A root port's link is point-to-point, so bus 1 holds exactly one
+     * device at dev 0.  Probing dev 1 there returns the dev 0 alias rather
+     * than an absent-function value, and assigning the alias its own BAR
+     * silently overwrites the real device's -- which showed up as an NVMe
+     * CAP read of all-ones.  Buses behind a switch (bus 2 and up) can hold
+     * several devices, so they keep the wider scan. */
     for (uint8_t bus = 1; bus <= 2 && found < max; bus++) {
-        for (uint8_t dev = 0; dev <= 1 && found < max; dev++) {
+        uint8_t dev_max = (bus == 1) ? 0 : 1;
+        for (uint8_t dev = 0; dev <= dev_max && found < max; dev++) {
             uint32_t id = cfg_read32(bus, dev, 0, 0x00);
             if (id == 0xffffffffu || (id & 0xffff) == 0xffff)
                 continue;
