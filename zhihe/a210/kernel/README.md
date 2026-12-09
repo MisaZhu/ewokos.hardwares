@@ -45,3 +45,6 @@ normal boot path.
 At the EwokOS login prompt, enter `guest`. The stock guest account has
 no password. Run `echo A210_EWOKOS_SHELL_OK` and `uname -a`. A successful
 test prints the marker and identifies the machine as `zhihe-a210`.
+
+See the [VIPLite NPU bring-up notes](../docs/npu-bring-up.md) for the
+DTB resource log and Linux reference run.

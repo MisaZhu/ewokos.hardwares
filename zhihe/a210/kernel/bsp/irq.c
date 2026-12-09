@@ -3,6 +3,7 @@
 #include <csr.h>
 #include <dev/timer.h>
 #include <kernel/irq.h>
+#include <kprintf.h>
 #include <sbi.h>
 #include "bootinfo.h"
 
@@ -21,6 +22,12 @@ static void set_timer_deadline(uint64_t deadline)
 void irq_init_arch(void)
 {
     /* A210 serial input is polled. Arm only the supervisor timer. */
+    const struct a210_vipcore *vipcore = &a210_boot.vipcore;
+    if (vipcore->size != 0) {
+        printf("a210: VIPLite DT resources base=0x%llx size=0x%llx irq=%u\n",
+               (unsigned long long)vipcore->base, (unsigned long long)vipcore->size,
+               vipcore->irq);
+    }
 }
 
 void irq_enable_arch(uint32_t irq)

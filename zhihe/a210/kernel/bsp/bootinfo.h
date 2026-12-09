@@ -12,11 +12,19 @@
 #define A210_RAM_LIMIT UINT64_C(0x88000000)
 #define A210_TIMEBASE_HZ UINT32_C(24000000)
 
+/* Optional resource metadata from the firmware DTB. */
+struct a210_vipcore {
+    uint64_t base;
+    uint64_t size;
+    uint32_t irq;
+};
+
 struct a210_bootinfo {
     uint64_t ram_start;
     uint64_t ram_end;
     uint64_t alloc_end;
     uint32_t timebase_frequency;
+    struct a210_vipcore vipcore;
 };
 
 extern struct a210_bootinfo a210_boot;

@@ -19,6 +19,24 @@ enum node_group {
     MEMORY,
     CPUS,
     RESERVED_MEMORY,
+    SOC,
+};
+
+struct vipcore_node {
+    const uint8_t *reg;
+    size_t reg_len;
+    uint32_t irq;
+    bool compatible;
+    bool enabled;
+    bool extended_irq;
+};
+
+struct soc_bus {
+    unsigned address_cells;
+    unsigned size_cells;
+    bool identity_ranges;
+    bool enabled;
+    struct vipcore_node child;
 };
 
 struct parser {
@@ -31,6 +49,8 @@ struct parser {
     unsigned size_cells;
     unsigned reserve_address_cells;
     unsigned reserve_size_cells;
+    struct soc_bus soc;
+    bool vipcore_seen;
 };
 
 static uint32_t read32(const uint8_t *p) {
@@ -62,14 +82,15 @@ static bool name_is(const uint8_t *name, size_t len, const char *expected) {
     return i == len && expected[i] == 0;
 }
 
-static bool match_compatible(struct parser *state, const uint8_t *data, size_t len) {
+static bool match_compatible(const uint8_t *data, size_t len,
+                             const char *expected, bool *matched) {
     while (len != 0) {
         const size_t n = string_length(data, len);
         if (n == len) {
             return false;
         }
-        if (name_is(data, n, "zhihe,a210")) {
-            state->is_a210 = true;
+        if (name_is(data, n, expected)) {
+            *matched = true;
         }
         data += n + 1;
         len -= n + 1;
@@ -140,6 +161,57 @@ static bool read_ranges(struct parser *state, const uint8_t *data, size_t len,
     return true;
 }
 
+static bool enabled_status(const uint8_t *data, size_t len) {
+    return len > 0 && data[len - 1] == 0 &&
+           (name_is(data, len - 1, "okay") || name_is(data, len - 1, "ok"));
+}
+
+static void vipcore_property(struct vipcore_node *node, const uint8_t *name,
+                             size_t name_len, const uint8_t *data, size_t len) {
+    if (name_is(name, name_len, "compatible")) {
+        bool match = false;
+        node->compatible = match_compatible(data, len, "verisilicon,vipcore0",
+                                            &match) && match;
+    } else if (name_is(name, name_len, "status")) {
+        node->enabled = enabled_status(data, len);
+    } else if (name_is(name, name_len, "reg")) {
+        node->reg = data;
+        node->reg_len = len;
+    } else if (name_is(name, name_len, "interrupts")) {
+        node->irq = len == 4 ? read32(data) : 0;
+    } else if (name_is(name, name_len, "interrupts-extended")) {
+        node->extended_irq = true;
+    }
+}
+
+static void record_vipcore(struct parser *state) {
+    const struct soc_bus *bus = &state->soc;
+    const struct vipcore_node *node = &bus->child;
+    if (!bus->enabled || !node->enabled || !node->compatible) {
+        return;
+    }
+
+    /* A210 firmware describes a single VIPLite core on the identity-mapped
+     * /soc bus. Leave ambiguous or unfamiliar layouts undiscovered. */
+    if (state->vipcore_seen) {
+        state->info.vipcore = (struct a210_vipcore){0};
+        return;
+    }
+    state->vipcore_seen = true;
+    const unsigned ac = bus->address_cells;
+    const unsigned sc = bus->size_cells;
+    if (!bus->identity_ranges || !ac || !sc || !node->irq || node->extended_irq ||
+        node->reg_len != 4U * (ac + sc)) {
+        return;
+    }
+
+    const uint64_t base = read_cells(node->reg, ac);
+    const uint64_t size = read_cells(node->reg + 4U * ac, sc);
+    if (base != 0 && size != 0 && size <= UINT64_MAX - base) {
+        state->info.vipcore = (struct a210_vipcore){base, size, node->irq};
+    }
+}
+
 static bool property(struct parser *state, unsigned depth, enum node_group group,
                      const uint8_t *name, size_t name_len,
                      const uint8_t *data, size_t len) {
@@ -154,8 +226,23 @@ static bool property(struct parser *state, unsigned depth, enum node_group group
             return read_cell_count(data, len, &state->size_cells);
         }
         if (name_is(name, name_len, "compatible")) {
-            return match_compatible(state, data, len);
+            return match_compatible(data, len, "zhihe,a210", &state->is_a210);
         }
+    }
+    if (group == SOC && depth == 2) {
+        if (is_address) {
+            if (!read_cell_count(data, len, &state->soc.address_cells))
+                state->soc.address_cells = 0;
+        } else if (is_size) {
+            if (!read_cell_count(data, len, &state->soc.size_cells))
+                state->soc.size_cells = 0;
+        } else if (name_is(name, name_len, "ranges")) {
+            state->soc.identity_ranges = len == 0;
+        } else if (name_is(name, name_len, "status")) {
+            state->soc.enabled = enabled_status(data, len);
+        }
+    } else if (group == SOC && depth == 3) {
+        vipcore_property(&state->soc.child, name, name_len, data, len);
     }
     if (depth == 2 && group == RESERVED_MEMORY) {
         if (is_address) {
@@ -211,11 +298,16 @@ static bool read_structure(struct parser *state, const uint8_t *p, size_t len) {
                     group = MEMORY;
                 } else if (name_is(p, n, "cpus")) {
                     group = CPUS;
+                } else if (name_is(p, n, "soc")) {
+                    group = SOC;
+                    state->soc = (struct soc_bus){ .enabled = true };
                 } else if (name_is(p, n, "reserved-memory")) {
                     group = RESERVED_MEMORY;
                     state->reserve_address_cells = state->address_cells;
                     state->reserve_size_cells = state->size_cells;
                 }
+            } else if (depth == 2 && group == SOC) {
+                state->soc.child = (struct vipcore_node){ .enabled = true };
             }
             ++depth;
             p += skip;
@@ -223,6 +315,9 @@ static bool read_structure(struct parser *state, const uint8_t *p, size_t len) {
         } else if (token == FDT_END_NODE) {
             if (depth == 0) {
                 return false;
+            }
+            if (depth == 3 && group == SOC) {
+                record_vipcore(state);
             }
             --depth;
             reading_properties = false;
