@@ -1,4 +1,4 @@
-# SpacemiT K3 (ClockworkPi uConsole K3) EwokOS port
+# SpacemiT K3 EwokOS port
 
 Status: **porting about to start**. This directory will hold the board support
 package for an EwokOS port to the SpacemiT K3 RISC-V SoC. Nothing here is
