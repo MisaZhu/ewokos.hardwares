@@ -78,6 +78,42 @@ int32_t bsp_nvme_read(uint64_t start_lba, void *buf, uint32_t count) {
 	return rc;
 }
 
+int32_t bsp_nvme_read_phys(uint64_t start_lba, void *buf, uint64_t buf_phys,
+		uint32_t count) {
+	int rc;
+
+	if (buf == NULL || count == 0)
+		return -1;
+	pthread_mutex_lock(&_nvme_lock);
+	rc = nvme_read_phys(start_lba, buf, buf_phys, count) == (int)count ?
+		(int32_t)count : -1;
+	pthread_mutex_unlock(&_nvme_lock);
+	return rc;
+}
+
+uint32_t bsp_nvme_caps(void) {
+	return BSP_NVME_CAP_PHYS | BSP_NVME_CAP_SG;
+}
+
+int32_t bsp_nvme_read_sg(const bsp_nvme_sg_t *segs, uint32_t nseg) {
+	nvme_sg_seg_t s[64];
+	uint64_t total = 0;
+	int rc;
+
+	if (segs == NULL || nseg == 0 || nseg > 64)
+		return -1;
+	for (uint32_t i = 0; i < nseg; i++) {
+		s[i].lba = segs[i].start_lba;
+		s[i].phys = segs[i].buf_phys;
+		s[i].bytes = segs[i].bytes;
+		total += segs[i].bytes;
+	}
+	pthread_mutex_lock(&_nvme_lock);
+	rc = nvme_read_stream_sg(s, nseg, UINT32_MAX, 4);
+	pthread_mutex_unlock(&_nvme_lock);
+	return rc == (int)total ? (int32_t)total : -1;
+}
+
 int32_t bsp_nvme_write(uint64_t start_lba, const void *buf, uint32_t count) {
 	int rc;
 

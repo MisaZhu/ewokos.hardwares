@@ -18,6 +18,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <stdlib.h>
+#include <pthread.h>
 
 #include <ewoksys/mmio.h>
 #include <ewoksys/dma.h>
@@ -26,6 +27,10 @@
 #include <ewoksys/sys.h>
 #include <ewoksys/syscall.h>
 #include <bsp/nvme.h>
+
+int nvme_read_stream_ext(uint64_t lba, void* dst, uint64_t dst_phys,
+		uint64_t bytes, uint32_t chunk, uint32_t depth, bool copy_out);
+
 #include <bsp/bsp_pcie.h>
 #include <orin_net.h>
 
@@ -268,7 +273,9 @@ static void nvme_cq_doorbell(uint16_t cqid, uint16_t head) {
  * enables memory space + bus master.  Orin has no separate bus service. */
 int orin_nvme_scan(nvme_pci_dev_t* out, int max) {
 	orin_pcie_dev_t devs[8];
-	int n, found = 0;
+	/* Stays 0 when every slot fails cold-own, so the loop below never
+	 * reads an unassigned value. */
+	int n = 0, found = 0;
 
 	/* The p3768 carrier has two M.2 Key-M slots: C4 (x4, p2u_hsio_4..7) and
 	 * C7 (x2, p2u_gbe_0..1).  Which one holds a drive is a property of the
@@ -1288,17 +1295,6 @@ int nvme_find_root_partition(uint64_t* start_lba, uint64_t* block_count) {
 /*  PRP and single-command I/O                                         */
 /* ------------------------------------------------------------------ */
 
-/* Cache maintenance for the cacheable data arena.  The device writes
- * straight to DRAM, so any line the CPU still holds for that range would
- * shadow the fresh data: drop them before the command is submitted.  The
- * CPU never writes the arena on the read path, so nothing is lost. */
-static void nvme_data_inval(uint64_t buf_phys, uint32_t bytes) {
-	if (!_c.data_cached || bytes == 0)
-		return;
-	sys_cache_op(_c.data + (buf_phys - _c.data_phys), bytes,
-			SYS_CACHE_OP_INVAL);
-}
-
 static void nvme_fill_prp(nvme_sqe_t* sqe, uint64_t phys, uint32_t bytes,
 		uint64_t list_phys) {
 	uint32_t pages = (bytes + 4095u) / 4096u;
@@ -1335,9 +1331,6 @@ static int nvme_io_single(uint8_t opcode, uint64_t lba, uint32_t bytes,
 	sqe->cdw10 = (uint32_t)(lba & 0xffffffffu);
 	sqe->cdw11 = (uint32_t)(lba >> 32);
 	sqe->cdw12 = blocks - 1u;
-
-	if (opcode == NVME_NVM_READ)
-		nvme_data_inval(buf_phys, bytes);
 
 	return nvme_submit(_c.iosq, &_c.iosq_tail, _c.iocq, &_c.iocq_head,
 			&_c.iocq_phase, NVME_IO_SQID, NVME_IO_QSIZE, 5000, NULL);
@@ -1402,6 +1395,26 @@ int nvme_read(uint64_t lba, void* dst, uint32_t blocks) {
 	return (int)blocks;
 }
 
+/* Read straight into a caller buffer that is physically contiguous and
+ * DMA-reachable: no arena and no copy-out at all. */
+int nvme_read_phys(uint64_t lba, void* dst_va, uint64_t dst_phys,
+		uint32_t blocks) {
+	uint32_t bs = _info.block_size;
+	uint64_t bytes = (uint64_t)blocks * bs;
+
+	if (!_c.opened || bytes == 0 || dst_va == NULL)
+		return -1;
+	if (lba + blocks > _info.nsze)
+		return -1;
+	if ((dst_phys & 0xfffu) != 0 || (dst_phys >> 32) != 0 ||
+			dst_phys + bytes > 0x100000000ULL)
+		return -1;
+	(void)nvme_wake();
+	int got = nvme_read_stream_ext(lba, dst_va, dst_phys, bytes,
+			_info.max_xfer, NVME_STREAM_DEPTH, false);
+	return got == (int)bytes ? (int)blocks : -1;
+}
+
 int nvme_write(uint64_t lba, const void* src, uint32_t blocks) {
 	uint32_t bs = _info.block_size;
 	uint64_t bytes = (uint64_t)blocks * bs;
@@ -1439,7 +1452,7 @@ int nvme_write(uint64_t lba, const void* src, uint32_t blocks) {
 /* 128-bit copy: the DMA arena is Normal Non-Cacheable, so wider loads
  * (LDP pairs) cut the copy time roughly in half versus the byte/word libc
  * memcpy.  Both sides are always 16-byte aligned here. */
-static void nvme_copy_out(void* dst, const void* src, size_t n) {
+static void nvme_copy_out_range(void* dst, const void* src, size_t n) {
 	uint64_t d = (uint64_t)dst;
 	uint64_t s = (uint64_t)src;
 
@@ -1477,11 +1490,37 @@ static void nvme_copy_out(void* dst, const void* src, size_t n) {
 		*dp++ = *sp++;
 }
 
+struct nvme_copy_job { void* d; const void* s; size_t n; };
+
+static void* nvme_copy_thread(void* arg) {
+	struct nvme_copy_job* j = arg;
+	nvme_copy_out_range(j->d, j->s, j->n);
+	return NULL;
+}
+
+/* One core copies at ~4 GB/s; two halve it.  The copy-out is the last
+ * non-overlapped cost between the device and the caller on a large read. */
+static void nvme_copy_out(void* dst, const void* src, size_t n) {
+	if(n >= 1048576) {
+		size_t half = (n / 2) & ~(size_t)127;
+		struct nvme_copy_job job = { (char*)dst + half,
+				(const char*)src + half, n - half };
+		pthread_t t;
+		if(pthread_create(&t, NULL, nvme_copy_thread, &job) == 0) {
+			nvme_copy_out_range(dst, src, half);
+			pthread_join(t, NULL);
+			return;
+		}
+	}
+	nvme_copy_out_range(dst, src, n);
+}
+
 /* Submit one batch of `count` reads into the arena half selected by
  * tag&1.  Returns the number of SQEs queued (0 on error). */
 static uint32_t nvme_batch_submit(uint64_t lba, uint64_t byte_off,
 		uint64_t total_bytes, uint32_t chunk, uint32_t count,
-		uint32_t half_bytes, uint16_t tag, uint32_t prp_base) {
+		uint32_t half_bytes, uint16_t tag, uint32_t prp_base,
+		uint64_t dst_phys) {
 	uint32_t slot = tag & (NVME_STREAM_BATCHES - 1u);
 	const uint32_t bs = _info.block_size;
 	uint32_t arena = slot * half_bytes;
@@ -1500,17 +1539,14 @@ static uint32_t nvme_batch_submit(uint64_t lba, uint64_t byte_off,
 		sqe->opcode = NVME_NVM_READ;
 		sqe->cid = (uint16_t)((slot << 8) | (i & 0xffu));
 		sqe->nsid = 1;
-		nvme_fill_prp(sqe,
-			_c.data_phys + arena + (uint64_t)i * chunk,
-			nbytes,
+		uint64_t dpa = dst_phys != 0 ? dst_phys + off :
+				_c.data_phys + arena + (uint64_t)i * chunk;
+		nvme_fill_prp(sqe, dpa, nbytes,
 			_c.prp_phys + (uint64_t)(prp_base + i) * 4096u);
 		uint64_t l = lba + (off / bs);
 		sqe->cdw10 = (uint32_t)(l & 0xffffffffu);
 		sqe->cdw11 = (uint32_t)(l >> 32);
 		sqe->cdw12 = (nbytes / bs) - 1u;
-		nvme_data_inval(_c.data_phys + arena + (uint64_t)i * chunk,
-				nbytes);
-
 		uint16_t next = _c.iosq_tail + 1u;
 		if (next >= NVME_IO_QSIZE)
 			next = 0;
@@ -1596,67 +1632,63 @@ uint32_t nvme_stream_max_depth(void) {
 
 int nvme_read_stream(uint64_t lba, void* dst, uint64_t bytes,
 		uint32_t chunk, uint32_t depth, bool copy_out) {
-	const uint32_t bs = _info.block_size;
-	uint8_t* out = (uint8_t*)dst;
+	return nvme_read_stream_ext(lba, dst, 0, bytes, chunk, depth, copy_out);
+}
+
+/* dst_phys != 0: the device fills the caller's physically contiguous buffer
+ * directly - no arena, no copy-out. */
+/* Drive the batch pipeline over a list of physically contiguous segments.
+ * A file read is a handful of extents, and draining the pipeline at every
+ * extent boundary costs more than the IO itself; here the batches stay in
+ * flight across boundaries.  segs[].phys == 0 selects the arena (copy_out). */
+static int nvme_stream_core(const nvme_sg_seg_t* segs, uint32_t nseg,
+		uint8_t* out, uint64_t bytes, uint32_t chunk, uint32_t depth,
+		bool copy_out) {
 	uint64_t done = 0;       /* bytes covered by submitted batches */
 	uint64_t copied = 0;     /* bytes copied out so far */
-	uint32_t half_bytes;
+	uint32_t half_bytes = chunk * depth;
 	uint16_t tag = 0;
 	uint32_t pending = 0;    /* batches in flight */
+	uint32_t si = 0;
+	uint64_t seg_start = 0;
 
-	if (!_c.opened || bytes == 0)
-		return -1;
-	if (depth == 0 || depth >= NVME_IO_QSIZE)
-		depth = NVME_IO_QSIZE - 1;
-	if (depth > nvme_stream_max_depth())
-		depth = nvme_stream_max_depth();
-	if (chunk < bs)
-		chunk = bs;
-	if (chunk > NVME_MAX_XFER)
-		chunk = NVME_MAX_XFER;
-	chunk = (chunk / bs) * bs;
-	if (chunk > _info.max_xfer)
-		chunk = _info.max_xfer;
-	if (chunk == 0)
-		return -1;
-	half_bytes = chunk * depth;
-	if ((uint64_t)half_bytes * NVME_STREAM_BATCHES > NVME_DATA_SIZE)
-		return -1;
-
-	bytes = (bytes / bs) * bs;
-	if (lba + bytes / bs > _info.nsze)
-		return -1;
-	(void)nvme_wake();
-
-	/* Four in-flight batches: the older ones are copied out while the
-	 * younger ones are still being fetched by the controller. */
 	struct { uint64_t off; uint64_t nbytes; uint16_t tag; uint32_t count; }
 		inflight[NVME_STREAM_BATCHES];
 	uint32_t head = 0, tail = 0;
 
 	while (done < bytes || pending > 0) {
 		while (done < bytes && pending < NVME_STREAM_BATCHES) {
-			uint64_t remain = bytes - done;
-			uint32_t count = (uint32_t)((remain + chunk - 1) / chunk);
+			while (si < nseg && done >= seg_start + segs[si].bytes) {
+				seg_start += segs[si].bytes;
+				si++;
+			}
+			if (si >= nseg)
+				break;
+			uint64_t seg_end = seg_start + segs[si].bytes;
+			uint64_t seg_left = seg_end - done;
+			uint32_t count = (uint32_t)((seg_left + chunk - 1) / chunk);
 			if (count > depth)
 				count = depth;
 			uint32_t slot = tag & (NVME_STREAM_BATCHES - 1u);
 			_c.slot_seen[slot] = 0;
-			uint32_t got = nvme_batch_submit(lba, done, bytes, chunk,
-					count, half_bytes, tag, slot * depth);
+			/* segs[].phys != 0: the buffer belongs to the calling
+			 * process and this process has no mapping of it.  DMA memory
+			 * is coherent by contract, so neither side maintains it. */
+			uint32_t got = nvme_batch_submit(segs[si].lba, done - seg_start,
+					segs[si].bytes, chunk, count, half_bytes, tag,
+					slot * depth, segs[si].phys);
 			if (got == 0)
 				return -1;
-			inflight[tail % NVME_STREAM_BATCHES].off = done;
-			inflight[tail % NVME_STREAM_BATCHES].nbytes = (uint64_t)got * chunk;
-			if (inflight[tail % NVME_STREAM_BATCHES].off +
-					inflight[tail % NVME_STREAM_BATCHES].nbytes > bytes)
-				inflight[tail % NVME_STREAM_BATCHES].nbytes = bytes -
-					inflight[tail % NVME_STREAM_BATCHES].off;
-			inflight[tail % NVME_STREAM_BATCHES].tag = tag;
-			inflight[tail % NVME_STREAM_BATCHES].count = got;
+			uint32_t idx = tail % NVME_STREAM_BATCHES;
+			inflight[idx].off = done;
+			inflight[idx].nbytes = (uint64_t)got * chunk;
+			if (inflight[idx].off + inflight[idx].nbytes > seg_end)
+				inflight[idx].nbytes = seg_end - inflight[idx].off;
+			inflight[idx].tag = tag;
+			inflight[idx].count = got;
 			tail++;
 			pending++;
-			done += (uint64_t)got * chunk;
+			done += inflight[idx].nbytes;
 			tag++;
 		}
 
@@ -1666,7 +1698,7 @@ int nvme_read_stream(uint64_t lba, void* dst, uint64_t bytes,
 		if (nvme_batch_reap(inflight[idx].tag & (NVME_STREAM_BATCHES - 1u),
 				inflight[idx].count) != 0)
 			return -1;
-		if (copy_out && out != NULL) {
+		if (copy_out && out != NULL && segs[0].phys == 0) {
 			uint32_t arena = (inflight[idx].tag &
 					(NVME_STREAM_BATCHES - 1u)) * half_bytes;
 			nvme_copy_out(out + inflight[idx].off,
@@ -1678,4 +1710,65 @@ int nvme_read_stream(uint64_t lba, void* dst, uint64_t bytes,
 		pending--;
 	}
 	return (int)copied;
+}
+
+/* Clamp chunk/depth to what the queue, the PRP pool and the arena can hold.
+ * Returns 0 on success, -1 if the request cannot be served at all. */
+static int nvme_stream_clamp(uint64_t bytes, uint32_t* chunk, uint32_t* depth) {
+	const uint32_t bs = _info.block_size;
+	if (bytes == 0)
+		return -1;
+	if (*depth == 0 || *depth >= NVME_IO_QSIZE)
+		*depth = NVME_IO_QSIZE - 1;
+	if (*depth > nvme_stream_max_depth())
+		*depth = nvme_stream_max_depth();
+	if (*chunk < bs)
+		*chunk = bs;
+	if (*chunk > NVME_MAX_XFER)
+		*chunk = NVME_MAX_XFER;
+	*chunk = (*chunk / bs) * bs;
+	if (*chunk > _info.max_xfer)
+		*chunk = _info.max_xfer;
+	if (*chunk == 0 || *depth == 0)
+		return -1;
+	if ((uint64_t)*chunk * *depth * NVME_STREAM_BATCHES > NVME_DATA_SIZE)
+		return -1;
+	return 0;
+}
+
+int nvme_read_stream_sg(const nvme_sg_seg_t* segs, uint32_t nseg,
+		uint32_t chunk, uint32_t depth) {
+	const uint32_t bs = _info.block_size;
+	uint64_t bytes = 0;
+	if (!_c.opened || segs == NULL || nseg == 0)
+		return -1;
+	for (uint32_t i = 0; i < nseg; i++) {
+		if (segs[i].bytes == 0 || (segs[i].bytes % bs) != 0 ||
+				segs[i].phys == 0 ||
+				(segs[i].phys & 0xfffu) != 0 || (segs[i].phys >> 32) != 0 ||
+				segs[i].phys + segs[i].bytes > 0x100000000ULL ||
+				segs[i].lba + segs[i].bytes / bs > _info.nsze)
+			return -1;
+		bytes += segs[i].bytes;
+	}
+	if (nvme_stream_clamp(bytes, &chunk, &depth) != 0)
+		return -1;
+	(void)nvme_wake();
+	return nvme_stream_core(segs, nseg, NULL, bytes, chunk, depth, false);
+}
+
+int nvme_read_stream_ext(uint64_t lba, void* dst, uint64_t dst_phys,
+		uint64_t bytes, uint32_t chunk, uint32_t depth, bool copy_out) {
+	const uint32_t bs = _info.block_size;
+	if (!_c.opened || bytes == 0)
+		return -1;
+	if (nvme_stream_clamp(bytes, &chunk, &depth) != 0)
+		return -1;
+	bytes = (bytes / bs) * bs;
+	if (lba + bytes / bs > _info.nsze)
+		return -1;
+	(void)nvme_wake();
+	nvme_sg_seg_t seg = { lba, dst_phys, bytes };
+	return nvme_stream_core(&seg, 1, (uint8_t*)dst, bytes, chunk, depth,
+			copy_out);
 }

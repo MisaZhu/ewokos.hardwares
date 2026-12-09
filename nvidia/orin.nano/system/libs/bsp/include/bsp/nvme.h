@@ -70,6 +70,7 @@ int nvme_open(nvme_info_t* info, const nvme_pci_dev_t* dev);
 
 /* Polled block I/O.  Blocks are logical blocks (info->block_size). */
 int nvme_read(uint64_t lba, void* dst, uint32_t blocks);
+int nvme_read_phys(uint64_t lba, void* dst_va, uint64_t dst_phys, uint32_t blocks);
 int nvme_write(uint64_t lba, const void* src, uint32_t blocks);
 
 /* Locate the Linux root filesystem partition in the currently opened
@@ -83,6 +84,20 @@ int nvme_find_root_partition(uint64_t* start_lba, uint64_t* block_count);
  * number of bytes read, or a negative errno. */
 int nvme_read_stream(uint64_t lba, void* dst, uint64_t bytes,
 		uint32_t chunk, uint32_t depth, bool copy_out);
+
+/* One physically contiguous, DMA-reachable destination range. */
+typedef struct {
+	uint64_t lba;
+	uint64_t phys;
+	uint64_t bytes;
+} nvme_sg_seg_t;
+
+/* Read several extents into one caller buffer without draining the batch
+ * pipeline between them: a fragmented file read otherwise pays the pipeline
+ * ramp-down once per extent.  Every segment must be page aligned, below 4GB
+ * and a whole number of logical blocks.  Returns total bytes read. */
+int nvme_read_stream_sg(const nvme_sg_seg_t* segs, uint32_t nseg,
+		uint32_t chunk, uint32_t depth);
 
 /* Largest per-batch depth nvme_read_stream() can honour; deeper requests
  * are silently clamped to it.  Benchmarks should print this rather than
