@@ -25,7 +25,7 @@
 ## 目录结构
 
 ```text
-3rd/        第三方驱动(matebook himaxd 触摸等)
+3rd/        第三方驱动(matebook himaxd 触摸、rtc 墙钟、powerd 电池等)
 docs/       板级调试文档(wifi/bt/typec/npu/spi/usb-pcie 等)
 efi/        UEFI loader(main.c)+ 载荷打包;
             产物 BOOTAA64.EFI / kernel.bin / initramfs.img,
