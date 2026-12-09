@@ -3,6 +3,8 @@
 @/bin/ipcserv /drivers/8gen3/pcied         /dev/pcie0
 # Minimal power daemon: root-gated PSCI shutdown/reboot on /dev/power0.
 @/bin/ipcserv /drivers/8gen3/powerd        /dev/power0
+# gaokun3 (MateBook E Go): battery from the Huawei EC; swap it for the line above.
+#@/bin/ipcserv /drivers/matebook/powerd    /dev/power0
 # adspas must finish PAS_BOOT before soundd's feeder starts (concurrent
 # GLINK handshake + 1ms door polling wedges the box; see xwin/init.rd).
 @/bin/adspas
