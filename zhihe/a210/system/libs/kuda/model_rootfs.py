@@ -14,7 +14,7 @@ MAX_IMAGE = 896 * MIB
 def main():
     root, model, output = map(Path, sys.argv[1:4])
     mke2fs = shlex.split(sys.argv[4])
-    files = ("bin/toqr-bench", "etc/toqr/llama-torq-tile.toqr")
+    files = ("bin/a210-rvv-bench", "etc/toqr/llama-torq-tile.toqr")
     if any(not (root / name).is_file() for name in files):
         raise SystemExit("Build the TORQ-Tile rootfs first")
     size = model.stat().st_size

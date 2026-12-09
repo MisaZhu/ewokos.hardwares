@@ -32,7 +32,8 @@ libgcc = os.environ.get("LIBGCC") or subprocess.check_output(
     base_cc + ["-march=rv64gc", "-mabi=lp64d", "-print-libgcc-file-name"], text=True).strip()
 inc = [sdk / "include", here, here.parents[2] / "include", kuda / "include", kuda / "src",
        kuda / "ops", llm / "include"]
-flags = ["-O2", "-mabi=lp64d", "-fPIC", "-ffreestanding", "-fno-math-errno",
+# User program entry does not set gp. Keep symbol accesses PC-relative.
+flags = ["-O2", "-mabi=lp64d", "-mno-relax", "-fPIC", "-ffreestanding", "-fno-math-errno",
          "-ffunction-sections", "-fdata-sections", "-D__ewokos__=1"]
 def obj(name, source, extra=(), vector=False):
     target = out / (name + ".o")
@@ -42,7 +43,7 @@ def obj(name, source, extra=(), vector=False):
     return target
 
 def link(name, objects):
-    run([*linker, "--gc-sections", "-Ttext=100", *objects, "-L" + str(sdk / "lib"),
+    run([*linker, "--no-relax", "--gc-sections", "-Ttext=100", *objects, "-L" + str(sdk / "lib"),
          "--start-group", "-lewoksys", "-lc", "-lgloss", "--end-group", *shlex.split(libgcc),
          "-o", stage / "bin" / name])
 
@@ -67,7 +68,7 @@ common.append(obj("tile_attention_rvv", here / "tile_attention_rvv.c", tile_flag
 for name in ("api", "mem", "module", "stream", "launch", "occupancy", "bsp_default"):
     common.append(obj(name, kuda / "src" / (name + ".c")))
 # Retain allocation, memory copies, streams and events from KUDA's host
-# backend. Its operator registry is empty and TOQR installs its own launch.
+# backend. Its operator registry is empty and TORQ installs its own launch.
 common.append(obj("host_services", kuda / "src/backend_sim.c",
                   ["-Dkuda_backend_sim=toqr_host_services"]))
 common.extend(obj(n, here / (n + ".c")) for n in ("backend", "probe"))
@@ -85,7 +86,8 @@ math_flags = ["-I" + str(math / "include"), "-I" + str(math / "src")]
 math_objs = [obj(n, math / "src" / (n + ".c"), math_flags) for n in math_names]
 link("toqr-check", common + math_objs + [obj("check", here / "check.c")])
 bench = [obj(n, here / (n + ".c")) for n in ("bench", "check_quant_gemv")]
-link("toqr-bench", common + engine + math_objs + bench)
+link("a210-rvv-bench", common + engine + math_objs + bench)
+(stage / "bin/toqr-bench").unlink(missing_ok=True)
 for obsolete in ("llama-rvv.toqr", "llama-scalar.toqr", "llama-shl-rvv.toqr"):
     (etc / obsolete).unlink(missing_ok=True)
 for manifest in ("ops.toqr", "llama-torq-tile.toqr"):

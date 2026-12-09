@@ -103,7 +103,7 @@ int main(int argc, char **argv)
     if (argc == 2 && !strcmp(argv[1], "--check"))
         return toqr_check_quant_gemv() || check_fixture();
     if ((argc != 3 && argc != 4) || (strcmp(argv[2], "torq-tile") && strcmp(argv[2], "rvv"))) {
-        puts("usage: toqr-bench model.gguf torq-tile [2-96 tokens]");
+        puts("usage: a210-rvv-bench model.gguf torq-tile [2-96 tokens]");
         return 1;
     }
     enum { max_tokens = 96 };

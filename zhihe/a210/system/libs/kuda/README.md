@@ -3,11 +3,11 @@
 [**TORQ-Tile**](https://github.com/XUANTIE-RV/torq-tile) is XuanTie's
 Apache-2.0 microkernel library for RISC-V. On A210, the same libllm and
 KUDA interfaces used by other EwokOS targets can run quantized Llama on
-the XuanTie CPU's RVV 1.0 vector unit. TOQR binds the module's operator
+the XuanTie CPU's RVV 1.0 vector unit. TORQ binds the module's operator
 name and parameter signature to an RVV implementation.
 
 ```text
-libllm → kuLaunchKernel → TOQR → TORQ-Tile and RVV operators → A210 CPU
+libllm → kuLaunchKernel → TORQ → TORQ-Tile and RVV operators → A210 CPU
 ```
 
 | Llama operators | Implementation |
@@ -19,7 +19,7 @@ libllm → kuLaunchKernel → TOQR → TORQ-Tile and RVV operators → A210 CPU
 
 The build compiles the needed TORQ-Tile sources at the pinned revision
 below. The original GGUF weights stay compressed in memory. For GEMV,
-TOQR converts a tile at a time to TORQ-Tile's layout and dynamically
+TORQ converts a tile at a time to TORQ-Tile's layout and dynamically
 quantizes activations to INT8 per 256 values. It accumulates the output
 in FP32. Prefill calls GEMV for each input vector. The Llama module
 has no portable C dispatch fallback. The executables report no compute
@@ -39,7 +39,9 @@ make -C hardwares/zhihe/a210/kernel ROOTFS="$PWD/system/build_riscv/a210/rootfs.
 ```
 
 The build uses the TORQ-Tile revision pinned at `third_party/torq-tile`.
-Set `TOQR_TILE_DIR` to use a different local source directory.
+Set `TOQR_TILE_DIR` to use a different local source directory. The two
+user programs disable RISC-V relaxation to keep symbol access independent
+of the global pointer at program entry.
 
 The image is `hardwares/zhihe/a210/kernel/a210-ewokos.img`. Boot it from
 RAM with the DTB and UART4 settings already used on the board. At the
@@ -47,7 +49,7 @@ serial login prompt enter `guest`, then run the following commands.
 
 ```sh
 /bin/toqr-check
-/bin/toqr-bench --check
+/bin/a210-rvv-bench --check
 ```
 
 The first command checks 259 TORQ-Tile vector adds, including the tail
@@ -113,8 +115,8 @@ The default run generates 96 tokens with EOS ignored, greedy sampling,
 a 512-token context and the article's English sky prompt.
 
 ```sh
-/bin/toqr-bench /models/model.gguf torq-tile 2
-/bin/toqr-bench /models/model.gguf torq-tile
+/bin/a210-rvv-bench /models/model.gguf torq-tile 2
+/bin/a210-rvv-bench /models/model.gguf torq-tile
 ```
 
 Save the `TOQR_IDS` and `TOQR_BENCH` lines. The latter reports separate

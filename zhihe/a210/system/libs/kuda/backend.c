@@ -437,7 +437,7 @@ const struct kuda_backend *kuda_backend_bsp(void)
 {
     static struct kuda_backend ops;
     ops = *toqr_host_services();
-    ops.name = "toqr";
+    ops.name = "TORQ";
     ops.probe = toqr_rvv_available;
     ops.device_name = device_name;
     ops.device_total_mem = total_memory;

@@ -81,7 +81,8 @@ stage: uartd
 	@cp -Rp etc/. $(TARGET_DIR)/etc/
 	@mkdir -p $(TARGET_DIR)/dev $(TARGET_DIR)/tmp
 ifeq ($(strip $(TOQR_TILE_DIR)),)
-	@rm -f "$(TARGET_DIR)/bin/toqr-check" "$(TARGET_DIR)/bin/toqr-bench" \
+	@rm -f "$(TARGET_DIR)/bin/toqr-check" "$(TARGET_DIR)/bin/a210-rvv-bench" \
+	    "$(TARGET_DIR)/bin/toqr-bench" \
 	    "$(TARGET_DIR)/etc/toqr/ops.toqr" "$(TARGET_DIR)/etc/toqr/llama-torq-tile.toqr" \
 	    "$(TARGET_DIR)/etc/toqr/tiny-llama.gguf"
 endif
