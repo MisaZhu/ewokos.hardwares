@@ -47,14 +47,15 @@ def link(name, objects):
          "-o", stage / "bin" / name])
 
 # Compile the upstream SHL dispatcher and arithmetic unchanged with a private,
-# bounded adapter. Other KUDA functions and model operators use ordinary RV64GC.
+# bounded adapter. Only the native TOQR operators require RVV.
 shl_add = shl / "source/thead_rvv/fp32/add.c"
 unit = out / "shl-add.c"
 unit.write_text("".join('#include "' + str(p) + '"\n' for p in
                         (here / "shl-compat/size.c", shl_add, here / "shl_add.c")))
 shl_flags = ["-DSHL_BUILD_RTOS", "-D__fp16=_Float16", "-include", here / "intrinsic_names.h",
              "-I" + str(here / "shl-compat"), "-I" + str(shl / "include/csinn")]
-common = [obj("shl", unit, shl_flags, vector=True)]
+common = [obj("shl", unit, shl_flags, vector=True),
+          obj("quant_gemv_rvv", here / "quant_gemv_rvv.c", ["-DKUDA_SIM"], vector=True)]
 for name in ("api", "mem", "module", "stream", "launch", "occupancy", "bsp_default", "backend_sim"):
     common.append(obj(name, kuda / "src" / (name + ".c")))
 common.extend(obj(n, here / (n + ".c")) for n in ("backend", "probe"))
@@ -73,7 +74,8 @@ math_names = ("e_exp", "e_expf", "e_pow", "e_powf", "s_copysign", "s_copysignf",
               "k_rem_pio2", "k_cos", "k_cosf", "k_sin", "k_sinf")
 math_flags = ["-I" + str(math / "include"), "-I" + str(math / "src")]
 math_objs = [obj(n, math / "src" / (n + ".c"), math_flags) for n in math_names]
-link("toqr-bench", common + ops + engine + math_objs + [obj("bench", here / "bench.c")])
+bench = [obj(n, here / (n + ".c")) for n in ("bench", "check_quant_gemv")]
+link("toqr-bench", common + ops + engine + math_objs + bench)
 for manifest in here.glob("*.toqr"):
     shutil.copy(manifest, etc)
 

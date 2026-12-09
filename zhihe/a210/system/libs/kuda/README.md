@@ -1,10 +1,12 @@
 # A210 KUDA CPU backend
 
-TOQR binds a versioned module to native operators. Its first vector route
-accepts contiguous FP32 `vec_add(a, b, out, n)` and invokes SHL's RVV add.
-The Llama module uses KUDA's portable C kernels for the remaining operations,
-including the Q4_K and Q6_K matrix-vector products. The two benchmark modules
-differ only in how they execute the residual additions.
+TOQR binds a versioned module to native operators. The `llama-rvv.toqr`
+module uses SHL's RVV add for FP32 residual additions and supplies native
+RVV implementations of `q4k_gemv` and `q6k_gemv`. Both GEMV kernels read
+the original GGUF blocks, unpack the quantized values and accumulate the
+FP32 dot products in vector registers. They use RVV 1.0 and decode FP16
+scales through the shared KUDA helper. Prefill uses a GEMV per input vector.
+Other operators use the portable C kernels in both modes.
 
 ## Build the board image
 
@@ -30,14 +32,17 @@ serial login prompt enter `guest`, then run the following commands.
 ```
 
 The first checks 259 sums, the vector tail, changed input values and buffer
-bounds. The second runs the upstream synthetic two-layer quantized Llama
-through both routes and checks all 256 logits at three positions against the
-double-precision reference (absolute tolerance 0.002) and against each other
-(exact). The scalar counter must stay zero and the vector counter must advance.
-Expected final lines:
+bounds. The second checks Q4_K and Q6_K GEMV against scalar KUDA and a
+double-precision dot product over GGUF-dequantized values, including odd
+row counts, unaligned weight addresses and short buffers. It then runs the
+two-layer quantized Llama at three positions, comparing all 256 logits per
+position against the double-precision reference and between modes with an
+absolute tolerance of 0.002. The scalar dispatch counters stay at zero.
+The RVV mode must issue SHL add and both quantized GEMV launches.
 
 ```text
 TOQR_SHL_RVV_OK vec_add count=259 launches=2
+TOQR_QUANT_GEMV_OK formats=2 cases=4 rows=17
 TOQR_LLAMA_FIXTURE_OK positions=3 vocab=256
 ```
 
@@ -100,7 +105,10 @@ sampling and a 512-token context.
 ```
 
 Save the serial log, including the `TOQR_IDS` and `TOQR_BENCH` lines.
-Match token IDs across both arms and require SHL calls in the RVV run.
+Compare the token IDs across both arms. On this GGUF, the RVV run should
+report nonzero `shl_launches`, `q4k_rvv_launches` and `q6k_rvv_launches`,
+and the scalar run should report zeros. Report any token differences with
+the throughput, since vector accumulation changes the rounding order.
 Alternate the order of the arms after a warm-up, record board clock
 settings, and report median prefill and decode tokens/s over five pairs.
 Decode throughput uses timed decode steps because prefill produces the

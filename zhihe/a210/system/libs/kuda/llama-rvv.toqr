@@ -1,0 +1,1 @@
+TOQR/1 llama-libllm-v1 vec_add=shl-rvv q4k_gemv=rvv q6k_gemv=rvv
