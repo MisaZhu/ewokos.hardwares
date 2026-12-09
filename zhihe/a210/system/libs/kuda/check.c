@@ -8,7 +8,7 @@
 #define OK(call) do { \
     CUresult rc_ = (call); \
     if (rc_ != KUDA_SUCCESS) { \
-        printf("TOQR check failed: %s returned %d\n", #call, (int)rc_); \
+        printf("TORQ check failed: %s returned %d\n", #call, (int)rc_); \
         return 1; \
     } \
 } while (0)
@@ -27,7 +27,7 @@ int main(int argc, char **argv)
     OK(kuDeviceGet(&dev, 0));
     OK(kuDeviceGetName(name, sizeof(name), dev));
     if (strcmp(name, TOQR_DEVICE_NAME) != 0) {
-        printf("TOQR hardware path unavailable: %s\n", name);
+        printf("TORQ hardware path unavailable: %s\n", name);
         return 1;
     }
     OK(kuCtxCreate(&ctx, 0, dev));
@@ -51,14 +51,14 @@ int main(int argc, char **argv)
         OK(kuMemcpyDtoH(result, dc, sizeof(result)));
         for (int i = 0; i < n; ++i)
             if (result[i] != a[i] + b[i]) {
-                printf("TOQR output mismatch at %d\n", i);
+                printf("TORQ output mismatch at %d\n", i);
                 return 1;
             }
     }
     n++;
     if (kuLaunchKernel(op, 3, 1, 1, 128, 1, 1, 0, NULL, p, NULL) !=
         KUDA_ERROR_INVALID_VALUE || toqr_launches(TOQR_ADD) - before != 2) {
-        puts("TOQR bounds or dispatch-count check failed");
+        puts("TORQ bounds or dispatch-count check failed");
         return 1;
     }
     OK(kuMemFree(dc));
@@ -66,6 +66,6 @@ int main(int argc, char **argv)
     OK(kuMemFree(da));
     OK(kuModuleUnload(module));
     OK(kuCtxDestroy(ctx));
-    puts("TOQR_TORQ_TILE_OK vec_add count=259 launches=2");
+    puts("TORQ_VEC_ADD_OK vec_add count=259 launches=2");
     return 0;
 }

@@ -9,7 +9,7 @@
 #define CHECK_CALL(call) do { \
     CUresult rc_ = (call); \
     if (rc_ != KUDA_SUCCESS) { \
-        printf("TOQR quant GEMV: %s returned %d\n", #call, (int)rc_); \
+        printf("TORQ quant GEMV: %s returned %d\n", #call, (int)rc_); \
         return 1; \
     } \
 } while (0)
@@ -134,7 +134,7 @@ static int check_case(const struct gemv_case *test, CUmodule rvv_mod)
         /* Bound FP32 accumulation error even near cancellation. */
         const double tolerance = 1e-6 + 5e-5 * magnitude;
         if (!within(rvv[i] - reference, tolerance)) {
-            printf("TOQR %s mismatch row=%d K=%d rvv=%g ref=%g tol=%g\n",
+            printf("TORQ %s mismatch row=%d K=%d rvv=%g ref=%g tol=%g\n",
                    test->kernel_name, i, k, (double)rvv[i],
                    reference, tolerance);
             return 1;
@@ -145,7 +145,7 @@ static int check_case(const struct gemv_case *test, CUmodule rvv_mod)
         launch(rvv_fn, dw + 1, dx, dy, rows, k) != KUDA_ERROR_INVALID_VALUE ||
         launch(rvv_fn, dw, dx + sizeof(*x), dy, rows, k) != KUDA_ERROR_INVALID_VALUE ||
         launch(rvv_fn, dw, dx, dy + sizeof(*rvv), rows, k) != KUDA_ERROR_INVALID_VALUE) {
-        printf("TOQR %s accepted a malformed K or short buffer\n", test->kernel_name);
+        printf("TORQ %s accepted a malformed K or short buffer\n", test->kernel_name);
         return 1;
     }
     CHECK_CALL(kuMemFree(dy));
@@ -167,7 +167,7 @@ static int check_modules(void)
     for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); ++i)
         if (check_case(&cases[i], rvv))
             return 1;
-    puts("TOQR_QUANT_GEMV_OK formats=2 cases=4 rows=17");
+    puts("TORQ_QUANT_GEMV_OK formats=2 cases=4 rows=17");
     return 0;
 }
 

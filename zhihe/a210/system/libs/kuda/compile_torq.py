@@ -84,10 +84,11 @@ math_names = ("e_exp", "e_expf", "e_pow", "e_powf", "s_copysign", "s_copysignf",
               "k_rem_pio2", "k_cos", "k_cosf", "k_sin", "k_sinf")
 math_flags = ["-I" + str(math / "include"), "-I" + str(math / "src")]
 math_objs = [obj(n, math / "src" / (n + ".c"), math_flags) for n in math_names]
-link("toqr-check", common + math_objs + [obj("check", here / "check.c")])
+link("a210-rvv-check", common + math_objs + [obj("check", here / "check.c")])
 bench = [obj(n, here / (n + ".c")) for n in ("bench", "check_quant_gemv")]
 link("a210-rvv-bench", common + engine + math_objs + bench)
-(stage / "bin/toqr-bench").unlink(missing_ok=True)
+for obsolete in ("toqr-check", "toqr-bench"):
+    (stage / "bin" / obsolete).unlink(missing_ok=True)
 for obsolete in ("llama-rvv.toqr", "llama-scalar.toqr", "llama-shl-rvv.toqr"):
     (etc / obsolete).unlink(missing_ok=True)
 for manifest in ("ops.toqr", "llama-torq-tile.toqr"):

@@ -69,7 +69,7 @@ static int check_fixture(void)
                 best = i;
         }
         if (ok && best != 177) {
-            printf("TOQR fixture argmax mismatch position=%d token=%d\n", p, best);
+            printf("TORQ fixture argmax mismatch position=%d token=%d\n", p, best);
             ok = 0;
         }
         for (size_t i = 0; ok && i < sizeof(indices) / sizeof(*indices); ++i) {
@@ -79,7 +79,7 @@ static int check_fixture(void)
                 max_error = error;
             ok = error <= 0.002;
             if (!ok)
-                printf("TOQR logits mismatch position=%d token=%d diff=%g\n",
+                printf("TORQ logits mismatch position=%d token=%d diff=%g\n",
                        p, indices[i], diff);
         }
     }
@@ -90,11 +90,11 @@ static int check_fixture(void)
     for (size_t i = 0; i < sizeof(required) / sizeof(*required); ++i)
         ok = ok && calls.count[required[i]] > 0;
     ok = ok && (calls.count[TOQR_Q4_ROW] || calls.count[TOQR_Q6_ROW]);
-    printf("TOQR fixture tile_launches=%lu q4k=%lu q6k=%lu max_error=%g\n",
+    printf("TORQ fixture tile_launches=%lu q4k=%lu q6k=%lu max_error=%g\n",
            total_calls(calls), calls.count[TOQR_Q4_GEMV], calls.count[TOQR_Q6_GEMV], max_error);
     if (!ok)
         return 1;
-    puts("TOQR_LLAMA_FIXTURE_OK positions=3 vocab=256");
+    puts("TORQ_LLAMA_FIXTURE_OK positions=3 vocab=256");
     return 0;
 }
 
@@ -112,7 +112,7 @@ int main(int argc, char **argv)
         char *end;
         long count = strtol(argv[3], &end, 10);
         if (*end != '\0' || count < 2 || count > max_tokens) {
-            puts("TOQR: token count must be between 2 and 96");
+            puts("TORQ: token count must be between 2 and 96");
             return 1;
         }
         tokens = (int)count;
@@ -133,15 +133,15 @@ int main(int argc, char **argv)
     struct dispatch_counts calls = dispatch_delta(start);
     if (rc || nids != tokens || stats.gen_tokens != tokens || !stats.decode_steps ||
         stats.prefill_ms <= 0 || stats.decode_ms <= 0 || !calls.count[TOQR_ADD]) {
-        printf("TOQR bench incomplete rc=%d tokens=%d tile_launches=%lu q4k=%lu q6k=%lu\n",
+        printf("TORQ bench incomplete rc=%d tokens=%d tile_launches=%lu q4k=%lu q6k=%lu\n",
                rc, nids, total_calls(calls), calls.count[TOQR_Q4_GEMV], calls.count[TOQR_Q6_GEMV]);
         llm_free(engine);
         return 1;
     }
-    printf("TOQR_IDS");
+    printf("TORQ_IDS");
     for (int i = 0; i < nids; ++i)
         printf(" %d", ids[i]);
-    printf("\nTOQR_BENCH arm=torq-tile prompt=%d gen=%d decode_steps=%d "
+    printf("\nTORQ_BENCH arm=torq-tile prompt=%d gen=%d decode_steps=%d "
            "prefill_ms=%.3f decode_ms=%.3f prefill_tps=%.3f decode_tps=%.3f "
            "tile_launches=%lu q4k_rvv_launches=%lu q6k_rvv_launches=%lu\n",
            stats.prompt_tokens, stats.gen_tokens, stats.decode_steps,

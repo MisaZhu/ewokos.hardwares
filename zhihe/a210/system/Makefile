@@ -56,33 +56,38 @@ uartd: basic $(UARTD_OBJS)
 	$(LD_BIN) -Ttext=100 $(UARTD_OBJS) -o $(UARTD) -L$(BUILD_DIR)/lib $(EWOK_LIBC)
 
 TORQ_TILE_SUBMODULE := $(EWOKOS_ROOT_DIR)/third_party/torq-tile
-ifneq ($(wildcard $(TORQ_TILE_SUBMODULE)/src/common/tqt_common.h),)
-TOQR_TILE_DIR ?= $(TORQ_TILE_SUBMODULE)
+ifneq ($(origin TOQR_TILE_DIR),undefined)
+TORQ_TILE_DIR ?= $(TOQR_TILE_DIR)
+else ifneq ($(wildcard $(TORQ_TILE_SUBMODULE)/src/common/tqt_common.h),)
+TORQ_TILE_DIR ?= $(TORQ_TILE_SUBMODULE)
 endif
 
-.PHONY: toqr model-rootfs
-ifneq ($(strip $(TOQR_TILE_DIR)),)
-toqr: basic
-	CC="$(CC)" LD_BIN="$(LD_BIN)" LIBGCC="$(LIBGCC)" python3 libs/kuda/compile_toqr.py \
-		"$(EWOKOS_ROOT_DIR)" "$(BUILD_DIR)" "$(TOQR_TILE_DIR)"
-stage: toqr
+TORQ_MODEL ?= $(TOQR_MODEL)
+
+.PHONY: torq toqr model-rootfs
+toqr: torq
+ifneq ($(strip $(TORQ_TILE_DIR)),)
+torq: basic
+	CC="$(CC)" LD_BIN="$(LD_BIN)" LIBGCC="$(LIBGCC)" python3 libs/kuda/compile_torq.py \
+		"$(EWOKOS_ROOT_DIR)" "$(BUILD_DIR)" "$(TORQ_TILE_DIR)"
+stage: torq
 
 model-rootfs: stage
-	@test -n "$(TOQR_MODEL)" || { echo "set TOQR_MODEL to a local GGUF"; exit 1; }
-	python3 libs/kuda/model_rootfs.py "$(TARGET_DIR)" "$(TOQR_MODEL)" \
-		"$(BUILD_DIR)/toqr-model.ext2" "$(MKE2FS)"
+	@test -n "$(TORQ_MODEL)" || { echo "set TORQ_MODEL to a local GGUF"; exit 1; }
+	python3 libs/kuda/model_rootfs.py "$(TARGET_DIR)" "$(TORQ_MODEL)" \
+		"$(BUILD_DIR)/a210-model.ext2" "$(MKE2FS)"
 else
-toqr model-rootfs:
-	@echo "Initialize third_party/torq-tile with git submodule update --init or set TOQR_TILE_DIR" >&2
+torq model-rootfs:
+	@echo "Initialize third_party/torq-tile with git submodule update --init or set TORQ_TILE_DIR" >&2
 	@exit 1
 endif
 
 stage: uartd
 	@cp -Rp etc/. $(TARGET_DIR)/etc/
 	@mkdir -p $(TARGET_DIR)/dev $(TARGET_DIR)/tmp
-ifeq ($(strip $(TOQR_TILE_DIR)),)
-	@rm -f "$(TARGET_DIR)/bin/toqr-check" "$(TARGET_DIR)/bin/a210-rvv-bench" \
-	    "$(TARGET_DIR)/bin/toqr-bench" \
+ifeq ($(strip $(TORQ_TILE_DIR)),)
+	@rm -f "$(TARGET_DIR)/bin/a210-rvv-check" "$(TARGET_DIR)/bin/a210-rvv-bench" \
+	    "$(TARGET_DIR)/bin/toqr-check" "$(TARGET_DIR)/bin/toqr-bench" \
 	    "$(TARGET_DIR)/etc/toqr/ops.toqr" "$(TARGET_DIR)/etc/toqr/llama-torq-tile.toqr" \
 	    "$(TARGET_DIR)/etc/toqr/tiny-llama.gguf"
 endif

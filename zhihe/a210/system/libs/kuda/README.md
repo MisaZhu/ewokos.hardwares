@@ -39,7 +39,7 @@ make -C hardwares/zhihe/a210/kernel ROOTFS="$PWD/system/build_riscv/a210/rootfs.
 ```
 
 The build uses the TORQ-Tile revision pinned at `third_party/torq-tile`.
-Set `TOQR_TILE_DIR` to use a different local source directory. The two
+Set `TORQ_TILE_DIR` to use a different local source directory. The two
 user programs disable RISC-V relaxation to keep symbol access independent
 of the global pointer at program entry.
 
@@ -48,7 +48,7 @@ RAM with the DTB and UART4 settings already used on the board. At the
 serial login prompt enter `guest`, then run the following commands.
 
 ```sh
-/bin/toqr-check
+/bin/a210-rvv-check
 /bin/a210-rvv-bench --check
 ```
 
@@ -61,9 +61,9 @@ two-layer Llama fixture against an independent INT8-activation
 reference. It also checks the RVV dispatch counts.
 
 ```text
-TOQR_TORQ_TILE_OK vec_add count=259 launches=2
-TOQR_QUANT_GEMV_OK formats=2 cases=4 rows=17
-TOQR_LLAMA_FIXTURE_OK positions=3 vocab=256
+TORQ_VEC_ADD_OK vec_add count=259 launches=2
+TORQ_QUANT_GEMV_OK formats=2 cases=4 rows=17
+TORQ_LLAMA_FIXTURE_OK positions=3 vocab=256
 ```
 
 ## Boot the article-model workload from RAM
@@ -79,11 +79,11 @@ The SDK requires Python 3.8 or later for `model-rootfs`. From the EwokOS root:
 
 ```sh
 make -C hardwares/zhihe/a210/system rootfs model-rootfs \
-    TOQR_MODEL="/absolute/path/Llama-3.2-1B-Instruct-Q4_K_M.gguf"
+    TORQ_MODEL="/absolute/path/Llama-3.2-1B-Instruct-Q4_K_M.gguf"
 make -C hardwares/zhihe/a210/kernel ROOTFS="$PWD/system/build_riscv/a210/rootfs.ext2"
 ```
 
-Put `a210-ewokos.img`, `system/build_riscv/a210/toqr-model.ext2` and the
+Put `a210-ewokos.img`, `system/build_riscv/a210/a210-model.ext2` and the
 board's matching `a210-evb.dtb` in the TFTP directory. Use UART4 to stop at
 U-Boot. Run `bdinfo` first. These addresses assume DDR starts at
 `0x80000000` and the whole region from `0xc7e00000` through the end of
@@ -95,11 +95,11 @@ tftpboot 0x80200000 a210-ewokos.img
 tftpboot 0xc7e00000 a210-evb.dtb
 fdt addr 0xc7e00000
 fdt resize 0x10000
-tftpboot 0xc8000000 toqr-model.ext2
-setenv toqr_rdsize ${filesize}
+tftpboot 0xc8000000 a210-model.ext2
+setenv a210_rdsize ${filesize}
 setenv fdt_high 0xffffffffffffffff
 setenv initrd_high 0xffffffffffffffff
-booti 0x80200000 0xc8000000:${toqr_rdsize} 0xc7e00000
+booti 0x80200000 0xc8000000:${a210_rdsize} 0xc7e00000
 ```
 
 Check that each load finishes successfully. The environment changes above are
@@ -119,7 +119,7 @@ a 512-token context and the article's English sky prompt.
 /bin/a210-rvv-bench /models/model.gguf torq-tile
 ```
 
-Save the `TOQR_IDS` and `TOQR_BENCH` lines. The latter reports separate
+Save the `TORQ_IDS` and `TORQ_BENCH` lines. The latter reports separate
 prefill and decode tokens/s. `tile_launches`, `q4k_rvv_launches` and
 `q6k_rvv_launches` should all be positive for this GGUF. Dynamic INT8
 activation quantization can change logits and generated tokens. Record
