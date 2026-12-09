@@ -1,24 +1,42 @@
-# A210 KUDA CPU backend
+# TORQ-Tile acceleration on A210
 
-TOQR binds a versioned module to native operators. The `llama-rvv.toqr`
-module uses SHL's RVV add for FP32 residual additions and supplies native
-RVV implementations of `q4k_gemv` and `q6k_gemv`. Both GEMV kernels read
-the original GGUF blocks, unpack the quantized values and accumulate the
-FP32 dot products in vector registers. They use RVV 1.0 and decode FP16
-scales through the shared KUDA helper. Prefill uses a GEMV per input vector.
-Other operators use the portable C kernels in both modes.
+[**TORQ-Tile**](https://github.com/XUANTIE-RV/torq-tile) is XuanTie's
+Apache-2.0 microkernel library for RISC-V. On A210, the same libllm and
+KUDA interfaces used by other EwokOS targets can run quantized Llama on
+the XuanTie CPU's RVV 1.0 vector unit. TOQR binds the module's operator
+name and parameter signature to an RVV implementation.
+
+```text
+libllm → kuLaunchKernel → TOQR → TORQ-Tile and RVV operators → A210 CPU
+```
+
+| Llama operators | Implementation |
+| --- | --- |
+| Q4_K and Q6_K projections and logits | TORQ-Tile INT8 × INT4/INT6 RVV microkernels |
+| FP32 matrix-vector products, residual add, multiply and SiLU | TORQ-Tile FP32 RVV microkernels |
+| GQA | RVV dot products and value accumulation, with TORQ-Tile vector exponential for softmax |
+| RMSNorm, RoPE and Q4_K/Q6_K embedding lookup | RVV kernels for libllm's tensor layouts |
+
+The build compiles the needed TORQ-Tile sources at the pinned revision
+below. The original GGUF weights stay compressed in memory. For GEMV,
+TOQR converts a tile at a time to TORQ-Tile's layout and dynamically
+quantizes activations to INT8 per 256 values. It accumulates the output
+in FP32. Prefill calls GEMV for each input vector. The Llama module
+has no portable C dispatch fallback. The executables report no compute
+device if RVV is unavailable.
 
 ## Build the board image
 
 Run from the EwokOS checkout containing the accompanying RV64 context support
 and this hardware revision. Use Python 3, a host C compiler, an RV64 bare-metal
-compiler with RVV 1.0 intrinsics (the `__riscv_` names), binutils and mke2fs.
+compiler with RVV 1.0 intrinsics (the `__riscv_` names), its C++17 frontend,
+binutils and mke2fs. TORQ-Tile builds freestanding without the C++ runtime.
 
 ```sh
 git submodule update --init projects hardwares
-git clone https://github.com/XUANTIE-RV/csi-nn2.git ../csi-nn2
-git -C ../csi-nn2 checkout a3ffe0a7b359c82f272300fbdb5fa384bdf45a61
-make -C hardwares/zhihe/a210/system rootfs TOQR_SHL_DIR="$PWD/../csi-nn2"
+git clone https://github.com/XUANTIE-RV/torq-tile.git ../torq-tile
+git -C ../torq-tile checkout e3fccdf5464c91ba0e2a59bc29b6b912247a81f2
+make -C hardwares/zhihe/a210/system rootfs TOQR_TILE_DIR="$PWD/../torq-tile"
 make -C hardwares/zhihe/a210/kernel ROOTFS="$PWD/system/build_riscv/a210/rootfs.ext2"
 ```
 
@@ -31,17 +49,16 @@ serial login prompt enter `guest`, then run the following commands.
 /bin/toqr-bench --check
 ```
 
-The first checks 259 sums, the vector tail, changed input values and buffer
-bounds. The second checks Q4_K and Q6_K GEMV against scalar KUDA and a
-double-precision dot product over GGUF-dequantized values, including odd
-row counts, unaligned weight addresses and short buffers. It then runs the
-two-layer quantized Llama at three positions, comparing all 256 logits per
-position against the double-precision reference and between modes with an
-absolute tolerance of 0.002. The scalar dispatch counters stay at zero.
-The RVV mode must issue SHL add and both quantized GEMV launches.
+The first command checks 259 TORQ-Tile vector adds, including the tail
+and rejection of a short buffer. The second checks both GEMV formats
+against GGUF dequantization and an independent double-precision dot
+product using independently reconstructed INT8 activations. It then
+checks sampled logits and the top token at three positions of a
+two-layer Llama fixture against an independent INT8-activation
+reference. It also checks the RVV dispatch counts.
 
 ```text
-TOQR_SHL_RVV_OK vec_add count=259 launches=2
+TOQR_TORQ_TILE_OK vec_add count=259 launches=2
 TOQR_QUANT_GEMV_OK formats=2 cases=4 rows=17
 TOQR_LLAMA_FIXTURE_OK positions=3 vocab=256
 ```
@@ -59,7 +76,7 @@ The SDK requires Python 3.8 or later for `model-rootfs`. From the EwokOS root:
 
 ```sh
 make -C hardwares/zhihe/a210/system rootfs model-rootfs \
-    TOQR_SHL_DIR="$PWD/../csi-nn2" \
+    TOQR_TILE_DIR="$PWD/../torq-tile" \
     TOQR_MODEL="/absolute/path/Llama-3.2-1B-Instruct-Q4_K_M.gguf"
 make -C hardwares/zhihe/a210/kernel ROOTFS="$PWD/system/build_riscv/a210/rootfs.ext2"
 ```
@@ -89,28 +106,23 @@ reserved-memory ranges in the DTB. It keeps the firmware, DTB and ramdisk
 out of the allocator. Look for `a210: model bootfs` followed by the
 `guest` login.
 
-## Compare the two model runs
+## Measure Llama-3.2-1B on A210
 
-Begin with two generated tokens to check the model load, prompt processing,
-and decoding. The default generated-token count for the article workload
-is 96, with EOS ignored, using the same English sky prompt, greedy
-sampling and a 512-token context.
+Begin with two generated tokens to check model load, prefill and decode.
+The default run generates 96 tokens with EOS ignored, greedy sampling,
+a 512-token context and the article's English sky prompt.
 
 ```sh
-/bin/toqr-bench /models/model.gguf scalar 2
-/bin/toqr-bench /models/model.gguf rvv 2
-
-/bin/toqr-bench /models/model.gguf scalar
-/bin/toqr-bench /models/model.gguf rvv
+/bin/toqr-bench /models/model.gguf torq-tile 2
+/bin/toqr-bench /models/model.gguf torq-tile
 ```
 
-Save the serial log, including the `TOQR_IDS` and `TOQR_BENCH` lines.
-Compare the token IDs across both arms. On this GGUF, the RVV run should
-report nonzero `shl_launches`, `q4k_rvv_launches` and `q6k_rvv_launches`,
-and the scalar run should report zeros. Report any token differences with
-the throughput, since vector accumulation changes the rounding order.
-Alternate the order of the arms after a warm-up, record board clock
-settings, and report median prefill and decode tokens/s over five pairs.
-Decode throughput uses timed decode steps because prefill produces the
-first generated token. Compare any Orin results as a separate hardware
-and software configuration.
+Save the `TOQR_IDS` and `TOQR_BENCH` lines. The latter reports separate
+prefill and decode tokens/s. `tile_launches`, `q4k_rvv_launches` and
+`q6k_rvv_launches` should all be positive for this GGUF. Dynamic INT8
+activation quantization can change logits and generated tokens. Record
+the tokens alongside throughput, and record the board clocks and
+toolchain version. For a timing comparison, use the same GGUF, prompt
+and token count. After warm-up, take the median over five runs. Decode
+throughput uses timed decode steps since prefill produces the first
+generated token.

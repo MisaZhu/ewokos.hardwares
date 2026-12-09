@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "internal.h"
 #include "toqr.h"
-#include <kuda_sim.h>
+#include "tile_attention_rvv.h"
+#include "llama_ops_rvv.h"
 #include <ewoksys/sys.h>
 #include <ewoksys/syscall.h>
 #include <stdint.h>
@@ -19,8 +20,10 @@ struct span {
 };
 
 static struct span *spans;
-static unsigned long shl_launches;
-static unsigned long quant_launches[TOQR_Q6_K + 1];
+static unsigned long launches[TOQR_OP_COUNT];
+
+/* Use KUDA's synchronous host services without its compute dispatch. */
+const struct kuda_backend *toqr_host_services(void);
 static const char module_image[] = TOQR_MODULE_IMAGE;
 
 static CUresult memory_info(CUcontext ctx, size_t *available, size_t *total)
@@ -46,7 +49,7 @@ static CUresult alloc_span(CUcontext ctx, CUdeviceptr *address, size_t bytes)
     struct span *span = malloc(sizeof(*span));
     if (!span)
         return KUDA_ERROR_OUT_OF_MEMORY;
-    CUresult r = kuda_backend_sim()->mem_alloc(ctx, address, bytes);
+    CUresult r = toqr_host_services()->mem_alloc(ctx, address, bytes);
     if (r != KUDA_SUCCESS) {
         free(span);
         return r;
@@ -61,7 +64,7 @@ static CUresult free_span(CUcontext ctx, CUdeviceptr address)
     for (struct span **p = &spans; *p; p = &(*p)->next) {
         struct span *s = *p;
         if (s->owner == ctx && s->base == address) {
-            CUresult r = kuda_backend_sim()->mem_free(ctx, address);
+            CUresult r = toqr_host_services()->mem_free(ctx, address);
             if (r == KUDA_SUCCESS) {
                 *p = s->next;
                 free(s);
@@ -83,7 +86,7 @@ static CUresult destroy_ctx(CUcontext ctx)
             p = &s->next;
         }
     }
-    return kuda_backend_sim()->ctx_destroy(ctx);
+    return toqr_host_services()->ctx_destroy(ctx);
 }
 
 static int contains(CUcontext ctx, CUdeviceptr address, size_t bytes, size_t alignment)
@@ -101,73 +104,60 @@ static int contains(CUcontext ctx, CUdeviceptr address, size_t bytes, size_t ali
 static CUresult device_name(CUdevice dev, char *dest, int len)
 {
     (void)dev;
-    strncpy(dest, "TOQR / SHL RVV", (size_t)len - 1);
+    strncpy(dest, TOQR_DEVICE_NAME, (size_t)len - 1);
     dest[len - 1] = 0;
     return KUDA_SUCCESS;
 }
 
-/* The module exposes the operators used by this Llama engine. Other
- * operators continue to use the scalar KUDA implementations. */
-static const char *const llama_ops[] = {
-    "vec_add", "rmsnorm", "gemv", "silu", "vec_mul", "rope_scaled",
-    "rope_neox", "rope_neox_scaled", "attention_decode_gqa",
-    "q4k_gemv", "q6k_gemv", "q4k_row", "q6k_row"
+struct operator_abi {
+    const char *name;
+    unsigned nparams;
+    unsigned short widths[10];
 };
-static const unsigned short add_sizes[] = {8, 8, 8, 4};
-static const unsigned short gemv_sizes[] = {8, 8, 8, 4, 4};
-enum { TOQR_SHL = 1, TOQR_SCALAR = 2, TOQR_RVV = 3 };
 
-static void describe(struct kuda_kernel_info *k, const char *name,
-                     unsigned n, const unsigned short *sizes)
+static const struct operator_abi operators[TOQR_OP_COUNT] = {
+    [TOQR_ADD]        = {"vec_add",              4, {8, 8, 8, 4}},
+    [TOQR_MUL]        = {"vec_mul",              4, {8, 8, 8, 4}},
+    [TOQR_SILU]       = {"silu",                 2, {8, 4}},
+    [TOQR_RMS]        = {"rmsnorm",              6, {8, 8, 8, 4, 4, 4}},
+    [TOQR_FP32_GEMV]  = {"gemv",                 6, {8, 8, 8, 8, 4, 4}},
+    [TOQR_Q4_GEMV]    = {"q4k_gemv",             5, {8, 8, 8, 4, 4}},
+    [TOQR_Q6_GEMV]    = {"q6k_gemv",             5, {8, 8, 8, 4, 4}},
+    [TOQR_Q4_ROW]     = {"q4k_row",              4, {8, 8, 4, 4}},
+    [TOQR_Q6_ROW]     = {"q6k_row",              4, {8, 8, 4, 4}},
+    [TOQR_ROPE]       = {"rope_scaled",          7, {8, 4, 4, 4, 4, 4, 8}},
+    [TOQR_NEOX]       = {"rope_neox",            6, {8, 4, 4, 4, 4, 4}},
+    [TOQR_NEOX_SCALE] = {"rope_neox_scaled",     7, {8, 4, 4, 4, 4, 4, 8}},
+    [TOQR_GQA]        = {"attention_decode_gqa", 10, {8, 8, 8, 8, 4, 4, 4, 4, 4, 4}},
+};
+
+static void describe(struct kuda_kernel_info *kernel, const struct operator_abi *op)
 {
-    strcpy(k->name, name);
-    k->nparams = n;
+    strcpy(kernel->name, op->name);
+    kernel->nparams = op->nparams;
     unsigned off = 0;
-    for (unsigned i = 0; i < n; ++i) {
-        unsigned width = sizes[i];
+    for (unsigned i = 0; i < op->nparams; ++i) {
+        unsigned width = op->widths[i];
         off = (off + width - 1) & ~(width - 1);
-        k->params[i] = (struct kuda_param){i, off, width};
+        kernel->params[i] = (struct kuda_param){i, off, width};
         off += width;
     }
-    k->param_total = (off + 3) & ~3u;
+    kernel->param_total = (off + 3) & ~3u;
 }
 
 static CUresult load_image(CUmodule mod, const void *image, size_t length)
 {
-    if (length == sizeof(module_image) - 1 &&
-        memcmp(image, module_image, length) == 0) {
-        describe(&mod->kernels[0], "vec_add", 4, add_sizes);
-        mod->nkernels = 1;
-        mod->arch = TOQR_SHL;
-        return KUDA_SUCCESS;
-    }
-    const char *shl = TOQR_LLAMA_SHL, *scalar = TOQR_LLAMA_SCALAR, *rvv = TOQR_LLAMA_RVV;
-    if (length == strlen(rvv) && !memcmp(image, rvv, length))
-        mod->arch = TOQR_RVV;
-    else if (length == strlen(shl) && !memcmp(image, shl, length))
-        mod->arch = TOQR_SHL;
-    else if (length == strlen(scalar) && !memcmp(image, scalar, length))
-        mod->arch = TOQR_SCALAR;
+    size_t count;
+    if (length == sizeof(module_image) - 1 && !memcmp(image, module_image, length))
+        count = 1;
+    else if (length == sizeof(TOQR_LLAMA_TILE) - 1 && !memcmp(image, TOQR_LLAMA_TILE, length))
+        count = TOQR_OP_COUNT;
     else
         return KUDA_ERROR_INVALID_IMAGE;
-    const struct kuda_sim_module *registry = &kuda_sim_module_ops;
-    for (unsigned i = 0; i < sizeof(llama_ops) / sizeof(*llama_ops); ++i) {
-        unsigned j = 0;
-        while (j < registry->nkernels && strcmp(llama_ops[i], registry->kernels[j].name))
-            ++j;
-        if (j == registry->nkernels)
-            return KUDA_ERROR_NOT_SUPPORTED;
-        const struct kuda_sim_kernel *op = &registry->kernels[j];
-        if (i == 0 && (op->nparams != 4 || memcmp(op->param_size, add_sizes, sizeof(add_sizes))))
-            return KUDA_ERROR_INVALID_IMAGE;
-        if (mod->arch == TOQR_RVV &&
-            (!strcmp(op->name, "q4k_gemv") || !strcmp(op->name, "q6k_gemv")) &&
-            (op->nparams != 5 || memcmp(op->param_size, gemv_sizes, sizeof(gemv_sizes))))
-            return KUDA_ERROR_INVALID_IMAGE;
-        describe(&mod->kernels[i], op->name, op->nparams, op->param_size);
-        ++mod->nkernels;
-    }
-    mod->be_priv = (void *)registry;
+
+    for (size_t i = 0; i < count; ++i)
+        describe(&mod->kernels[i], &operators[i]);
+    mod->nkernels = count;
     return KUDA_SUCCESS;
 }
 
@@ -177,40 +167,25 @@ static CUresult refuse_sim_module(CUmodule mod)
     return KUDA_ERROR_NOT_SUPPORTED;
 }
 
-static int is_1d(const struct kuda_launch_cfg *cfg)
+static int32_t read_int(const uint8_t *args, size_t offset)
 {
-    return !cfg->smem && cfg->block[1] == 1 && cfg->block[2] == 1 &&
-           cfg->grid[1] == 1 && cfg->grid[2] == 1;
+    int32_t value;
+    memcpy(&value, args + offset, sizeof(value));
+    return value;
 }
 
-static CUresult launch_add(CUcontext ctx, const struct kuda_launch_cfg *cfg)
+static float read_float(const uint8_t *args, size_t offset)
 {
-    if (cfg->params_size != 28 || !is_1d(cfg))
-        return KUDA_ERROR_NOT_SUPPORTED;
-    const uint8_t *args = cfg->params;
-    CUdeviceptr a, b, c;
-    int32_t n;
-    memcpy(&a, args, 8);
-    memcpy(&b, args + 8, 8);
-    memcpy(&c, args + 16, 8);
-    memcpy(&n, args + 24, 4);
-    if (n < 0)
-        return KUDA_ERROR_INVALID_VALUE;
-    if (n == 0)
-        return KUDA_SUCCESS;
-    size_t bytes = (size_t)n * sizeof(float);
-    if (!contains(ctx, a, bytes, _Alignof(float)) ||
-        !contains(ctx, b, bytes, _Alignof(float)) ||
-        !contains(ctx, c, bytes, _Alignof(float)))
-        return KUDA_ERROR_INVALID_VALUE;
-    uint64_t threads = (uint64_t)cfg->grid[0] * cfg->block[0];
-    if (threads < (unsigned)n)
-        n = (int)threads;
-    if (!toqr_shl_add((const float *)(uintptr_t)a, (const float *)(uintptr_t)b,
-                      (float *)(uintptr_t)c, n))
-        return KUDA_ERROR_LAUNCH_FAILED;
-    ++shl_launches;
-    return KUDA_SUCCESS;
+    float value;
+    memcpy(&value, args + offset, sizeof(value));
+    return value;
+}
+
+static CUdeviceptr read_ptr(const uint8_t *args, size_t offset)
+{
+    CUdeviceptr value;
+    memcpy(&value, args + offset, sizeof(value));
+    return value;
 }
 
 static int overlaps(CUdeviceptr a, size_t a_bytes, CUdeviceptr b, size_t b_bytes)
@@ -218,78 +193,250 @@ static int overlaps(CUdeviceptr a, size_t a_bytes, CUdeviceptr b, size_t b_bytes
     return a <= b ? b - a < a_bytes : a - b < b_bytes;
 }
 
-static CUresult launch_gemv(CUcontext ctx, const struct kuda_launch_cfg *cfg,
-                           enum toqr_quant_format format)
+static int float_span(CUcontext ctx, CUdeviceptr addr, size_t count)
 {
-    /* The portable GPU twin always grid-strides over all rows with a
-     * positive number of warps. A native launch executes that same work. */
-    const unsigned warp_size = 32;
-    if (cfg->params_size != 32 || !is_1d(cfg) || cfg->block[0] % warp_size)
-        return KUDA_ERROR_NOT_SUPPORTED;
+    return count <= SIZE_MAX / sizeof(float) &&
+           contains(ctx, addr, count * sizeof(float), _Alignof(float));
+}
 
-    const uint8_t *args = cfg->params;
-    CUdeviceptr w, x, y;
-    int32_t rows, cols;
-    memcpy(&w, args, 8);
-    memcpy(&x, args + 8, 8);
-    memcpy(&y, args + 16, 8);
-    memcpy(&rows, args + 24, 4);
-    memcpy(&cols, args + 28, 4);
-    if (rows < 0 || cols <= 0 || cols % TOQR_K_BLOCK)
+static const float *input(CUdeviceptr address)
+{
+    return (const float *)(uintptr_t)address;
+}
+
+static float *output(CUdeviceptr address)
+{
+    return (float *)(uintptr_t)address;
+}
+
+static CUresult launch_elementwise(CUcontext ctx, enum toqr_op op,
+                                   const uint8_t *args, uint64_t threads)
+{
+    CUdeviceptr a = read_ptr(args, 0);
+    int n = read_int(args, op == TOQR_SILU ? 8 : 24);
+    if (n < 0)
         return KUDA_ERROR_INVALID_VALUE;
-    if (rows == 0)
+    if (!n)
         return KUDA_SUCCESS;
+    /* Validate all declared elements, including when the grid is shorter. */
+    if (!float_span(ctx, a, n))
+        return KUDA_ERROR_INVALID_VALUE;
+    size_t count = threads < (uint64_t)n ? threads : (uint64_t)n;
+    if (op == TOQR_SILU) {
+        toqr_rvv_silu(output(a), count);
+        return KUDA_SUCCESS;
+    }
 
-    const size_t block_bytes = format == TOQR_Q4_K ? TOQR_Q4_K_BYTES : TOQR_Q6_K_BYTES;
-    const size_t row_bytes = (size_t)(cols / TOQR_K_BLOCK) * block_bytes;
-    /* rows and cols are int32_t and the BSP is RV64. These spans fit size_t. */
-    const size_t w_bytes = (size_t)rows * row_bytes;
-    const size_t x_bytes = (size_t)cols * sizeof(float);
-    const size_t y_bytes = (size_t)rows * sizeof(float);
-    if (!contains(ctx, w, w_bytes, 1) ||
-        !contains(ctx, x, x_bytes, _Alignof(float)) ||
-        !contains(ctx, y, y_bytes, _Alignof(float)) ||
+    CUdeviceptr b = read_ptr(args, 8), c = read_ptr(args, 16);
+    size_t bytes = (size_t)n * sizeof(float);
+    if (!float_span(ctx, b, n) || !float_span(ctx, c, n) ||
+        (a != c && overlaps(a, bytes, c, bytes)) ||
+        (b != c && overlaps(b, bytes, c, bytes)))
+        return KUDA_ERROR_INVALID_VALUE;
+    if (op == TOQR_ADD)
+        toqr_rvv_vec_add(input(a), input(b), output(c), count);
+    else
+        toqr_rvv_vec_mul(input(a), input(b), output(c), count);
+    return KUDA_SUCCESS;
+}
+
+static CUresult launch_rms(CUcontext ctx, const uint8_t *args, uint64_t threads)
+{
+    CUdeviceptr x = read_ptr(args, 0), gamma = read_ptr(args, 8), y = read_ptr(args, 16);
+    int rows = read_int(args, 24), cols = read_int(args, 28);
+    float eps = read_float(args, 32);
+    if (rows <= 0 || cols <= 0 || !(eps >= 0.0f))
+        return KUDA_ERROR_INVALID_VALUE;
+    size_t elements = (size_t)rows * cols;
+    size_t bytes = elements * sizeof(float);
+    if (!float_span(ctx, x, elements) || !float_span(ctx, y, elements) ||
+        !float_span(ctx, gamma, cols) ||
+        (x != y && overlaps(x, bytes, y, bytes)) ||
+        overlaps(y, bytes, gamma, (size_t)cols * sizeof(float)))
+        return KUDA_ERROR_INVALID_VALUE;
+
+    int active_rows = threads < (uint64_t)rows ? (int)threads : rows;
+    toqr_rvv_rmsnorm(input(x), input(gamma), output(y), active_rows, cols, eps);
+    return KUDA_SUCCESS;
+}
+
+static size_t quant_row_bytes(enum toqr_op op, int cols)
+{
+    const size_t bytes = op == TOQR_Q4_GEMV || op == TOQR_Q4_ROW ? TOQR_Q4_K_BYTES : TOQR_Q6_K_BYTES;
+    return (size_t)(cols / TOQR_K_BLOCK) * bytes;
+}
+
+static CUresult launch_gemv(CUcontext ctx, enum toqr_op op, const uint8_t *args)
+{
+    const int fp32 = op == TOQR_FP32_GEMV;
+    CUdeviceptr w = read_ptr(args, 0), x = read_ptr(args, 8);
+    CUdeviceptr y = read_ptr(args, fp32 ? 24 : 16);
+    int rows = read_int(args, fp32 ? 32 : 24), cols = read_int(args, fp32 ? 36 : 28);
+    if (rows < 0 || cols <= 0 || (!fp32 && cols % TOQR_K_BLOCK))
+        return KUDA_ERROR_INVALID_VALUE;
+    if (!rows)
+        return KUDA_SUCCESS;
+    size_t row_bytes = fp32 ? (size_t)cols * sizeof(float) : quant_row_bytes(op, cols);
+    size_t w_bytes = (size_t)rows * row_bytes;
+    size_t x_bytes = (size_t)cols * sizeof(float);
+    size_t y_bytes = (size_t)rows * sizeof(float);
+    if (!contains(ctx, w, w_bytes, fp32 ? _Alignof(float) : 1) ||
+        !float_span(ctx, x, cols) || !float_span(ctx, y, rows) ||
         overlaps(y, y_bytes, w, w_bytes) || overlaps(y, y_bytes, x, x_bytes))
         return KUDA_ERROR_INVALID_VALUE;
 
-    const void *weights = (const void *)(uintptr_t)w;
-    const float *input = (const float *)(uintptr_t)x;
-    float *output = (float *)(uintptr_t)y;
-    if (format == TOQR_Q4_K)
-        toqr_rvv_q4k_gemv(weights, input, output, rows, cols);
-    else
-        toqr_rvv_q6k_gemv(weights, input, output, rows, cols);
-    ++quant_launches[format];
+    if (fp32) {
+        CUdeviceptr bias = read_ptr(args, 16);
+        if (bias && (!float_span(ctx, bias, rows) ||
+                     (bias != y && overlaps(y, y_bytes, bias, y_bytes))))
+            return KUDA_ERROR_INVALID_VALUE;
+        toqr_rvv_gemv(input(w), input(x), input(bias), output(y), rows, cols);
+    } else if (op == TOQR_Q4_GEMV) {
+        toqr_rvv_q4k_gemv((const void *)(uintptr_t)w, input(x), output(y), rows, cols);
+    } else {
+        toqr_rvv_q6k_gemv((const void *)(uintptr_t)w, input(x), output(y), rows, cols);
+    }
     return KUDA_SUCCESS;
+}
+
+static CUresult launch_row(CUcontext ctx, enum toqr_op op,
+                           const uint8_t *args, uint64_t threads)
+{
+    CUdeviceptr w = read_ptr(args, 0), y = read_ptr(args, 8);
+    int row = read_int(args, 16), cols = read_int(args, 20);
+    if (row < 0 || cols <= 0 || cols % TOQR_K_BLOCK)
+        return KUDA_ERROR_INVALID_VALUE;
+    size_t row_bytes = quant_row_bytes(op, cols);
+    size_t end = ((size_t)row + 1) * row_bytes;
+    if (!contains(ctx, w, end, 1) || !float_span(ctx, y, cols) ||
+        overlaps(y, (size_t)cols * sizeof(float), w + end - row_bytes, row_bytes))
+        return KUDA_ERROR_INVALID_VALUE;
+    const uint8_t *packed = (const uint8_t *)(uintptr_t)(w + end - row_bytes);
+    size_t blocks = (size_t)cols / TOQR_K_BLOCK;
+    int active_cols = threads < blocks ? (int)threads * TOQR_K_BLOCK : cols;
+    if (op == TOQR_Q4_ROW)
+        toqr_rvv_q4k_row(packed, output(y), active_cols);
+    else
+        toqr_rvv_q6k_row(packed, output(y), active_cols);
+    return KUDA_SUCCESS;
+}
+
+static CUresult launch_rope(CUcontext ctx, enum toqr_op op,
+                            const uint8_t *args, uint64_t threads)
+{
+    CUdeviceptr x = read_ptr(args, 0);
+    CUdeviceptr freq = op == TOQR_NEOX ? 0 : read_ptr(args, 32);
+    int rows = read_int(args, 8), cols = read_int(args, 12);
+    int heads = read_int(args, 16), pos0 = read_int(args, 20);
+    float base = read_float(args, 24);
+    if (rows <= 0 || cols <= 0 || cols % 2 || heads <= 0 || pos0 < 0 ||
+        (int64_t)pos0 + (rows - 1) / heads > INT32_MAX || !(base > 0.0f) ||
+        (op != TOQR_NEOX && !freq))
+        return KUDA_ERROR_INVALID_VALUE;
+    size_t count = (size_t)rows * cols;
+    if (!float_span(ctx, x, count) ||
+        (freq && (!float_span(ctx, freq, cols / 2) ||
+                  overlaps(x, count * sizeof(float), freq, (size_t)cols / 2 * sizeof(float)))))
+        return KUDA_ERROR_INVALID_VALUE;
+
+    size_t pairs = threads < count / 2 ? threads : count / 2;
+    return toqr_tile_rope(output(x), rows, cols, heads, pos0, base, input(freq),
+                         pairs, op != TOQR_ROPE) ? KUDA_SUCCESS : KUDA_ERROR_OUT_OF_MEMORY;
+}
+
+static CUresult launch_gqa(CUcontext ctx, const uint8_t *args, uint64_t threads)
+{
+    CUdeviceptr q = read_ptr(args, 0), k = read_ptr(args, 8);
+    CUdeviceptr v = read_ptr(args, 16), out = read_ptr(args, 24);
+    int heads = read_int(args, 32), kv_heads = read_int(args, 36);
+    int hd = read_int(args, 40), plen = read_int(args, 44), maxpos = read_int(args, 48);
+    if (heads <= 0 || kv_heads <= 0 || heads % kv_heads || hd <= 0 ||
+        plen <= 0 || plen > maxpos)
+        return KUDA_ERROR_INVALID_VALUE;
+    size_t per_token = (size_t)kv_heads * hd;
+    if ((size_t)plen > SIZE_MAX / per_token)
+        return KUDA_ERROR_INVALID_VALUE;
+    size_t kv = (size_t)plen * per_token, query = (size_t)heads * hd;
+    if (!float_span(ctx, q, query) || !float_span(ctx, out, query) ||
+        !float_span(ctx, k, kv) || !float_span(ctx, v, kv))
+        return KUDA_ERROR_INVALID_VALUE;
+    size_t bytes = query * sizeof(float), kv_bytes = kv * sizeof(float);
+    if (overlaps(out, bytes, q, bytes) || overlaps(out, bytes, k, kv_bytes) ||
+        overlaps(out, bytes, v, kv_bytes))
+        return KUDA_ERROR_INVALID_VALUE;
+
+    int active = threads < (uint64_t)heads ? (int)threads : heads;
+    return toqr_tile_attention_gqa(input(q), input(k), input(v), output(out),
+                                   heads, active, kv_heads, hd, plen, read_float(args, 52))
+        ? KUDA_SUCCESS : KUDA_ERROR_OUT_OF_MEMORY;
 }
 
 static CUresult launch(CUcontext ctx, CUfunction f, const struct kuda_launch_cfg *cfg)
 {
-    if (f->mod->arch != TOQR_SCALAR && f->kernel == &f->mod->kernels[0])
-        return launch_add(ctx, cfg);
-    if (f->mod->arch == TOQR_RVV) {
-        if (!strcmp(f->kernel->name, "q4k_gemv"))
-            return launch_gemv(ctx, cfg, TOQR_Q4_K);
-        if (!strcmp(f->kernel->name, "q6k_gemv"))
-            return launch_gemv(ctx, cfg, TOQR_Q6_K);
+    if (cfg->smem || cfg->block[1] != 1 || cfg->block[2] != 1 ||
+        cfg->grid[1] != 1 || cfg->grid[2] != 1 || cfg->params_size != f->kernel->param_total)
+        return KUDA_ERROR_NOT_SUPPORTED;
+
+    enum toqr_op op = f->kernel - f->mod->kernels;
+    uint64_t threads = (uint64_t)cfg->grid[0] * cfg->block[0];
+    CUresult result;
+    switch (op) {
+    case TOQR_ADD:
+    case TOQR_MUL:
+    case TOQR_SILU:
+        result = launch_elementwise(ctx, op, cfg->params, threads);
+        break;
+    case TOQR_RMS:
+        result = launch_rms(ctx, cfg->params, threads);
+        break;
+    case TOQR_FP32_GEMV:
+    case TOQR_Q4_GEMV:
+    case TOQR_Q6_GEMV:
+        if (cfg->block[0] % 32)
+            return KUDA_ERROR_NOT_SUPPORTED;
+        result = launch_gemv(ctx, op, cfg->params);
+        break;
+    case TOQR_Q4_ROW:
+    case TOQR_Q6_ROW:
+        result = launch_row(ctx, op, cfg->params, threads);
+        break;
+    case TOQR_ROPE:
+    case TOQR_NEOX:
+    case TOQR_NEOX_SCALE:
+        result = launch_rope(ctx, op, cfg->params, threads);
+        break;
+    case TOQR_GQA:
+        result = launch_gqa(ctx, cfg->params, threads);
+        break;
+    default:
+        return KUDA_ERROR_NOT_SUPPORTED;
     }
-    return kuda_backend_sim()->launch(ctx, f, cfg);
+    if (result == KUDA_SUCCESS)
+        ++launches[op];
+    return result;
 }
 
-unsigned long toqr_quant_launches(enum toqr_quant_format format)
+unsigned long toqr_launches(enum toqr_op op)
 {
-    return quant_launches[format];
+    return launches[op];
 }
 
-unsigned long toqr_shl_launches(void)
+static int no_device(void)
 {
-    return shl_launches;
+    return 0;
+}
+
+const struct kuda_backend *kuda_backend_sim(void)
+{
+    /* KUDA's automatic fallback reports no device on this board. */
+    static const struct kuda_backend unavailable = {.probe = no_device};
+    return &unavailable;
 }
 
 const struct kuda_backend *kuda_backend_bsp(void)
 {
     static struct kuda_backend ops;
-    ops = *kuda_backend_sim();
+    ops = *toqr_host_services();
     ops.name = "toqr";
     ops.probe = toqr_rvv_available;
     ops.device_name = device_name;

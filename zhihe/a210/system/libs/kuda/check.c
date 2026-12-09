@@ -26,7 +26,7 @@ int main(int argc, char **argv)
     OK(kuInit(0));
     OK(kuDeviceGet(&dev, 0));
     OK(kuDeviceGetName(name, sizeof(name), dev));
-    if (strcmp(name, "TOQR / SHL RVV") != 0) {
+    if (strcmp(name, TOQR_DEVICE_NAME) != 0) {
         printf("TOQR hardware path unavailable: %s\n", name);
         return 1;
     }
@@ -38,7 +38,7 @@ int main(int argc, char **argv)
     OK(kuMemAlloc(&dc, sizeof(result)));
     int n = count;
     void *p[] = { &da, &db, &dc, &n };
-    unsigned long before = toqr_shl_launches();
+    unsigned long before = toqr_launches(TOQR_ADD);
     for (int round = 0; round < 2; ++round) {
         for (int i = 0; i < n; ++i) {
             a[i] = (float)(i - 81 + round);
@@ -57,7 +57,7 @@ int main(int argc, char **argv)
     }
     n++;
     if (kuLaunchKernel(op, 3, 1, 1, 128, 1, 1, 0, NULL, p, NULL) !=
-        KUDA_ERROR_INVALID_VALUE || toqr_shl_launches() - before != 2) {
+        KUDA_ERROR_INVALID_VALUE || toqr_launches(TOQR_ADD) - before != 2) {
         puts("TOQR bounds or dispatch-count check failed");
         return 1;
     }
@@ -66,6 +66,6 @@ int main(int argc, char **argv)
     OK(kuMemFree(da));
     OK(kuModuleUnload(module));
     OK(kuCtxDestroy(ctx));
-    puts("TOQR_SHL_RVV_OK vec_add count=259 launches=2");
+    puts("TOQR_TORQ_TILE_OK vec_add count=259 launches=2");
     return 0;
 }

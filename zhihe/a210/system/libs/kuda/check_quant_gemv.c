@@ -2,6 +2,8 @@
 #include <gguf.h>
 #include <kuda.h>
 #include <stdint.h>
+#include <math.h>
+#include "toqr.h"
 #include <stdio.h>
 
 #define CHECK_CALL(call) do { \
@@ -58,10 +60,10 @@ static int within(double diff, double tolerance)
     return diff >= -tolerance && diff <= tolerance;
 }
 
-static int check_case(const struct gemv_case *test, CUmodule scalar_mod, CUmodule rvv_mod)
+static int check_case(const struct gemv_case *test, CUmodule rvv_mod)
 {
     uint8_t weights[rows * (max_cols / block_cols) * max_block_size];
-    float x[max_cols], decoded[max_cols], scalar[rows], rvv[rows];
+    float x[max_cols], decoded[max_cols], quant_input[max_cols], rvv[rows];
     int k = test->cols;
     size_t block_size = ggml_type_size(test->type);
     size_t blocks_per_row = (size_t)k / block_cols;
@@ -71,17 +73,41 @@ static int check_case(const struct gemv_case *test, CUmodule scalar_mod, CUmodul
     const size_t weight_offset = 2;
     uint32_t random_state = 173;
     CUdeviceptr weight_base, dx, dy;
-    CUfunction scalar_fn, rvv_fn;
+    CUfunction rvv_fn;
 
     make_weights(weights, rows * blocks_per_row, block_size, test->type, &random_state);
     for (int i = 0; i < k; ++i)
         x[i] = ((int)next_random(&random_state) - 128) / 129.0f;
 
-    CHECK_CALL(kuModuleGetFunction(&scalar_fn, scalar_mod, test->kernel_name));
+    /* Independently reconstruct the INT8 activation followed by its block scale.
+     * Include a zero block, arbitrary inputs, and exact half-way cases. */
+    for (int block = 0; block < k; block += block_cols) {
+        if (block == block_cols) {
+            for (int i = block; i < block + block_cols; ++i)
+                x[i] = 0.0f;
+        } else if (block == 2 * block_cols) {
+            x[block] = 127.0f / 128.0f;
+            x[block + 1] = -3.5f / 128.0f;
+            x[block + 2] = 2.5f / 128.0f;
+        }
+        float maximum = 0.0f;
+        for (int i = block; i < block + block_cols; ++i)
+            maximum = fmaxf(maximum, fabsf(x[i]));
+        float scale = maximum / 127.0f;
+        for (int i = block; i < block + block_cols; ++i) {
+            float code = scale ? x[i] / scale : 0.0f;
+            int rounded = (int)floor((double)code);
+            float fraction = code - (float)rounded;
+            if (fraction > 0.5f || (fraction == 0.5f && rounded % 2))
+                ++rounded;
+            quant_input[i] = scale * rounded;
+        }
+    }
+
     CHECK_CALL(kuModuleGetFunction(&rvv_fn, rvv_mod, test->kernel_name));
     CHECK_CALL(kuMemAlloc(&weight_base, weight_offset + weight_bytes));
     CHECK_CALL(kuMemAlloc(&dx, input_bytes));
-    CHECK_CALL(kuMemAlloc(&dy, sizeof(scalar)));
+    CHECK_CALL(kuMemAlloc(&dy, sizeof(rvv)));
     /* Exercise the byte-addressed W ABI at +2. Q6_K's 210-byte block
      * stride also changes the word alignment across adjacent blocks. */
     CUdeviceptr dw = weight_base + weight_offset;
@@ -92,10 +118,6 @@ static int check_case(const struct gemv_case *test, CUmodule scalar_mod, CUmodul
     for (int i = 0; i < rows; ++i)
         rvv[i] = sentinel;
     CHECK_CALL(kuMemcpyHtoD(dy, rvv, sizeof(rvv)));
-    CHECK_CALL(launch(scalar_fn, dw, dx, dy, rows, k));
-    CHECK_CALL(kuCtxSynchronize());
-    CHECK_CALL(kuMemcpyDtoH(scalar, dy, sizeof(scalar)));
-    CHECK_CALL(kuMemcpyHtoD(dy, rvv, sizeof(rvv)));
     CHECK_CALL(launch(rvv_fn, dw, dx, dy, rows, k));
     CHECK_CALL(kuCtxSynchronize());
     CHECK_CALL(kuMemcpyDtoH(rvv, dy, sizeof(rvv)));
@@ -105,19 +127,15 @@ static int check_case(const struct gemv_case *test, CUmodule scalar_mod, CUmodul
             return 1;
         double reference = 0, magnitude = 0;
         for (int j = 0; j < k; ++j) {
-            double product = (double)decoded[j] * x[j];
+            double product = (double)decoded[j] * quant_input[j];
             reference += product;
             magnitude += product < 0 ? -product : product;
         }
-        /* The scalar recurrence and vector reduction use different summation
-         * orders. Scale the error budget by the sum of absolute terms, so
-         * cancellation in a near-zero result does not cause a false mismatch. */
+        /* Bound FP32 accumulation error even near cancellation. */
         const double tolerance = 1e-6 + 5e-5 * magnitude;
-        if (!within(scalar[i] - reference, tolerance) ||
-            !within(rvv[i] - reference, tolerance) ||
-            !within(rvv[i] - scalar[i], 2 * tolerance)) {
-            printf("TOQR %s mismatch row=%d K=%d scalar=%g rvv=%g ref=%g tol=%g\n",
-                   test->kernel_name, i, k, (double)scalar[i], (double)rvv[i],
+        if (!within(rvv[i] - reference, tolerance)) {
+            printf("TOQR %s mismatch row=%d K=%d rvv=%g ref=%g tol=%g\n",
+                   test->kernel_name, i, k, (double)rvv[i],
                    reference, tolerance);
             return 1;
         }
@@ -144,11 +162,10 @@ static int check_modules(void)
         {GGML_TYPE_Q6_K, "q6k_gemv", block_cols},
         {GGML_TYPE_Q6_K, "q6k_gemv", max_cols},
     };
-    CUmodule scalar, rvv;
-    CHECK_CALL(kuModuleLoad(&scalar, "/etc/toqr/llama-scalar.toqr"));
-    CHECK_CALL(kuModuleLoad(&rvv, "/etc/toqr/llama-rvv.toqr"));
+    CUmodule rvv;
+    CHECK_CALL(kuModuleLoad(&rvv, TOQR_LLAMA_PATH));
     for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); ++i)
-        if (check_case(&cases[i], scalar, rvv))
+        if (check_case(&cases[i], rvv))
             return 1;
     puts("TOQR_QUANT_GEMV_OK formats=2 cases=4 rows=17");
     return 0;
@@ -162,7 +179,7 @@ int toqr_check_quant_gemv(void)
     CHECK_CALL(kuDeviceGet(&dev, 0));
     CHECK_CALL(kuCtxCreate(&ctx, 0, dev));
     int result = check_modules();
-    /* Frees both modules and any allocations left by an early failure. */
+    /* Frees the module and any allocations left by an early failure. */
     CHECK_CALL(kuCtxDestroy(ctx));
     return result;
 }

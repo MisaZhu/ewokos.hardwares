@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <llm.h>
+#include <float.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -9,63 +10,90 @@
 int toqr_check_quant_gemv(void);
 
 struct dispatch_counts {
-    unsigned long add, q4k, q6k;
+    unsigned long count[TOQR_OP_COUNT];
 };
 
 static struct dispatch_counts dispatch_counts(void)
 {
-    return (struct dispatch_counts){
-        toqr_shl_launches(),
-        toqr_quant_launches(TOQR_Q4_K),
-        toqr_quant_launches(TOQR_Q6_K)
-    };
+    struct dispatch_counts current;
+    for (int op = 0; op < TOQR_OP_COUNT; ++op)
+        current.count[op] = toqr_launches(op);
+    return current;
 }
 
 static struct dispatch_counts dispatch_delta(struct dispatch_counts start)
 {
     struct dispatch_counts end = dispatch_counts();
-    return (struct dispatch_counts){end.add - start.add, end.q4k - start.q4k, end.q6k - start.q6k};
+    for (int op = 0; op < TOQR_OP_COUNT; ++op)
+        end.count[op] -= start.count[op];
+    return end;
 }
 
-/* The upstream synthetic Llama has a fixed 256-token vocabulary and two layers. */
+static unsigned long total_calls(struct dispatch_counts calls)
+{
+    unsigned long total = 0;
+    for (int op = 0; op < TOQR_OP_COUNT; ++op)
+        total += calls.count[op];
+    return total;
+}
+
+/* Deterministic libllm fixture. Golden logits use GGUF dequantization
+ * and FP64 dot products with independently reconstructed activations.
+ * Each 256-value activation block uses round-to-nearest-even INT8 and
+ * a scale of max(abs(x)) / 127. */
 static int check_fixture(void)
 {
     const int tokens[] = {1, 5, 9};
-    static float first[3][256], logits[256];
-    static double reference[256];
-    const char *files[] = {"/etc/toqr/llama-scalar.toqr", "/etc/toqr/llama-rvv.toqr"};
-    for (int arm = 0; arm < 2; ++arm) {
-        printf("TOQR loading fixture arm=%d\n", arm);
-        llm_engine *engine = llm_load("/etc/toqr/tiny-llama.gguf", files[arm], 8);
-        if (!engine)
-            return 1;
-        puts("TOQR fixture loaded");
-        int ok = llm_config(engine)->n_vocab == 256;
-        struct dispatch_counts before = dispatch_counts();
-        for (int p = 0; ok && p < 3; ++p) {
-            ok = llm_step(engine, tokens[p], p, logits) == 0 &&
-                 llm_ref_forward(engine, tokens, p + 1, reference) == 0;
-            for (int i = 0; ok && i < 256; ++i) {
-                double diff = logits[i] - reference[i];
-                ok = diff >= -0.002 && diff <= 0.002;
-                if (!arm)
-                    first[p][i] = logits[i];
-                else {
-                    double arm_diff = (double)first[p][i] - logits[i];
-                    ok = ok && arm_diff >= -0.002 && arm_diff <= 0.002;
-                }
-            }
+    static const int indices[] = {0, 1, 5, 9, 31, 63, 127, 177, 191, 255};
+    static const float reference[3][10] = {
+        {-30.29682591f, -17.01106652f, 0.42506217f, 0.05458105f, -11.42067618f,
+         -3.03743741f, -9.52738570f, 46.14059865f, 0.87887520f, 0.70933273f},
+        {-29.20027569f, -16.53340779f, 0.31366542f, 0.05540293f, -11.07776795f,
+         -2.95514102f, -9.20822931f, 44.29437205f, 0.87387667f, 0.69185888f},
+        {-28.74943591f, -16.33407371f, 0.29507874f, 0.05501519f, -10.91681616f,
+         -2.91223421f, -9.03878644f, 43.58525864f, 0.85831611f, 0.68108409f},
+    };
+    static float logits[256];
+    llm_engine *engine = llm_load("/etc/toqr/tiny-llama.gguf", TOQR_LLAMA_PATH, 8);
+    if (!engine)
+        return 1;
+    int ok = llm_config(engine)->n_vocab == 256;
+    double max_error = 0.0;
+    struct dispatch_counts before = dispatch_counts();
+    for (int p = 0; ok && p < 3; ++p) {
+        ok = llm_step(engine, tokens[p], p, logits) == 0;
+        int best = 0;
+        for (int i = 0; ok && i < 256; ++i) {
+            ok = logits[i] >= -FLT_MAX && logits[i] <= FLT_MAX;
+            if (logits[i] > logits[best])
+                best = i;
         }
-        struct dispatch_counts calls = dispatch_delta(before);
-        llm_free(engine);
-        if (!ok || !!calls.add != arm || !!calls.q4k != arm || !!calls.q6k != arm) {
-            printf("TOQR fixture mismatch arm=%d shl=%lu q4k=%lu q6k=%lu\n",
-                   arm, calls.add, calls.q4k, calls.q6k);
-            return 1;
+        if (ok && best != 177) {
+            printf("TOQR fixture argmax mismatch position=%d token=%d\n", p, best);
+            ok = 0;
         }
-        printf("TOQR fixture arm=%d shl=%lu q4k=%lu q6k=%lu\n",
-               arm, calls.add, calls.q4k, calls.q6k);
+        for (size_t i = 0; ok && i < sizeof(indices) / sizeof(*indices); ++i) {
+            double diff = (double)logits[indices[i]] - reference[p][i];
+            double error = diff < 0 ? -diff : diff;
+            if (error > max_error)
+                max_error = error;
+            ok = error <= 0.002;
+            if (!ok)
+                printf("TOQR logits mismatch position=%d token=%d diff=%g\n",
+                       p, indices[i], diff);
+        }
     }
+    struct dispatch_counts calls = dispatch_delta(before);
+    llm_free(engine);
+    const enum toqr_op required[] = {TOQR_ADD, TOQR_MUL, TOQR_SILU, TOQR_RMS,
+                                    TOQR_GQA, TOQR_ROPE, TOQR_Q4_GEMV, TOQR_Q6_GEMV};
+    for (size_t i = 0; i < sizeof(required) / sizeof(*required); ++i)
+        ok = ok && calls.count[required[i]] > 0;
+    ok = ok && (calls.count[TOQR_Q4_ROW] || calls.count[TOQR_Q6_ROW]);
+    printf("TOQR fixture tile_launches=%lu q4k=%lu q6k=%lu max_error=%g\n",
+           total_calls(calls), calls.count[TOQR_Q4_GEMV], calls.count[TOQR_Q6_GEMV], max_error);
+    if (!ok)
+        return 1;
     puts("TOQR_LLAMA_FIXTURE_OK positions=3 vocab=256");
     return 0;
 }
@@ -74,8 +102,8 @@ int main(int argc, char **argv)
 {
     if (argc == 2 && !strcmp(argv[1], "--check"))
         return toqr_check_quant_gemv() || check_fixture();
-    if ((argc != 3 && argc != 4) || (strcmp(argv[2], "scalar") && strcmp(argv[2], "rvv"))) {
-        puts("usage: toqr-bench model.gguf scalar|rvv [2-96 tokens]");
+    if ((argc != 3 && argc != 4) || (strcmp(argv[2], "torq-tile") && strcmp(argv[2], "rvv"))) {
+        puts("usage: toqr-bench model.gguf torq-tile [2-96 tokens]");
         return 1;
     }
     enum { max_tokens = 96 };
@@ -89,10 +117,7 @@ int main(int argc, char **argv)
         }
         tokens = (int)count;
     }
-    int vector = !strcmp(argv[2], "rvv");
-    const char *image = vector ? "/etc/toqr/llama-rvv.toqr" :
-                                 "/etc/toqr/llama-scalar.toqr";
-    llm_engine *engine = llm_load(argv[1], image, 512);
+    llm_engine *engine = llm_load(argv[1], TOQR_LLAMA_PATH, 512);
     if (!engine)
         return 1;
     setenv("LLM_PB", "8", 1);
@@ -107,23 +132,22 @@ int main(int argc, char **argv)
     int rc = llm_chat(engine, &turn, 1, &params, NULL, NULL, &stats);
     struct dispatch_counts calls = dispatch_delta(start);
     if (rc || nids != tokens || stats.gen_tokens != tokens || !stats.decode_steps ||
-        stats.prefill_ms <= 0 || stats.decode_ms <= 0 || !!calls.add != vector ||
-        (!vector && (calls.q4k || calls.q6k))) {
-        printf("TOQR bench incomplete rc=%d tokens=%d shl=%lu q4k=%lu q6k=%lu\n",
-               rc, nids, calls.add, calls.q4k, calls.q6k);
+        stats.prefill_ms <= 0 || stats.decode_ms <= 0 || !calls.count[TOQR_ADD]) {
+        printf("TOQR bench incomplete rc=%d tokens=%d tile_launches=%lu q4k=%lu q6k=%lu\n",
+               rc, nids, total_calls(calls), calls.count[TOQR_Q4_GEMV], calls.count[TOQR_Q6_GEMV]);
         llm_free(engine);
         return 1;
     }
     printf("TOQR_IDS");
     for (int i = 0; i < nids; ++i)
         printf(" %d", ids[i]);
-    printf("\nTOQR_BENCH arm=%s prompt=%d gen=%d decode_steps=%d "
+    printf("\nTOQR_BENCH arm=torq-tile prompt=%d gen=%d decode_steps=%d "
            "prefill_ms=%.3f decode_ms=%.3f prefill_tps=%.3f decode_tps=%.3f "
-           "shl_launches=%lu q4k_rvv_launches=%lu q6k_rvv_launches=%lu\n",
-           argv[2], stats.prompt_tokens, stats.gen_tokens, stats.decode_steps,
+           "tile_launches=%lu q4k_rvv_launches=%lu q6k_rvv_launches=%lu\n",
+           stats.prompt_tokens, stats.gen_tokens, stats.decode_steps,
            stats.prefill_ms, stats.decode_ms, 1000.0 * stats.prompt_tokens / stats.prefill_ms,
            1000.0 * stats.decode_steps / stats.decode_ms,
-           calls.add, calls.q4k, calls.q6k);
+           total_calls(calls), calls.count[TOQR_Q4_GEMV], calls.count[TOQR_Q6_GEMV]);
     llm_free(engine);
     return 0;
 }

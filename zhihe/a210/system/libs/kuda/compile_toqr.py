@@ -8,7 +8,7 @@ import subprocess
 import sys
 
 here = Path(__file__).resolve().parent
-top, sdk, shl = (Path(x).resolve() for x in sys.argv[1:4])
+top, sdk, tile = (Path(x).resolve() for x in sys.argv[1:4])
 projects = Path(os.environ.get("TOQR_PROJECTS", top / "projects"))
 kuda = projects / "kuda/libs/kuda"
 llm = projects / "llm"
@@ -46,23 +46,32 @@ def link(name, objects):
          "--start-group", "-lewoksys", "-lc", "-lgloss", "--end-group", *shlex.split(libgcc),
          "-o", stage / "bin" / name])
 
-# Compile the upstream SHL dispatcher and arithmetic unchanged with a private,
-# bounded adapter. Only the native TOQR operators require RVV.
-shl_add = shl / "source/thead_rvv/fp32/add.c"
-unit = out / "shl-add.c"
-unit.write_text("".join('#include "' + str(p) + '"\n' for p in
-                        (here / "shl-compat/size.c", shl_add, here / "shl_add.c")))
-shl_flags = ["-DSHL_BUILD_RTOS", "-D__fp16=_Float16", "-include", here / "intrinsic_names.h",
-             "-I" + str(here / "shl-compat"), "-I" + str(shl / "include/csinn")]
-common = [obj("shl", unit, shl_flags, vector=True),
-          obj("quant_gemv_rvv", here / "quant_gemv_rvv.c", ["-DKUDA_SIM"], vector=True)]
-for name in ("api", "mem", "module", "stream", "launch", "occupancy", "bsp_default", "backend_sim"):
+# Build a source subset of upstream TORQ-Tile in freestanding mode.
+tile_flags = ["-DTORQ_TILE_FREESTANDING=1", "-I" + str(tile)]
+tile_cpp = [
+    "elementwise/add_f32_f32/addvv_f32_f32_f32/tqt_addvv_f32_f32_f32_8vl_rvv.cpp",
+    "elementwise/mul_f32_f32/mulvv_f32_f32_f32/tqt_mulvv_f32_f32_f32_8vl_rvv.cpp",
+    "activation/silu_f32_f32/silu_f32_f32/tqt_silu_f32_f32_1x4vl_rvv.cpp",
+    "gemm/gemm_f32_f32/sgemm_f32_f32_f32t/tqt_sgemm_f32_f32_f32t_8x3vl_rvv.cpp",
+    "gemm/gemm_i8_u4/gemm_1xnbias_clamp_f32_qsi8d256p_qau4c32p/"
+    "tqt_gemm_1xnbias_clamp_f32_qsi8d256p_qau4c32p_4x1vl_rvv.cpp",
+    "gemm/gemm_i8_i6/gemm_1xnbias_clamp_f32_qsi8d256p_qsi6c16p/"
+    "tqt_gemm_1xnbias_clamp_f32_qsi8d256p_qsi6c16p_4x1vl_rvv.cpp",
+]
+cpp_flags = [*tile_flags, "-std=c++17", "-fno-exceptions", "-fno-rtti"]
+common = [obj(Path(name).stem, tile / "src" / name, cpp_flags, vector=True)
+          for name in tile_cpp]
+common.extend(obj(name, here / (name + ".c"), [*tile_flags, "-DKUDA_SIM"], vector=True)
+              for name in ("llama_ops_rvv", "quant_gemv_rvv"))
+common.append(obj("tile_attention_rvv", here / "tile_attention_rvv.c", tile_flags, vector=True))
+for name in ("api", "mem", "module", "stream", "launch", "occupancy", "bsp_default"):
     common.append(obj(name, kuda / "src" / (name + ".c")))
+# Retain allocation, memory copies, streams and events from KUDA's host
+# backend. Its operator registry is empty and TOQR installs its own launch.
+common.append(obj("host_services", kuda / "src/backend_sim.c",
+                  ["-Dkuda_backend_sim=toqr_host_services"]))
 common.extend(obj(n, here / (n + ".c")) for n in ("backend", "probe"))
-link("toqr-check", common + [obj("check", here / "check.c")])
 
-ops = [obj(p.stem, p, ["-DKUDA_SIM", "-x", "c"]) for p in sorted((kuda / "ops").iterdir())
-       if p.suffix in (".cu", ".c")]
 engine = [obj(p.stem, p) for p in sorted((llm / "libs").glob("*/src/*.c"))]
 # GCC can emit calls that other compilers lower to instructions or supply
 # through their runtimes. Provide those symbols with EwokOS openlibm.
@@ -74,10 +83,13 @@ math_names = ("e_exp", "e_expf", "e_pow", "e_powf", "s_copysign", "s_copysignf",
               "k_rem_pio2", "k_cos", "k_cosf", "k_sin", "k_sinf")
 math_flags = ["-I" + str(math / "include"), "-I" + str(math / "src")]
 math_objs = [obj(n, math / "src" / (n + ".c"), math_flags) for n in math_names]
+link("toqr-check", common + math_objs + [obj("check", here / "check.c")])
 bench = [obj(n, here / (n + ".c")) for n in ("bench", "check_quant_gemv")]
-link("toqr-bench", common + ops + engine + math_objs + bench)
-for manifest in here.glob("*.toqr"):
-    shutil.copy(manifest, etc)
+link("toqr-bench", common + engine + math_objs + bench)
+for obsolete in ("llama-rvv.toqr", "llama-scalar.toqr", "llama-shl-rvv.toqr"):
+    (etc / obsolete).unlink(missing_ok=True)
+for manifest in ("ops.toqr", "llama-torq-tile.toqr"):
+    shutil.copy(here / manifest, etc)
 
 # Generate the upstream's tiny Q4_K/Q6_K Llama fixture using the host compiler.
 cli = (llm / "bin/llm/llm.c").read_text()
