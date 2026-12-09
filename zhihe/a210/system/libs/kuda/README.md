@@ -43,7 +43,8 @@ Set `TORQ_TILE_DIR` to use a different local source directory. The two
 user programs disable RISC-V relaxation to keep symbol access independent
 of the global pointer at program entry.
 
-The image is `hardwares/zhihe/a210/kernel/a210-ewokos.img`. Boot it from
+The image is `hardwares/zhihe/a210/kernel/a210-ewokos.img`. It includes
+`ops.torq` for the vector self-test and `llama-torq-tile.torq` for Llama. Boot it from
 RAM with the DTB and UART4 settings already used on the board. At the
 serial login prompt enter `guest`, then run the following commands.
 

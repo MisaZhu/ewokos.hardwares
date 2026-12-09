@@ -88,6 +88,7 @@ stage: uartd
 ifeq ($(strip $(TORQ_TILE_DIR)),)
 	@rm -f "$(TARGET_DIR)/bin/a210-rvv-check" "$(TARGET_DIR)/bin/a210-rvv-bench" \
 	    "$(TARGET_DIR)/bin/toqr-check" "$(TARGET_DIR)/bin/toqr-bench" \
+	    "$(TARGET_DIR)/etc/toqr/ops.torq" "$(TARGET_DIR)/etc/toqr/llama-torq-tile.torq" \
 	    "$(TARGET_DIR)/etc/toqr/ops.toqr" "$(TARGET_DIR)/etc/toqr/llama-torq-tile.toqr" \
 	    "$(TARGET_DIR)/etc/toqr/tiny-llama.gguf"
 endif

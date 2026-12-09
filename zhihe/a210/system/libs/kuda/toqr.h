@@ -5,7 +5,7 @@
 #define TOQR_MODULE_IMAGE "TOQR/1\nvec_add(f32[],f32[],f32[],i32)\n"
 
 #define TOQR_LLAMA_TILE "TOQR/1 llama-libllm-v1 backend=torq-tile-rvv\n"
-#define TOQR_LLAMA_PATH "/etc/toqr/llama-torq-tile.toqr"
+#define TOQR_LLAMA_PATH "/etc/toqr/llama-torq-tile.torq"
 #define TOQR_DEVICE_NAME "TORQ / TORQ-Tile RVV"
 
 enum toqr_op {

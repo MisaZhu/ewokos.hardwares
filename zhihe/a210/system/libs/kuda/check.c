@@ -31,7 +31,7 @@ int main(int argc, char **argv)
         return 1;
     }
     OK(kuCtxCreate(&ctx, 0, dev));
-    OK(kuModuleLoad(&module, argc > 1 ? argv[1] : "/etc/toqr/ops.toqr"));
+    OK(kuModuleLoad(&module, argc > 1 ? argv[1] : "/etc/toqr/ops.torq"));
     OK(kuModuleGetFunction(&op, module, "vec_add"));
     OK(kuMemAlloc(&da, sizeof(a)));
     OK(kuMemAlloc(&db, sizeof(b)));

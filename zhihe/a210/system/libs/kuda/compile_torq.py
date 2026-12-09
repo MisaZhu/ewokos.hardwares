@@ -89,9 +89,11 @@ bench = [obj(n, here / (n + ".c")) for n in ("bench", "check_quant_gemv")]
 link("a210-rvv-bench", common + engine + math_objs + bench)
 for obsolete in ("toqr-check", "toqr-bench"):
     (stage / "bin" / obsolete).unlink(missing_ok=True)
-for obsolete in ("llama-rvv.toqr", "llama-scalar.toqr", "llama-shl-rvv.toqr"):
+obsolete_manifests = ("ops.toqr", "llama-torq-tile.toqr", "llama-rvv.toqr",
+                      "llama-scalar.toqr", "llama-shl-rvv.toqr")
+for obsolete in obsolete_manifests:
     (etc / obsolete).unlink(missing_ok=True)
-for manifest in ("ops.toqr", "llama-torq-tile.toqr"):
+for manifest in ("ops.torq", "llama-torq-tile.torq"):
     shutil.copy(here / manifest, etc)
 
 # Generate the upstream's tiny Q4_K/Q6_K Llama fixture using the host compiler.
