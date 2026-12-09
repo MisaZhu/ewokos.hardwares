@@ -33,12 +33,13 @@ compiler with RVV 1.0 intrinsics (the `__riscv_` names), its C++17 frontend,
 binutils and mke2fs. TORQ-Tile builds freestanding without the C++ runtime.
 
 ```sh
-git submodule update --init projects hardwares
-git clone https://github.com/XUANTIE-RV/torq-tile.git ../torq-tile
-git -C ../torq-tile checkout e3fccdf5464c91ba0e2a59bc29b6b912247a81f2
-make -C hardwares/zhihe/a210/system rootfs TOQR_TILE_DIR="$PWD/../torq-tile"
+git submodule update --init projects hardwares third_party/torq-tile
+make -C hardwares/zhihe/a210/system rootfs
 make -C hardwares/zhihe/a210/kernel ROOTFS="$PWD/system/build_riscv/a210/rootfs.ext2"
 ```
+
+The build uses the TORQ-Tile revision pinned at `third_party/torq-tile`.
+Set `TOQR_TILE_DIR` to use a different local source directory.
 
 The image is `hardwares/zhihe/a210/kernel/a210-ewokos.img`. Boot it from
 RAM with the DTB and UART4 settings already used on the board. At the
@@ -76,7 +77,6 @@ The SDK requires Python 3.8 or later for `model-rootfs`. From the EwokOS root:
 
 ```sh
 make -C hardwares/zhihe/a210/system rootfs model-rootfs \
-    TOQR_TILE_DIR="$PWD/../torq-tile" \
     TOQR_MODEL="/absolute/path/Llama-3.2-1B-Instruct-Q4_K_M.gguf"
 make -C hardwares/zhihe/a210/kernel ROOTFS="$PWD/system/build_riscv/a210/rootfs.ext2"
 ```

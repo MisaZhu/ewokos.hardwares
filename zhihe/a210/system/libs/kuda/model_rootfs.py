@@ -16,7 +16,7 @@ def main():
     mke2fs = shlex.split(sys.argv[4])
     files = ("bin/toqr-bench", "etc/toqr/llama-torq-tile.toqr")
     if any(not (root / name).is_file() for name in files):
-        raise SystemExit("Build the TORQ-Tile rootfs with TOQR_TILE_DIR first")
+        raise SystemExit("Build the TORQ-Tile rootfs first")
     size = model.stat().st_size
     with model.open("rb") as source:
         if source.read(4) != b"GGUF":
