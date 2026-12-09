@@ -14,8 +14,9 @@ MAX_IMAGE = 896 * MIB
 def main():
     root, model, output = map(Path, sys.argv[1:4])
     mke2fs = shlex.split(sys.argv[4])
-    if not (root / "bin/toqr-bench").is_file():
-        raise SystemExit("Build the TOQR rootfs with TOQR_SHL_DIR first")
+    files = ("bin/toqr-bench", "etc/toqr/llama-torq-tile.toqr")
+    if any(not (root / name).is_file() for name in files):
+        raise SystemExit("Build the TORQ-Tile rootfs with TOQR_TILE_DIR first")
     size = model.stat().st_size
     with model.open("rb") as source:
         if source.read(4) != b"GGUF":
