@@ -47,6 +47,9 @@
 @/bin/ipcserv /drivers/8gen3/wlan          /dev/wl0 --start
 @/bin/ipcserv /drivers/netd              /dev/net0 /dev/wl0
 @/bin/ipcserv /drivers/timed
+# gaokun3 (MateBook E Go): /dev/time from the PMK8350 RTC instead of timed
+# (both publish /dev/time, never both; no NTP then).
+#@/bin/ipcserv /drivers/matebook/rtc       /dev/time
 @/bin/bgrun /sbin/sshd
 #@/bin/ipcserv /drivers/8gen3/fand          /dev/fan
 

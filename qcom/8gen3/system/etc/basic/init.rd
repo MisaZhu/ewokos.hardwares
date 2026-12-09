@@ -9,6 +9,9 @@
 @/bin/ipcserv /drivers/8gen3/soundd        /dev/sound0
 #@/bin/ipcserv /drivers/8gen3/fand          /dev/fan
 @/bin/ipcserv /drivers/timerd
+# gaokun3 (MateBook E Go): /dev/time from the PMK8350 RTC, no network needed;
+# this profile starts no /dev/time daemon, so add the line.
+#@/bin/ipcserv /drivers/matebook/rtc       /dev/time
 @/bin/ipcserv /drivers/piped           /dev/pipe0
 @/bin/ipcserv /drivers/ramfsd          /tmp
 @/bin/ipcserv /drivers/nulld           /dev/null
