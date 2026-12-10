@@ -96,6 +96,19 @@ ewokos_addr_t dma_phy_addr(ewokos_addr_t va) {
     return 0;
 }
 
+int ga10b_client_mem_alloc(uint32_t size, void** va, uint64_t* phy) {
+    ewokos_addr_t v = dma_alloc(size);
+    if (v == 0) return -1;
+    memset((void*)v, 0, size);
+    *va = (void*)v;
+    *phy = dma_phy_addr(v);
+    return 0;
+}
+void ga10b_client_mem_free(void* va, uint32_t size) {
+    (void)size;
+    if (va != NULL) dma_free((ewokos_addr_t)va);
+}
+
 /* shm: one shared buffer per segment, attach-counted RMID */
 #define SHM_MAX 64
 static struct {
@@ -651,8 +664,9 @@ static void test_module_launch(void) {
     EXPECT(g_launchc.ntex == 8 &&
            memcmp(g_launchc.tex, tex, sizeof(tex)) == 0);
 
-    /* copy / sync ride the wire */
-    EXPECT(ga10b_dev_copy(0x400000000ULL, 0x400001000ULL, 4096) == 0);
+    /* copy / sync ride the wire (slot 0 -> slot 1 mapped in test_map_lru) */
+    EXPECT(ga10b_dev_copy(r.slot_base, r.slot_base + GA10B_RPC_SLOT_SPAN,
+                          4096) == 0);
     EXPECT(g_copy_calls == 1);
     EXPECT(ga10b_dev_sync_to_gpu() == 0 && g_sync_gpu_calls == 1);
     EXPECT(ga10b_dev_sync_to_cpu() == 0 && g_sync_cpu_calls == 1);
@@ -777,7 +791,8 @@ static void test_launch_batch(void) {
     EXPECT(q1(kadd, 1, 0) == 0);
     EXPECT(ga10b_dev_sync_to_gpu() == 0 && g_sync_gpu_after == 1);
     EXPECT(q1(kadd, 2, 0) == 0);
-    EXPECT(ga10b_dev_copy(0x400000000ULL, 0x400001000ULL, 4096) == 0);
+    EXPECT(ga10b_dev_copy(r.slot_base, r.slot_base + GA10B_RPC_SLOT_SPAN,
+                          4096) == 0);
     EXPECT(g_copy_after == 2);
     /* a synchronous launch runs after the queued ones */
     g_hist_n = 0;
@@ -1197,6 +1212,39 @@ static void test_second_client_isolation(void) {
     ga10b_rpc_alloc_rep_t ar;
     EXPECT(daemon_call((int)pid2, GA10B_RPC_ALLOC, &al, sizeof(al),
                        &ar, sizeof(ar)) == 0);
+    /* client 2 maps its own slot 0, and can copy within its own ranges */
+    ga10b_rpc_map_t m2 = { .va = rep.slot_base, .phy = 0x310000,
+                           .size = 4096, .old_size = 0 };
+    EXPECT(daemon_call((int)pid2, GA10B_RPC_MAP, &m2, sizeof(m2), NULL, 0)
+           == 0);
+    int copies_before = g_copy_calls;
+    ga10b_rpc_copy_t cp = { .dst_va = rep.slot_base, .src_va = ar.gpu_va,
+                            .bytes = 4096 };
+    EXPECT(daemon_call((int)pid2, GA10B_RPC_COPY, &cp, sizeof(cp), NULL, 0)
+           == 0);
+    EXPECT(g_copy_calls == copies_before + 1);
+    /* cross-session copy into client 1's window/alloc must fail */
+    cp.dst_va = r.slot_base; cp.src_va = ar.gpu_va; cp.bytes = 4096;
+    EXPECT(daemon_call((int)pid2, GA10B_RPC_COPY, &cp, sizeof(cp), NULL, 0)
+           == GA10B_RPC_E_INVAL);
+    cp.dst_va = rep.slot_base; cp.src_va = r.slot_base; cp.bytes = 4096;
+    EXPECT(daemon_call((int)pid2, GA10B_RPC_COPY, &cp, sizeof(cp), NULL, 0)
+           == GA10B_RPC_E_INVAL);
+    /* OOB length, zero bytes, unmapped slot, and u64 wrap must fail */
+    cp.dst_va = rep.slot_base; cp.src_va = ar.gpu_va; cp.bytes = 8192;
+    EXPECT(daemon_call((int)pid2, GA10B_RPC_COPY, &cp, sizeof(cp), NULL, 0)
+           == GA10B_RPC_E_INVAL);
+    cp.bytes = 0;
+    EXPECT(daemon_call((int)pid2, GA10B_RPC_COPY, &cp, sizeof(cp), NULL, 0)
+           == GA10B_RPC_E_INVAL);
+    cp.dst_va = rep.slot_base + GA10B_RPC_SLOT_SPAN; cp.bytes = 4096;
+    EXPECT(daemon_call((int)pid2, GA10B_RPC_COPY, &cp, sizeof(cp), NULL, 0)
+           == GA10B_RPC_E_INVAL);
+    cp.dst_va = UINT64_MAX - 16ULL; cp.bytes = 64;
+    EXPECT(daemon_call((int)pid2, GA10B_RPC_COPY, &cp, sizeof(cp), NULL, 0)
+           == GA10B_RPC_E_INVAL);
+    EXPECT(g_copy_calls == copies_before + 1);
+
     ga10b_rpc_free_t f = { .gpu_va = ar.gpu_va, .size = 4096 };
     EXPECT(daemon_call((int)getpid(), GA10B_RPC_FREE, &f, sizeof(f), NULL, 0)
            == GA10B_RPC_E_INVAL);
