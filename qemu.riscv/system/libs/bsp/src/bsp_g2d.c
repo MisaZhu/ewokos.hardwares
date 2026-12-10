@@ -3,7 +3,7 @@
 #include <g2dclient/g2dclient.h>
 
 /* thin dispatch layer: every operation is implemented by the platform's
-   arch_g2d_* back end (scalar software engine on virt.riscv, a hardware
+   arch_g2d_* back end (scalar software engine on qemu.riscv, a hardware
    2D engine on platforms that provide one). *_phy carries the resolved
    physical base so a hardware engine can work on physical addresses. */
 

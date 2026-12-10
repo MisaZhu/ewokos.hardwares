@@ -37,7 +37,7 @@ hardwares/
 │   └── 8gen3/              # Radxa Dragon QCOM8GEN3 (SC8280XP, Adreno 690 GPU)
 ├── raspi5/                 # Raspberry Pi 5 (BCM2712, VideoCore VII)
 ├── raspix/                 # Raspberry Pi 1..4 / CM4 (BCM283x, VideoCore IV/VI)
-├── virt.riscv/             # QEMU RISC-V virt (rv64)
+├── qemu.riscv/             # QEMU RISC-V virt (rv64)
 └── x86/                    # x86 / x86_64 PC 风格目标
 ```
 
@@ -99,7 +99,7 @@ rootfs 按层组装 —— `basic` → `network` → `gui` → `x` —— `sd` �
 | `miyoo/` | Miyoo 掌机 · Allwinner sunxi | `arm` v7 (Cortex-A7) | 无（framebuffer） | yes | 真实硬件 | 活跃掌机移植 |
 | `orangepi/` | Orange Pi · Allwinner | `arm` v7 | 无（framebuffer） | no | QEMU (`raspi2b`) + 真实硬件 | 在树移植 |
 | `lego.ev3/` | LEGO Mindstorms EV3 · ARM926EJ-S | `arm` v5 | 无（framebuffer） | no | QEMU (`versatilepb`) + 真实硬件 | 在树移植 |
-| `virt.riscv/` | QEMU RISC-V `virt` | `rv64` | 无 | yes（4 核） | QEMU（MTTCG） | 活跃 SMP 桌面移植 |
+| `qemu.riscv/` | QEMU RISC-V `virt` | `rv64` | 无 | yes（4 核） | QEMU（MTTCG） | 活跃 SMP 桌面移植 |
 | `x86/` | x86 / x86_64 PC | `x86` (`x64`) | 无（VBE/framebuffer） | yes（4 核） | QEMU (`pc`) | 机器本地内核 + 系统 |
 
 Raspberry Pi 家族使用 VideoCore，`qcom/8gen3` 驱动 Adreno 690，
@@ -245,7 +245,7 @@ EV3、RISC-V 和 x86 移植驱动普通 framebuffer，走软件/NEON/SSE 的
 - **libs**：`arch_ev3`（`gpio`、`sdmmc`、`spi`、`uart`、`framebuffer`）
   + `bsp`。无 SMP、无 VideoCore；含 EV3 专属驱动与打包。
 
-### `virt.riscv/` — QEMU RISC-V virt
+### `qemu.riscv/` — QEMU RISC-V virt
 
 - **配置**：`ARCH=rv64`、`-march=rv64g_zifencei`、`SMP=yes`（4 核）、
   `DEBUG=no`（-O2）；QEMU `virt` 以 MTTCG 运行（`-accel tcg,thread=multi`、

@@ -1,4 +1,4 @@
-/* bsp_init.c: virt.riscv boots straight from the SD card (no firmware boot
+/* bsp_init.c: qemu.riscv boots straight from the SD card (no firmware boot
    initramfs hand-off) - stub implementation of the shared init's bsp_init
    contract.  bsp_init_has_bootfs() returns 0, so init takes the legacy
    direct-SD boot path. */

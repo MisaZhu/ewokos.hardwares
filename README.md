@@ -40,7 +40,7 @@ hardwares/
 │   └── 8gen3/              # Radxa Dragon QCOM8GEN3 (SC8280XP, Adreno 690 GPU)
 ├── raspi5/                 # Raspberry Pi 5 (BCM2712, VideoCore VII)
 ├── raspix/                 # Raspberry Pi 1..4 / CM4 (BCM283x, VideoCore IV/VI)
-├── virt.riscv/             # QEMU RISC-V virt (rv64)
+├── qemu.riscv/             # QEMU RISC-V virt (rv64)
 └── x86/                    # x86 / x86_64 PC-style target
 ```
 
@@ -103,7 +103,7 @@ validation depth varies by board.
 | `miyoo/` | Miyoo handheld · Allwinner sunxi | `arm` v7 (Cortex-A7) | none (framebuffer) | yes | Real HW | Active handheld port |
 | `orangepi/` | Orange Pi · Allwinner | `arm` v7 | none (framebuffer) | no | QEMU (`raspi2b`) + real HW | In-tree port |
 | `lego.ev3/` | LEGO Mindstorms EV3 · ARM926EJ-S | `arm` v5 | none (framebuffer) | no | QEMU (`versatilepb`) + real HW | In-tree port |
-| `virt.riscv/` | QEMU RISC-V `virt` | `rv64` | none | yes (4 cores) | QEMU (MTTCG) | Active SMP desktop port |
+| `qemu.riscv/` | QEMU RISC-V `virt` | `rv64` | none | yes (4 cores) | QEMU (MTTCG) | Active SMP desktop port |
 | `x86/` | x86 / x86_64 PC | `x86` (`x64`) | none (VBE/framebuffer) | yes (4 cores) | QEMU (`pc`) | Machine-local kernel + system |
 
 The Raspberry Pi families use VideoCore, `qcom/8gen3` drives an Adreno 690 and
@@ -248,7 +248,7 @@ RISC-V, and x86 ports drive a plain framebuffer with the software/NEON/SSE
 - **libs**: `arch_ev3` (`gpio`, `sdmmc`, `spi`, `uart`, `framebuffer`) + `bsp`.
   No SMP, no VideoCore; includes EV3-specific drivers and packaging.
 
-### `virt.riscv/` — QEMU RISC-V virt
+### `qemu.riscv/` — QEMU RISC-V virt
 
 - **Config**: `ARCH=rv64`, `-march=rv64g_zifencei`, `SMP=yes` (4 cores),
   `DEBUG=no` (-O2); QEMU `virt` runs MTTCG (`-accel tcg,thread=multi`,

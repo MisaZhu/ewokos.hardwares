@@ -1,4 +1,4 @@
-/* bsp_bootfs.c: virt.riscv (qemu) hands sdfsd no firmware boot initramfs
+/* bsp_bootfs.c: qemu.riscv (qemu) hands sdfsd no firmware boot initramfs
    image - no-op stub so the shared sdfsd links (bsp_bootfs contract).
    bsp_bootfs_map() always fails, so "sdfsd -b" exits with "boot initramfs
    unavailable". */
