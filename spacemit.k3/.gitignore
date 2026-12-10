@@ -8,3 +8,5 @@ tools/*.elf
 tools/*.bin
 tools/*.dtb
 build/
+system/libs/kuda/riscv/a100/blob.*
+system/libs/kuda/riscv/test/a100_vec_add_blob*
