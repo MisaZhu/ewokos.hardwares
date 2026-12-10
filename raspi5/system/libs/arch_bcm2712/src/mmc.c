@@ -3,6 +3,7 @@
 #include <stdbool.h>
 #include <stdio.h>
 #include <unistd.h>
+#include <ewoksys/klog.h>
 #include <arch/bcm2712/mmc.h>
 
 typedef uint32_t lbaint_t;
@@ -536,6 +537,17 @@ int mmc_init(int host_index) {
     ret = mmc_startup(&_mmc);
     if (ret != 0)
         return ret;
+    /* The card bus sat at the 25MHz default-speed ceiling (12.5MB/s on
+     * paper, ~10MB/s measured) while the same EMMC2 IP already runs the
+     * WLAN sdio2 link at 50MHz. Try the 50MHz high-speed timing exactly
+     * like the proven raspix/pi4 SDHCI path: on any switch failure keep
+     * the always-safe 25MHz legacy timing instead of failing the mount. */
+    ret = mmc_switch(&_mmc, UHS_SDR25);
+    if (ret) {
+        slog("mmc_init: keep legacy 25MHz timing, SDR25 switch failed: %d\n", ret);
+    } else {
+        slog("mmc_init: sd card bus at %uHz high-speed\n", _mmc.clock);
+    }
     if (_mmc.read_bl_len == 0)
         return -EIO;
 
