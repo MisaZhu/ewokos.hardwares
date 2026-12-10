@@ -10,12 +10,18 @@
 #define A210_RAM_BASE UINT64_C(0x80000000)
 #define A210_KERNEL_START UINT64_C(0x80200000)
 #define A210_RAM_LIMIT UINT64_C(0x88000000)
+/* First board-owned carveout in the vendor 4 GiB EVB layout starts at
+ * 0x100000000. Keep the model rootfs below it, in a separate DDR window. */
+#define A210_MODEL_RAM_START UINT64_C(0xc8000000)
+#define A210_MODEL_RAM_END UINT64_C(0x100000000)
 #define A210_TIMEBASE_HZ UINT32_C(24000000)
 
 struct a210_bootinfo {
     uint64_t ram_start;
     uint64_t ram_end;
     uint64_t alloc_end;
+    uint64_t initrd_start;
+    uint64_t initrd_end;
     uint32_t timebase_frequency;
 };
 
