@@ -1,7 +1,7 @@
 all: basic_libs
 	@echo "all done."
 
-DIRS = arch_k3 bsp
+DIRS = arch_k3 bsp kuda
 
 # bsp includes headers installed by arch_k3 into the SDK include dir
 bsp: arch_k3

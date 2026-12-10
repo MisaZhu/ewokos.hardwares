@@ -1,6 +1,7 @@
 #include <mm/mmudef.h>
 #include <mm/mmu_arch.h>
 #include <csr.h>
+#include <sbi.h>
 #include <kernel/system.h>
 #include <kstring.h>
 
@@ -19,12 +20,33 @@ __attribute__((section(".init"))) int k3_fdt_ready = 0;
 static void early_putc(char c) {
     volatile uint32_t *lsr = (volatile uint32_t *)(uintptr_t)K3_EARLY_UART_LSR;
     volatile uint32_t *thr = (volatile uint32_t *)(uintptr_t)K3_EARLY_UART_THR;
-    while((*lsr & 0x20) == 0)
-        ;
+    uint32_t guard = 0;
+    while((*lsr & 0x20) == 0) {
+        /* UART 不再报 THRE 时不要静默死循环:冷重启,便于串口侧观察 */
+        if(++guard >= 0x200000U) {
+            sbi_srst_reset(SBI_SRST_RESET_TYPE_COLD_REBOOT,
+                           SBI_SRST_RESET_REASON_SYS_FAILURE);
+            while(1)
+                ;
+        }
+    }
     *thr = (uint8_t)c;
+    /* 与 uart_write 一致:给 Pico 软 UART 留 100us 间隔 */
+    uint64_t t0 = csr_read(CSR_TIME);
+    while(csr_read(CSR_TIME) - t0 < 2400ULL)
+        ;
 }
 
 void k3_early_puts(const char *s) {
+    static int flow_disabled = 0;
+    if(!flow_disabled) {
+        /* U-Boot 可能开了自动流控(AFE, MCR bit5);Pico 侧没有接 CTS,
+           FIFO 一满就再也发不出去,表现为串口输出停在半行。 */
+        volatile uint32_t *mcr =
+            (volatile uint32_t *)(uintptr_t)(K3_EARLY_UART + (4 << 2));
+        *mcr = *mcr & ~0x20U;
+        flow_disabled = 1;
+    }
     while(*s != 0)
         early_putc(*s++);
 }
@@ -96,6 +118,17 @@ void _boot_start(unsigned long hartid, unsigned long fdt_paddr) {
     csr_write(CSR_SSCRATCH,
               (unsigned long)k3_irq_stacks[0] + K3_HART_STACK_SIZE);
     k3_early_puts("[K3] early entry\n");
+
+    /* 按 dtb 打开 UART0 的三路时钟(Linux drivers/clk/spacemit/ccu-k3.c):
+       APBC_UART0_CLK_RST = 0xd4015000, bit0=uart0_bus_clk, bit1=uart0_clk(写 1 使能)
+       MPMU_ACGR          = 0xd4051024, bit1=slow_uart(写 1 使能)
+       必须在 MMU 打开之前做:内核只映射了 UART 那一页,访问 APBC/MPMU 会 data abort。 */
+    {
+        volatile uint32_t *apbc = (volatile uint32_t *)(uintptr_t)0xd4015000ULL;
+        volatile uint32_t *mpmu = (volatile uint32_t *)(uintptr_t)0xd4051024ULL;
+        *apbc = *apbc | 0x3U;   /* 不动 bit2(复位)与 bits[6:4](mux) */
+        *mpmu = *mpmu | 0x2U;
+    }
     copy_fdt();
     k3_early_puts(k3_fdt_ready ? "[K3] fdt copied\n" : "[K3] fdt missing\n");
     trap_init();
@@ -107,10 +140,17 @@ void _boot_start(unsigned long hartid, unsigned long fdt_paddr) {
 
 void k3_secondary_entry(uint32_t hart) {
     extern void _slave_kernel_entry_c(uint32_t boot_core_id);
+    extern void k3_a100_entry(uint32_t hart);
 
     trap_init();
     set_boot_pgt(hart);
     load_boot_pgt((uint64_t)(uintptr_t)startup_page[hart], hart);
+    /* hart 8-15 是 A100 AI 域:不进通用调度,直接跑协处理 worker。 */
+    if(hart >= K3_X100_CORES) {
+        k3_a100_entry(hart);
+        while(1)
+            wfi();
+    }
     _slave_kernel_entry_c(hart);
     while(1)
         wfi();

@@ -14,6 +14,7 @@ SECTIONS
 	/*bootloader will be compiled with phy address base at 0x8000*/
 	.init start_address : AT(start_address) ALIGN(4096)
 	{
+	KEEP(*(.image_header))
 	KEEP(*(.init .init.*))
 		*/start*.o(.text .text.*)
 		*/start*.o(.rodata .rodata.*)
@@ -41,6 +42,8 @@ SECTIONS
 	}
 	. = ALIGN(4096);
 	_bss_start = .;
+	/* objcopy -O binary stops at the last section with contents (.data) */
+	__image_size = _bss_start - base_address;
 	.bss : 
 	{ 
 		*(.bss*)

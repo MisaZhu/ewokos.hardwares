@@ -162,54 +162,65 @@ static bool valid_mac(const uint8_t mac[6]) {
     return bits != 0 && (mac[0] & 1U) == 0;
 }
 
-static int mdio_wait_idle(void) {
-    for(uint32_t i = 0; i < 100000; i++) {
-        if((get32(_mac_base + EQOS_MAC_MDIO_ADDRESS) & EQOS_MDIO_GB) == 0)
-            return 0;
-    }
-    return -1;
-}
+/* GMAC1 MDIO master 读 PHY 恒 0xffff(原因未明),但 GPIO bit-bang 同一对脚
+   (MDC=pin33,MDIO=pin34)能读到 PHY ID 0x1c。PHY 管理改用 bit-bang MDIO。
+   _bb_gpio 指向 GPIO bank1 基址(0xd4019040),由 gmac_pinmux_phy_reset 设置。 */
+static volatile uint32_t *_bb_gpio = NULL;
+#define BB_MDC  (1U << 1)   /* pin33 = bank1 bit1 */
+#define BB_MDIO (1U << 2)   /* pin34 = bank1 bit2 */
 
-static int mdio_read(uint8_t phy, uint8_t reg, uint16_t *value) {
-    uint32_t address;
-    if(mdio_wait_idle() != 0)
+static void bb_clk(void) {
+    _bb_gpio[0x08/4] = BB_MDC; usleep(1);
+    _bb_gpio[0x0c/4] = BB_MDC; usleep(1);
+}
+static void bb_send(int b) {
+    if(b) _bb_gpio[0x08/4] = BB_MDIO; else _bb_gpio[0x0c/4] = BB_MDIO;
+    bb_clk();
+}
+static int bb_recv(void) {
+    _bb_gpio[0x08/4] = BB_MDC; usleep(1);
+    int b = (_bb_gpio[0x0/4] & BB_MDIO) ? 1 : 0;
+    _bb_gpio[0x0c/4] = BB_MDC; usleep(1);
+    return b;
+}
+static int bb_mdio_xfer(uint8_t phy, uint8_t reg, int is_write,
+                        uint16_t wval, uint16_t *rval) {
+    if(_bb_gpio == NULL)
         return -1;
-    address = ((uint32_t)phy << EQOS_MDIO_PA_SHIFT) |
-              ((uint32_t)reg << EQOS_MDIO_RDA_SHIFT) |
-              (EQOS_MDIO_CR << EQOS_MDIO_CR_SHIFT) |
-              (EQOS_MDIO_GOC_READ << EQOS_MDIO_GOC_SHIFT) | EQOS_MDIO_GB;
-    reg_write32(_mac_base + EQOS_MAC_MDIO_ADDRESS, address);
-    if(mdio_wait_idle() != 0)
-        return -1;
-    *value = (uint16_t)get32(_mac_base + EQOS_MAC_MDIO_DATA);
+    _bb_gpio[0x1c/4] = BB_MDC | BB_MDIO;   /* MDC/MDIO 输出 */
+    _bb_gpio[0x08/4] = BB_MDIO;            /* MDIO 高 */
+    for(int i = 0; i < 32; i++) bb_clk();  /* preamble */
+    bb_send(0); bb_send(1);                /* start 01 */
+    bb_send(is_write ? 0 : 1); bb_send(is_write ? 1 : 0);  /* op: write01 read10 */
+    for(int i = 4; i >= 0; i--) bb_send((phy >> i) & 1);
+    for(int i = 4; i >= 0; i--) bb_send((reg >> i) & 1);
+    if(is_write) {
+        bb_send(1); bb_send(0);            /* turnaround 10 */
+        for(int i = 15; i >= 0; i--) bb_send((wval >> i) & 1);
+    } else {
+        _bb_gpio[0x20/4] = BB_MDIO;        /* MDIO 输入 */
+        bb_clk();                          /* turnaround Z */
+        bb_recv();                         /* turnaround 0 */
+        uint32_t d = 0;
+        for(int i = 0; i < 16; i++) d = (d << 1) | bb_recv();
+        *rval = (uint16_t)d;
+    }
+    _bb_gpio[0x1c/4] = BB_MDC | BB_MDIO;   /* 恢复输出空闲 */
+    _bb_gpio[0x08/4] = BB_MDIO;
     return 0;
 }
 
+static int mdio_read(uint8_t phy, uint8_t reg, uint16_t *value) {
+    return bb_mdio_xfer(phy, reg, 0, 0, value);
+}
+
 static int mdio_write(uint8_t phy, uint8_t reg, uint16_t value) {
-    uint32_t address;
-    if(mdio_wait_idle() != 0)
-        return -1;
-    reg_write32(_mac_base + EQOS_MAC_MDIO_DATA, value);
-    address = ((uint32_t)phy << EQOS_MDIO_PA_SHIFT) |
-              ((uint32_t)reg << EQOS_MDIO_RDA_SHIFT) |
-              (EQOS_MDIO_CR << EQOS_MDIO_CR_SHIFT) |
-              (EQOS_MDIO_GOC_WRITE << EQOS_MDIO_GOC_SHIFT) | EQOS_MDIO_GB;
-    reg_write32(_mac_base + EQOS_MAC_MDIO_ADDRESS, address);
-    return mdio_wait_idle();
+    return bb_mdio_xfer(phy, reg, 1, value, NULL);
 }
 
 static int phy_reset(void) {
-    uint16_t value;
-    if(mdio_write(_platform.phy_addr, PHY_BMCR, PHY_BMCR_RESET) != 0)
-        return -1;
-    for(uint32_t i = 0; i < 100000; i++) {
-        if(mdio_read(_platform.phy_addr, PHY_BMCR, &value) == 0 &&
-           (value & PHY_BMCR_RESET) == 0)
-            break;
-        usleep(1);
-        if(i == 99999)
-            return -1;
-    }
+    /* PHY 已经 GPIO pin37 硬件复位并起振(bsp_eth_init 前置),BMCR 软复位冗余且
+       会令 bit-bang MDIO 在复位期间读 0xffff。直接使能自协商即可。 */
     return mdio_write(_platform.phy_addr, PHY_BMCR,
                       PHY_BMCR_ANENABLE | PHY_BMCR_ANRESTART);
 }
@@ -222,6 +233,9 @@ static int phy_poll_link(void) {
     bool duplex;
 
     if(mdio_read(_platform.phy_addr, PHY_BMSR, &_phy_bmsr) != 0)
+        return -1;
+    /* GMAC 时钟使能后 bit-bang MDIO 失效读 0xffff/0,视为读失败,不更新链路 */
+    if(_phy_bmsr == 0xffff || _phy_bmsr == 0)
         return -1;
     link = (_phy_bmsr & PHY_BMSR_LINK) != 0;
     complete = (_phy_bmsr & PHY_BMSR_ANEGCOMPLETE) != 0;
@@ -294,9 +308,11 @@ static int eqos_dma_alloc(void) {
 static int eqos_dma_reset(void) {
     reg_write32(_mac_base + EQOS_DMA_MODE,
                 get32(_mac_base + EQOS_DMA_MODE) | EQOS_DMA_SWR);
-    for(uint32_t i = 0; i < 100000; i++) {
-        if((get32(_mac_base + EQOS_DMA_MODE) & EQOS_DMA_SWR) == 0)
+    for(uint32_t i = 0; i < 1000; i++) {
+        if((get32(_mac_base + EQOS_DMA_MODE) & EQOS_DMA_SWR) == 0) {
             return 0;
+        }
+        usleep(1000);
     }
     return -1;
 }
@@ -308,10 +324,10 @@ static void desc_set_addr(eqos_desc_t *desc, uint64_t phy) {
 
 static int eqos_start(void) {
     uint32_t config;
-    uint16_t id1, id2;
 
-    if(eqos_dma_alloc() != 0)
+    if(eqos_dma_alloc() != 0) {
         return -1;
+    }
     for(uint32_t i = 0; i < ETH_RING_SIZE; i++) {
         desc_set_addr(&_rx_desc[i], _rx_buf_phy[i]);
         _rx_desc[i].des2 = 0;
@@ -372,24 +388,8 @@ static int eqos_start(void) {
     reg_write32(_mac_base + EQOS_MAC_PACKET_FILTER,
                 EQOS_MAC_RA | EQOS_MAC_PM | EQOS_MAC_PR);
 
-    if(mdio_read(_platform.phy_addr, PHY_PHYSID1, &id1) != 0 ||
-       mdio_read(_platform.phy_addr, PHY_PHYSID2, &id2) != 0 ||
-       (id1 == 0 && id2 == 0) || (id1 == 0xffff && id2 == 0xffff))
-        return -1;
-    _phy_id1 = id1;
-    _phy_id2 = id2;
-    if(phy_reset() != 0)
-        return -1;
-    for(uint32_t i = 0; i < 3000; i++) {
-        int link = phy_poll_link();
-        if(link > 0)
-            break;
-        if(link < 0)
-            return -1;
-        usleep(1000);
-        if(i == 2999)
-            return -1;
-    }
+    /* PHY ID/复位/链路协商已在 bsp_eth_init 中 GMAC 时钟使能前完成(bit-bang MDIO
+       在 GMAC 时钟开后失效),此处直接用缓存的 _speed 配 MAC。 */
     mac_set_speed();
     config = get32(_mac_base + EQOS_MAC_CONFIG) |
              EQOS_MAC_TE | EQOS_MAC_RE;
@@ -399,6 +399,50 @@ static int eqos_start(void) {
     reg_write32(_mac_base + EQOS_DMA_CH0_RX_CONTROL,
                 get32(_mac_base + EQOS_DMA_CH0_RX_CONTROL) | EQOS_DMA_RX_START);
     return 0;
+}
+
+/* GMAC1 pinmux + PHY 复位。对照 FDT ethernet@cac82000 pinctrl-0(gmac1-cfg):
+   数据脚 pin21..35 → func1(GMAC),pin37 → func0(GPIO,PHY reset)。
+   MFPR@pinctrl 0xd401e000 + pin*4:PAD_MUX[2:0],PAD_DRIVE_K3[12:9]。
+   PHY reset = snps,reset-gpios <bank1 offset5 flag active-low> → GPIO 控制器
+   0xd4019000 bank1(寄存器偏移0x40) pin5;gsdr0x1c 置输出,gpcr0xc 拉低,gpsr0x8 拉高。
+   PHY(RTL8211F)起振后提供 RGMII RXC,DMA 软复位才能完成。 */
+static void gmac_pinmux_phy_reset(void) {
+    if(syscall3(SYS_MEM_MAP, 0x5400a000ULL, 0xd401e000ULL, 0x1000) != 0x5400a000ULL)
+        return;
+    volatile uint32_t *pctl = (volatile uint32_t*)(uintptr_t)0x5400a000ULL;
+    for(uint32_t pin = 21; pin <= 35; pin++) {
+        if(pin == 33)
+            pctl[pin] = (9U << 9) | (1U << 8) | (1U << 15) | (1U << 14) | 0U;   /* MDC GPIO + 上拉 */
+        else if(pin == 34)
+            pctl[pin] = (9U << 9) | (1U << 8) | (1U << 15) | (1U << 14) | 0U;   /* MDIO GPIO + 上拉(开漏) */
+        else
+            pctl[pin] = (9U << 9) | (1U << 8) | (1U << 15) | (1U << 14) | 1U;   /* RGMII func1 */
+    }
+    pctl[37] = (25U << 9) | 0U;       /* drive25, mux0=GPIO (PHY reset) */
+
+    /* IO 电源域:GMAC 脚 pin21..41 属 GPIO2_Kx(io_pd 0xd401e800+0x0c),
+       power-source 1800mV → V18EN(bit2)。IO 域寄存器受保护,写前须经 APBC
+       ASAR(0xd4015000+0x50)解锁:ASFAR=0xbaba,ASSAR=0xeb10,解锁仅允许一次访问。 */
+    if(syscall3(SYS_MEM_MAP, 0x5400c000ULL, 0xd4015000ULL, 0x1000) == 0x5400c000ULL &&
+       syscall3(SYS_MEM_MAP, 0x5400e000ULL, 0xd401e800ULL, 0x1000) == 0x5400e000ULL) {
+        volatile uint32_t *apbc = (volatile uint32_t*)(uintptr_t)0x5400c000ULL;
+        volatile uint32_t *io_pd = (volatile uint32_t*)(uintptr_t)0x5400e000ULL;
+        apbc[0x50/4] = 0xbaba;
+        apbc[0x54/4] = 0xeb10;
+        io_pd[0x0c/4] = 0x4;   /* V18EN: 1.8V */
+    }
+
+    if(syscall3(SYS_MEM_MAP, 0x54006000ULL, 0xd4019000ULL, 0x1000) != 0x54006000ULL)
+        return;
+    volatile uint32_t *gpio = (volatile uint32_t*)(uintptr_t)0x54006000ULL;
+    volatile uint32_t *bank1 = gpio + (0x40 / 4);
+    _bb_gpio = bank1;
+    bank1[0x1c/4] = (1U << 5);   /* pin5 输出方向 */
+    bank1[0x0c/4] = (1U << 5);   /* 拉低 assert PHY reset (active-low) */
+    usleep(20000);
+    bank1[0x08/4] = (1U << 5);   /* 拉高 deassert PHY reset */
+    usleep(100000);
 }
 
 int bsp_eth_init(void) {
@@ -419,8 +463,58 @@ int bsp_eth_init(void) {
     if(syscall3(SYS_MEM_MAP, K3_APMU_VA, _platform.apmu_paddr, 0x1000) !=
        K3_APMU_VA)
         return -1;
-    _mac_base = K3_GMAC_VA;
-    _apmu_base = K3_APMU_VA;
+    /* SYS_MEM_MAP/map_pages 把物理与虚拟地址都 ALIGN_DOWN 到页边界,非页对齐
+       的物理基址(APMU=0xd4282800,页内偏移 0x800)会丢掉偏移,导致 ctrl 寄存器
+       读到错误地址(0xffffffff)。基址必须补回页内偏移。GMAC/UART 页对齐偏移为0。 */
+    _mac_base = K3_GMAC_VA + (_platform.gmac_paddr & 0xfffU);
+    _apmu_base = K3_APMU_VA + (_platform.apmu_paddr & 0xfffU);
+
+    gmac_pinmux_phy_reset();
+
+    /* PHY MDIO 初始化必须在 GMAC 时钟使能前完成:实测 GMAC 时钟开后 bit-bang
+       MDIO 读 PHY 恒 0xffff,时钟开前能读 0x1c。故 ID/复位/链路协商都在此时做。 */
+    {
+        uint16_t id1 = 0, id2 = 0;
+        if(mdio_read(_platform.phy_addr, PHY_PHYSID1, &id1) != 0 ||
+           mdio_read(_platform.phy_addr, PHY_PHYSID2, &id2) != 0 ||
+           (id1 == 0 && id2 == 0) || (id1 == 0xffff && id2 == 0xffff)) {
+            slog("k3 eth: PHY ID read failed\n");
+            return -1;
+        }
+        _phy_id1 = id1; _phy_id2 = id2;
+        if(phy_reset() != 0) {
+            slog("k3 eth: PHY reset failed\n");
+            return -1;
+        }
+        for(uint32_t i = 0; i < 3000; i++) {
+            int link = phy_poll_link();
+            if(link > 0)
+                break;
+            if(link < 0)
+                break;   /* MDIO 读错也继续,设备仍注册 */
+            usleep(1000);
+            if(i == 2999)
+                break;   /* 链路未起(可能无网线)不致命,设备仍注册 */
+        }
+        if(!_link_up) {
+            _speed = 1000; _duplex = 1;   /* 链路 down 时默认千兆全双工供 MAC 配置 */
+        }
+    }
+
+    /* 先经 APMU 打开 GMAC 时钟/解复位,再读任何 GMAC 寄存器:
+       时钟未开时访问 GMAC 会 stall 总线,把整个核挂死。APMU_EMACx_CLK_RES_CTRL
+       位定义(对照 Linux ccu-k3.c / dwmac-spacemit-ethqos.c):
+       bit0=bus clk 门控(写1开), bit1=复位(低有效,写1解复位),
+       bit8=rgmii_tx clk(写1开), bit14=ref clk(反相,写0开),
+       bits[4:3]=PHY 接口(RGMII=01)。 */
+    /* 开时钟,复位先保持 asserted(bit1=0),稳定后再解复位(bit1=1),
+       对照 Linux reset_control 的 assert→delay→deassert 时序。 */
+    reg_write32(_apmu_base + _platform.ctrl_offset,
+                (get32(_apmu_base + _platform.ctrl_offset) & ~0x401aU) | 0x0109U);
+    usleep(2000);
+    reg_write32(_apmu_base + _platform.ctrl_offset,
+                get32(_apmu_base + _platform.ctrl_offset) | 0x0002U);
+    usleep(2000);
 
     feature0 = get32(_mac_base + 0x11c);
     feature1 = get32(_mac_base + EQOS_MAC_HW_FEATURE1);
@@ -432,8 +526,6 @@ int bsp_eth_init(void) {
         return -1;
     }
 
-    reg_write32(_apmu_base + _platform.ctrl_offset,
-                (get32(_apmu_base + _platform.ctrl_offset) & ~0x18U) | 0x08U);
     {
         uint32_t dline = get32(_apmu_base + _platform.dline_offset);
         dline |= 0x00010001U;
@@ -463,8 +555,7 @@ int bsp_eth_init(void) {
     }
     _present = true;
     _link_generation = _link_up ? 1 : 0;
-    slog("k3 eth: EQOS ready base=%llx mac=%02x:%02x:%02x:%02x:%02x:%02x phy=%04x:%04x link=%u speed=%u\n",
-         (unsigned long long)_platform.gmac_paddr,
+    slog("k3 eth: EQOS ready mac=%02x:%02x:%02x:%02x:%02x:%02x phy=%04x:%04x link=%u speed=%u\n",
          _mac[0], _mac[1], _mac[2], _mac[3], _mac[4], _mac[5],
          _phy_id1, _phy_id2, _link_up, _speed);
     return 0;

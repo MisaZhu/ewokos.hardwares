@@ -2,7 +2,10 @@ export HW=k3
 export ARCH=riscv
 
 ifeq ($(ewokos),)
-ewokos=$(abspath $(dir $(lastword $(MAKEFILE_LIST)))/../../..)
+# ':=' captures MAKEFILE_LIST at parse time; a deferred '=' re-expands at
+# recipe time when lastword(MAKEFILE_LIST) is a generated .d file, resolving
+# the root to the wrong directory (same fix as projects/make.inc).
+export ewokos := $(abspath $(dir $(lastword $(MAKEFILE_LIST)))/../../..)
 endif
 
 SYS_ROOT_DIR = ${ewokos}/system

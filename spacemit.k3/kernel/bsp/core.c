@@ -10,14 +10,29 @@
 
 #include "aia.h"
 #include "k3_hart.h"
+#include "fdt.h"
+
+/* 真机调试:panic 后冷重启。默认的 SRST SHUTDOWN 会把 SoC 关断,
+   复位脚再也拉不回来,每次异常都得手工断电。 */
+unsigned long arch_panic_reset_type(void) {
+    return SBI_SRST_RESET_TYPE_COLD_REBOOT;
+}
+
+extern void k3_uart_irq_enable(void);
+extern void k3_uart_drain_rx(void);
+extern void k3_uart_poll_rx(uint32_t ms);
+extern void k3_early_puts(const char *s);
+extern void k3_early_hex(uint64_t value);
 
 extern void _secondary_entry(void);
 
 extern uint8_t k3_secondary_stacks[K3_HART_MAX][K3_HART_STACK_SIZE];
 extern uint8_t k3_irq_stacks[K3_HART_MAX][K3_HART_STACK_SIZE];
+extern volatile uint32_t k3_a100_ready_flags[K3_HART_MAX];
+extern uint32_t k3_enabled_harts(void);
 
-volatile uint32_t k3_core_ready_flags[8];
-volatile uint32_t k3_ipi_counts[8];
+volatile uint32_t k3_core_ready_flags[K3_HART_MAX];
+volatile uint32_t k3_ipi_counts[K3_HART_MAX];
 
 uint32_t __core_id(void) {
     unsigned long sp;
@@ -75,12 +90,49 @@ void start_core(uint32_t core_id) {
 }
 
 void arch_smp_report(void) {
+    uint32_t ready = 0, ipi = 0;
     for(uint32_t core = 1; core < 8; core++) {
         if(k3_core_ready_flags[core] != 0)
-            printf("[K3] secondary core %u ready\n", core);
-    }
-    for(uint32_t core = 1; core < 8; core++) {
+            ready++;
         if(k3_ipi_counts[core] != 0)
-            printf("[K3] IPI core %u received\n", core);
+            ipi++;
+    }
+    /* 调试串口是 Pico 软 UART:输出量一大它的缓冲就会灌满,主循环卡住后
+       主机→板子的输入也一起停,所以这里只打汇总。 */
+    printf("[K3] smp: %u secondary cores ready, %u cores got IPI\n", ready, ipi);
+
+    /* AIA MSI 地址与域使能是全部外设中断的公共前提,保留。
+       UART0 RX 归用户态 k3_uartd 轮询:这里只做 UART 侧 IER.ERBFI + MCR.OUT2
+       的硬件 setup(实测仅 UUE 时收到的字节不 latch 进 RBR),但不使能 AIA
+       源 42——K3 APLIC level 源 MSI 在 claim 后不再重新触发,开中断反而只有
+       首字节有效;不开源 42 即无中断风暴,k3_uartd 以 loop_step 轮询 LSR.DR。 */
+    k3_uart_drain_rx();
+    k3_aia_setup_msi_addr();
+    k3_aia_enable_domain();
+    k3_uart_irq_enable();
+
+    /* A100 AI 域(hart 8-15):独立协处理 worker,不进通用调度。 */
+    uint32_t harts = k3_enabled_harts();
+    if(harts > K3_X100_CORES) {
+        extern void k3_a100_mbox_nocache(void);
+        k3_a100_mbox_nocache();
+        uint32_t ready = 0;
+        for(uint32_t hart = K3_X100_CORES; hart < harts; hart++) {
+            long err = sbi_hart_start(hart, (unsigned long)&_secondary_entry,
+                                      hart);
+            if(err != 0) {
+                printf("[K3] A100 hart %u start failed: %ld\n", hart, err);
+                continue;
+            }
+            uint32_t wait = 0;
+            while(k3_a100_ready_flags[hart] == 0 && wait < 100) {
+                _delay_msec(10);
+                wait++;
+            }
+            if(k3_a100_ready_flags[hart] != 0)
+                ready++;
+        }
+        printf("[K3] A100: %u/%u AI cores ready\n",
+               ready, harts - K3_X100_CORES);
     }
 }

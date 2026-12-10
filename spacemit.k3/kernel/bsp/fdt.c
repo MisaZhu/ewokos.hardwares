@@ -324,6 +324,7 @@ static uint32_t fdt_count_cpus(const void *fdt) {
             p += (len + 3) & ~3U;
             depth++;
             if(strncmp(path, "/cpus/cpu@", 10) == 0 &&
+               strchr(path + 10, '/') == NULL &&
                fdt_node_enabled(fdt, path))
                 count++;
         } else if(token == FDT_END_NODE) {

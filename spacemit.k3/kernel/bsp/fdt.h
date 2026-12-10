@@ -6,7 +6,7 @@
 #include <ewokos_config.h>
 #include <k3_platform.h>
 
-#define K3_FDT_MAX_SIZE (128 * 1024)
+#define K3_FDT_MAX_SIZE (256 * 1024)
 
 struct k3_platform_info {
     uint64_t ram_base;

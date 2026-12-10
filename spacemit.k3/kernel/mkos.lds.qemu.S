@@ -63,4 +63,6 @@ SECTIONS
 
 	. = ALIGN(4096);
 	PROVIDE(_kernel_end = .);
+
+	/DISCARD/ : { *(.image_header) }
 }
