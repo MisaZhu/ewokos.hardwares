@@ -1,0 +1,17 @@
+diff --git a/hw/riscv/spacemit_k3.c b/hw/riscv/spacemit_k3.c
+--- a/hw/riscv/spacemit_k3.c
++++ b/hw/riscv/spacemit_k3.c
+@@ -630,13 +630,6 @@ static void spacemit_k3_machine_init(MachineState *machine)
+     serial_mm_init(system_memory, s->memmap[SPACEMIT_K3_UART0].base, 2,
+                    qdev_get_gpio_in(s->irqchip, SPACEMIT_K3_UART0_IRQ), 115200,
+                    serial_hd(0), DEVICE_LITTLE_ENDIAN);
+-
+-    /* Hold all harts but the boot hart in reset */
+-    for (int cpu_idx = 1; cpu_idx < hart_count; cpu_idx++) {
+-        CPUState *cs = CPU(&s->soc.harts[cpu_idx]);
+-        cs->start_powered_off = true;
+-        cs->halted = 1;
+-    }
+ 
+     s->machine_done.notify = spacemit_k3_machine_done;
+     qemu_add_machine_init_done_notifier(&s->machine_done);

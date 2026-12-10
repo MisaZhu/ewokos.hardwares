@@ -1,0 +1,10 @@
+kernel/kernel7*
+kernel/**/*.o
+kernel/**/*.d
+system/**/*.o
+system/**/*.d
+tools/*.o
+tools/*.elf
+tools/*.bin
+tools/*.dtb
+build/

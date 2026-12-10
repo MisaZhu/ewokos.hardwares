@@ -1,0 +1,152 @@
+#include <kernel/hw_info.h>
+#include <kernel/kernel.h>
+#include <mm/mmu.h>
+#include <kstring.h>
+#include <kprintf.h>
+#include <stdbool.h>
+
+#include "fdt.h"
+
+#define K3_RAM_BASE 0x100000000ULL
+#define K3_QEMU_RAM_SIZE 0x80000000ULL
+#define K3_UART0 0xd4017000ULL
+#define K3_EARLY_DMA_SIZE (8 * MB)
+
+ewokos_addr_t _core_base_offset = 0;
+ewokos_addr_t k3_aplic_base = 0;
+ewokos_addr_t k3_imsic_base = 0;
+ewokos_addr_t k3_sdhci_base = 0;
+uint32_t k3_platform_timebase_hz = 24000000;
+static struct k3_platform_info k3_platform;
+
+extern void interrupt_table_start(void);
+extern void k3_early_puts(const char *s);
+
+bool arch_proc_heap_shrink_enabled(void) {
+    return false;
+}
+
+/* Shared user VMs need remote SFENCE.VMA before interior pages can be recycled. */
+bool arch_proc_heap_release_enabled(void) {
+    return false;
+}
+
+const char* arch_init_program(void) {
+    return "/sbin/boot";
+}
+
+void sys_info_init_arch(void) {
+    k3_early_puts("[K3] sys info enter\n");
+    memset(&_sys_info, 0, sizeof(sys_info_t));
+    memset(&k3_platform, 0, sizeof(k3_platform));
+    _core_base_offset = 0x01000000;
+
+    strcpy(_sys_info.machine, "spacemit-k3");
+    strcpy(_sys_info.arch, "risc-v rv64");
+    _sys_info.phy_offset = K3_RAM_BASE;
+    _sys_info.vector_base = (ewokos_addr_t)(uintptr_t)&interrupt_table_start;
+    _sys_info.cores = 1;
+
+    if(k3_fdt_ready && k3_fdt_parse(k3_fdt_copy, &k3_platform) == 0) {
+        _sys_info.total_phy_mem_size = k3_platform.ram_size;
+        _sys_info.mmio.phy_base = k3_platform.uart_paddr;
+        _sys_info.cores = k3_platform.enabled_harts;
+    } else {
+        k3_platform.ram_base = K3_RAM_BASE;
+        k3_platform.ram_size = K3_QEMU_RAM_SIZE;
+        k3_platform.timebase_hz = 24000000;
+        k3_platform.uart_paddr = K3_UART0;
+        k3_platform.enabled_harts = 1;
+        strcpy(k3_platform.model, "qemu-fallback");
+        _sys_info.total_phy_mem_size = k3_platform.ram_size;
+        _sys_info.mmio.phy_base = k3_platform.uart_paddr;
+    }
+
+    k3_early_puts("[K3] fdt parsed\n");
+    if(k3_platform.net.magic == K3_PLATFORM_DATA_MAGIC)
+        memcpy(_sys_info.platform_data, &k3_platform.net,
+               sizeof(k3_platform_data_t));
+    k3_aplic_base = k3_platform.aplic_paddr;
+    k3_imsic_base = k3_platform.imsic_paddr;
+    k3_sdhci_base = k3_platform.sdhci_paddr;
+    k3_platform_timebase_hz = (uint32_t)k3_platform.timebase_hz;
+    _sys_info.mmio.size = 0x100;
+    _sys_info.sys_dma.size = K3_EARLY_DMA_SIZE;
+
+    uint64_t ram_end = k3_platform.ram_base + k3_platform.ram_size;
+    uint64_t usable_top = ram_end;
+    if(k3_platform.initrd_start > k3_platform.ram_base &&
+       k3_platform.initrd_start < usable_top &&
+       k3_platform.initrd_end > k3_platform.initrd_start)
+        usable_top = k3_platform.initrd_start;
+    if(usable_top < k3_platform.ram_base + K3_EARLY_DMA_SIZE)
+        usable_top = k3_platform.ram_base + K3_EARLY_DMA_SIZE;
+
+    _sys_info.total_usable_mem_size = usable_top - k3_platform.ram_base;
+    _sys_info.allocable_phy_mem_top = usable_top - K3_EARLY_DMA_SIZE;
+    _sys_info.sys_dma.phy_base = _sys_info.allocable_phy_mem_top;
+    k3_early_puts("[K3] sys info done\n");
+}
+
+void arch_vm(page_dir_entry_t *vm) {
+    map_pages(vm, k3_platform.uart_paddr, k3_platform.uart_paddr,
+              k3_platform.uart_paddr + 0x100, AP_RW_D, PTE_ATTR_DEV);
+    if(k3_platform.aplic_size != 0)
+        map_pages(vm, k3_platform.aplic_paddr, k3_platform.aplic_paddr,
+                  k3_platform.aplic_paddr + k3_platform.aplic_size,
+                  AP_RW_D, PTE_ATTR_DEV);
+    if(k3_platform.imsic_size != 0)
+        map_pages(vm, k3_platform.imsic_paddr, k3_platform.imsic_paddr,
+                  k3_platform.imsic_paddr + k3_platform.imsic_size,
+                  AP_RW_D, PTE_ATTR_DEV);
+    if(k3_platform.sdhci_size != 0)
+        map_pages(vm, k3_platform.sdhci_paddr, k3_platform.sdhci_paddr,
+                  k3_platform.sdhci_paddr + k3_platform.sdhci_size,
+                  AP_RW_D, PTE_ATTR_DEV);
+    if(k3_platform.initrd_end > k3_platform.initrd_start) {
+        map_pages(vm, k3_platform.initrd_start, k3_platform.initrd_start,
+                  k3_platform.initrd_end, AP_RW_D, PTE_ATTR_WRBACK);
+    }
+}
+
+void kalloc_arch(void) {
+    kalloc_append(P2V(_sys_info.allocable_phy_mem_base),
+                  P2V(_sys_info.allocable_phy_mem_top));
+}
+
+int32_t check_mem_map_arch(ewokos_addr_t phy_base, uint32_t size) {
+    if(phy_base >= _sys_info.mmio.phy_base &&
+       phy_base + size <= _sys_info.mmio.phy_base + _sys_info.mmio.size)
+        return 0;
+    if(k3_platform.initrd_end > k3_platform.initrd_start &&
+       phy_base >= k3_platform.initrd_start &&
+       phy_base + size <= k3_platform.initrd_end)
+        return 0;
+    return -1;
+}
+
+int32_t mem_map_is_normal_ram_arch(ewokos_addr_t phy_base, uint32_t size) {
+    ewokos_addr_t map_end = phy_base + size;
+    if(map_end < phy_base)
+        return 0;
+    if(phy_base < _sys_info.allocable_phy_mem_base)
+        return 0;
+    if(map_end > _sys_info.allocable_phy_mem_top)
+        return 0;
+    return 1;
+}
+
+void arch_show_config(void) {
+    printf("\n[K3] model=%s hart=%llu fdt=0x%llx\n",
+           k3_platform.model, (unsigned long long)k3_boot_hartid,
+           (unsigned long long)k3_boot_fdt_paddr);
+    printf("[K3] ram base=0x%llx size=0x%llx timebase=%llu uart=0x%llx\n",
+           (unsigned long long)k3_platform.ram_base,
+           (unsigned long long)k3_platform.ram_size,
+           (unsigned long long)k3_platform.timebase_hz,
+           (unsigned long long)k3_platform.uart_paddr);
+    printf("[K3] initrd=0x%llx..0x%llx cores=%u\n",
+           (unsigned long long)k3_platform.initrd_start,
+           (unsigned long long)k3_platform.initrd_end,
+           k3_platform.enabled_harts);
+}
