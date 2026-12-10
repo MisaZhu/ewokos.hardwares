@@ -126,7 +126,8 @@ RISC-V, and x86 ports drive a plain framebuffer with the software/NEON/SSE
 - **libs**: `arch_bcm2712` + `videocore` + `bsp` (link order matters —
   `BSP_LFLAGS = -lbsp -lvideocore -larch_bcm2712`).
   - `arch_bcm2712`: VPU property **mailbox**, `xhci`/DWC3 USB 3, `rp1` +
-    `rp1_dsi` + `rp1_dpi` (display), `mmc`/`sdhci` (SD), `nvme`, `framebuffer`,
+    `rp1_dsi` + `rp1_dpi` (display), `mmc`/`sdhci` (SD, 50 MHz high-speed
+    after startup), `nvme`, `framebuffer`,
     `native_hdmi` (HDMI/CVT-RB timing), `gpio`, `i2c`, `spi`, `pl011_uart`.
   - `videocore`: **VideoCore VII** V3D 7.1 2D engine (see the VideoCore section).
 - **drivers**: `cpud` (temp/governor), `fand` (fan), `uartd`, `wlan` (Broadcom
@@ -227,7 +228,8 @@ RISC-V, and x86 ports drive a plain framebuffer with the software/NEON/SSE
 ### `powkiddy/rk3128/` — Rockchip RK3128
 
 - **Config**: `ARCH=arm` v7, `BSP=rk3128`, `SMP=yes`, QEMU `raspi2b`.
-- **libs**: `arch_rk3128` (`dwmmc`, `framebuffer`, `sd`) + `bsp`. No VideoCore.
+- **libs**: `arch_rk3128` (`dwmmc`, `framebuffer`, `sd`) + `bsp` (software
+  `g2d`/`g3d`/`cl` dispatch layer). No VideoCore.
 
 ### `miyoo/` — Miyoo handheld (Allwinner sunxi)
 

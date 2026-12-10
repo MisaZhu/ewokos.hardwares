@@ -122,7 +122,8 @@ EV3、RISC-V 和 x86 移植驱动普通 framebuffer，走软件/NEON/SSE 的
 - **libs**：`arch_bcm2712` + `videocore` + `bsp`（链接顺序很重要 ——
   `BSP_LFLAGS = -lbsp -lvideocore -larch_bcm2712`）。
   - `arch_bcm2712`：VPU property **mailbox**、`xhci`/DWC3 USB 3、`rp1` +
-    `rp1_dsi` + `rp1_dpi`（显示）、`mmc`/`sdhci`（SD）、`nvme`、
+    `rp1_dsi` + `rp1_dpi`（显示）、`mmc`/`sdhci`（SD，启动后切换
+    50 MHz 高速）、`nvme`、
     `framebuffer`、`native_hdmi`（HDMI/CVT-RB 时序）、`gpio`、`i2c`、
     `spi`、`pl011_uart`。
   - `videocore`：**VideoCore VII** V3D 7.1 2D 引擎（见 VideoCore 章节）。
@@ -223,8 +224,8 @@ EV3、RISC-V 和 x86 移植驱动普通 framebuffer，走软件/NEON/SSE 的
 ### `powkiddy/rk3128/` — Rockchip RK3128
 
 - **配置**：`ARCH=arm` v7、`BSP=rk3128`、`SMP=yes`，QEMU `raspi2b`。
-- **libs**：`arch_rk3128`（`dwmmc`、`framebuffer`、`sd`）+ `bsp`。无
-  VideoCore。
+- **libs**：`arch_rk3128`（`dwmmc`、`framebuffer`、`sd`）+ `bsp`（软件
+  `g2d`/`g3d`/`cl` 派发层）。无 VideoCore。
 
 ### `miyoo/` — Miyoo 掌机 (Allwinner sunxi)
 
