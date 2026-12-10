@@ -1,4 +1,4 @@
-/* bsp_init.c: x2lite.rk3128 boots straight from the SD card (no firmware
+/* bsp_init.c: powkiddy/rk3128 boots straight from the SD card (no firmware
    boot initramfs hand-off) - stub implementation of the shared init's
    bsp_init contract.  bsp_init_has_bootfs() returns 0, so init takes the
    legacy direct-SD boot path. */

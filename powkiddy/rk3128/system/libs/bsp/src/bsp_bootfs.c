@@ -1,4 +1,4 @@
-/* bsp_bootfs.c: x2lite.rk3128 has no firmware boot initramfs hand-off to
+/* bsp_bootfs.c: powkiddy/rk3128 has no firmware boot initramfs hand-off to
    sdfsd - no-op stub so the shared sdfsd links (bsp_bootfs contract).
    bsp_bootfs_map() always fails, so "sdfsd -b" exits with "boot initramfs
    unavailable". */

@@ -31,12 +31,13 @@ hardwares/
 │   ├── orin.nano/          # NVIDIA Jetson Orin Nano (Tegra234, GA10B GPU)
 │   └── orin.nx/            # NVIDIA Jetson Orin NX 16GB on HDMI carriers (orin.nano user space)
 ├── orangepi/               # Orange Pi (Allwinner)
+├── powkiddy/
+│   └── rk3128/             # PowKiddy RK3128 板卡
 ├── qcom/
 │   └── 8gen3/              # Radxa Dragon QCOM8GEN3 (SC8280XP, Adreno 690 GPU)
 ├── raspi5/                 # Raspberry Pi 5 (BCM2712, VideoCore VII)
 ├── raspix/                 # Raspberry Pi 1..4 / CM4 (BCM283x, VideoCore IV/VI)
 ├── virt.riscv/             # QEMU RISC-V virt (rv64)
-├── x2lite.rk3128/          # Rockchip RK3128 板卡
 └── x86/                    # x86 / x86_64 PC 风格目标
 ```
 
@@ -94,7 +95,7 @@ rootfs 按层组装 —— `basic` → `network` → `gui` → `x` —— `sd` �
 | `nvidia/orin.nano/` | NVIDIA Jetson Orin Nano · Tegra234 | `aarch64` v8 | **GA10B** (Ampere, sm_87) 计算 + 3D；VIC 2D | yes | 真实硬件（UEFI loader） | bring-up 移植，GPU 已上板验证 |
 | `nvidia/orin.nx/` | NVIDIA Jetson Orin NX 16GB · Tegra234 | `aarch64` v8 | **GA10B**（沿用 `orin.nano`） | yes | 真实硬件（UEFI loader，HDMI） | GPU 与 LLM 已上板验证 |
 | `clockwork/picocalc/` | ClockworkPi PicoCalc · Rockchip RK3506 | `arm` v7 | 无（framebuffer） | yes | QEMU (`raspi2b`) + 真实硬件 | 专用板卡移植 |
-| `x2lite.rk3128/` | Rockchip RK3128 板卡 | `arm` v7 | 无（framebuffer） | yes | QEMU (`raspi2b`) + 真实硬件 | 在树移植 |
+| `powkiddy/rk3128/` | Rockchip RK3128 板卡 | `arm` v7 | 无（framebuffer） | yes | QEMU (`raspi2b`) + 真实硬件 | 在树移植 |
 | `miyoo/` | Miyoo 掌机 · Allwinner sunxi | `arm` v7 (Cortex-A7) | 无（framebuffer） | yes | 真实硬件 | 活跃掌机移植 |
 | `orangepi/` | Orange Pi · Allwinner | `arm` v7 | 无（framebuffer） | no | QEMU (`raspi2b`) + 真实硬件 | 在树移植 |
 | `lego.ev3/` | LEGO Mindstorms EV3 · ARM926EJ-S | `arm` v5 | 无（framebuffer） | no | QEMU (`versatilepb`) + 真实硬件 | 在树移植 |
@@ -219,7 +220,7 @@ EV3、RISC-V 和 x86 移植驱动普通 framebuffer，走软件/NEON/SSE 的
 - **libs**：`arch_rk3506`（DesignWare `dwmmc`、`gpio`、`i2c`、`spi`、
   `framebuffer`、Rockchip `pinctrl`）+ `bsp`。无 VideoCore。
 
-### `x2lite.rk3128/` — Rockchip RK3128
+### `powkiddy/rk3128/` — Rockchip RK3128
 
 - **配置**：`ARCH=arm` v7、`BSP=rk3128`、`SMP=yes`，QEMU `raspi2b`。
 - **libs**：`arch_rk3128`（`dwmmc`、`framebuffer`、`sd`）+ `bsp`。无
