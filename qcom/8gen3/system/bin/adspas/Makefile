@@ -11,7 +11,7 @@ CFLAGS += -I $(BUILD_DIR)/include -I ../../../include
 OBJS = $(ARCH)/adspas.o
 TARGET = $(TARGET_DIR)/bin/adspas
 
-ADSPAS_LIBS = --start-group -lewoksys -lc -lgloss --end-group
+ADSPAS_LIBS = $(EWOK_LIBC)
 
 all: $(TARGET)
 

@@ -11,7 +11,7 @@ CFLAGS += -I $(BUILD_DIR)/include -I ../../../include
 OBJS = $(ARCH)/npupas.o
 TARGET = $(TARGET_DIR)/bin/npupas
 
-NPUPAS_LIBS = --start-group -lewoksys -lc -lgloss --end-group
+NPUPAS_LIBS = $(EWOK_LIBC)
 
 all: $(TARGET)
 

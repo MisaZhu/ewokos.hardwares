@@ -14,8 +14,7 @@ all: $(TARGET)
 
 $(TARGET): $(OBJS) $(BUILD_DIR)/lib/libewoksys.a
 	@mkdir -p $(dir $@)
-	$(LD) -Ttext=100 $(OBJS) -o $@ $(LDFLAGS) \
-		--start-group -lewoksys -lc -lgloss --end-group
+	$(LD) -Ttext=100 $(OBJS) -o $@ $(LDFLAGS) $(EWOK_LIBC)
 
 -include $(OBJS:.o=.d)
 
