@@ -84,6 +84,7 @@ typedef struct {
 
 typedef struct {
     int merge;       /* label of this scope's BSYNC */
+    int resume;      /* BSSY destination after this scope's BSYNC */
     int escapes;     /* break/continue paths that leave through this merge */
     int targeted;    /* an escaping path lands here: reset the escape register */
 } nv_scope;
@@ -916,13 +917,14 @@ static int push_scope(nv_ctx* c) {
     }
     int d = c->nscope++;
     c->scope[d].merge = nv_asm_label(c->out);
+    c->scope[d].resume = nv_asm_label(c->out);
     c->scope[d].escapes = 0;
     c->scope[d].targeted = 0;
     /* barrier registers hold garbage at kernel entry: clear before arming */
     uint32_t w[4];
     nv_bclear(w, (uint8_t)d, ct_sync(1));
     emit(c, w);
-    nv_asm_bssy(c->out, (uint8_t)d, c->scope[d].merge, nv_pt(), ct_sync(1));
+    nv_asm_bssy(c->out, (uint8_t)d, c->scope[d].resume, nv_pt(), ct_sync(1));
     return d;
 }
 
@@ -933,6 +935,9 @@ static void pop_scope(nv_ctx* c) {
     nv_asm_bind(c->out, s.merge);
     nv_bsync(w, (uint8_t)d, nv_pt(), ct_sync(5));
     emit(c, w);
+    /* NAK's bar_sync_nv places the BSSY label after BSYNC.  Branches still
+     * land on merge so every arriving lane participates in the sync. */
+    nv_asm_bind(c->out, s.resume);
     if (s.escapes) {
         /* lanes heading for an outer scope carry its depth: pass them on */
         nv_isetp(w, 0, nv_gpr((uint8_t)c->esc_reg), nv_imm((uint32_t)d),

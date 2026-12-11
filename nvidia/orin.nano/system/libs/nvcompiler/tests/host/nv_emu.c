@@ -55,6 +55,7 @@ struct nv_emu {
     uint64_t steps;
     lane_t L[LANES];
     uint32_t B[16];
+    uint32_t Btarget[16];     /* resume PCs recorded by BSSY */
     uint8_t Bpoison[16];
     uint64_t UR[64];
     uint8_t URinit[64];
@@ -420,11 +421,6 @@ struct nv_emu* nv_emu_create(const struct nv_emu_env* env, char* err, size_t err
             efail(e, "instr %u: branch target out of range", i);
             goto fail;
         }
-        if (d->op == OP_BSSY && (e->prog[d->target].op != OP_BSYNC ||
-                                 e->prog[d->target].a != d->a)) {
-            efail(e, "instr %u: BSSY B%u target is not BSYNC B%u", i, d->a, d->a);
-            goto fail;
-        }
     }
     if (env->num_gprs < 3 || env->num_gprs > 255) {
         efail(e, "declared register count %u out of range", env->num_gprs);
@@ -777,6 +773,7 @@ static int run_warp(struct nv_emu* e, unsigned first, unsigned nthreads) {
         l->tid[2] = t / (blk[0] * blk[1]);
     }
     memset(e->Bpoison, 1, sizeof(e->Bpoison));
+    memset(e->Btarget, 0xff, sizeof(e->Btarget));
     memset(e->URinit, 0, sizeof(e->URinit));
 
     uint64_t budget = 400u * 1000u * 1000u, start = e->steps;
@@ -798,13 +795,21 @@ static int run_warp(struct nv_emu* e, unsigned first, unsigned nthreads) {
                 for (unsigned k = 0; k < LANES; k++)
                     if (e->L[k].state == ST_WAIT && e->L[k].pc == pc)
                         here |= 1u << k;
-                uint32_t need = e->B[e->prog[pc].a] & ~exited;
+                unsigned bar = e->prog[pc].a;
+                uint32_t need = e->B[bar] & ~exited;
                 if (need & ~here)
                     continue;
+                uint32_t target = e->Btarget[bar];
+                if (target >= e->n || target == pc) {
+                    where(e, &e->L[i], target == pc ?
+                          "BSYNC resumes at itself on B" :
+                          "BSYNC has no resume PC on B", bar);
+                    return -1;
+                }
                 for (unsigned k = 0; k < LANES; k++)
                     if (here & (1u << k)) {
                         e->L[k].state = ST_RUN;
-                        e->L[k].pc = pc + 1;
+                        e->L[k].pc = target;
                     }
                 released = 1;
             }
@@ -836,11 +841,13 @@ static int run_warp(struct nv_emu* e, unsigned first, unsigned nthreads) {
             if (e->Bpoison[d->a])
                 where(e, &e->L[__builtin_ctz(group)], "BSSY on uncleared barrier B", d->a);
             e->B[d->a] |= group;
+            e->Btarget[d->a] = (uint32_t)d->target;
         } else if (d->op == OP_BCLEAR) {
             for (unsigned i = 0; i < LANES; i++)
                 if (e->L[i].state == ST_WAIT && e->prog[e->L[i].pc].a == d->a)
                     where(e, &e->L[i], "barrier cleared while a lane waits on B", d->a);
             e->B[d->a] = 0;
+            e->Btarget[d->a] = UINT32_MAX;
             e->Bpoison[d->a] = 0;
         }
 
