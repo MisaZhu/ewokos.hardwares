@@ -334,6 +334,10 @@ typedef struct {
     uint32_t sem_val;                        /* last released value */
     void*    rq_va;     uint64_t rq_phy;    /* engine method buffer (runqueue) */
     uint64_t rq_gpu_va;
+    /* readable scratch bound in place of NULL SSBO bases: the backend lowers
+     * null-guarded loads unconditionally, so a NULL pointer (VA 0) must still
+     * point at mapped memory; u_null_mask discards the loaded value. */
+    void*    null_va;   uint64_t null_gpu_va;
     /* GR context (ga10b_gr_ctx_prepare): golden image copy + patch + hdr */
     void*    gr_ctx_va;   uint64_t gr_ctx_phy;   uint64_t gr_ctx_gpu_va;
     void*    gr_patch_va; uint64_t gr_patch_phy; uint64_t gr_patch_gpu_va;

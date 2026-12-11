@@ -16,6 +16,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <ewoksys/klog.h>
+#include <ewoksys/sys.h>
 
 #include "ga10b.h"
 #include "ga10b_devd.h"
@@ -29,6 +30,9 @@
 #define GA10B_WARPS_PER_SM 48u
 
 static const uint16_t smem_kb[] = { 0, 8, 16, 32, 64, 100, 132, 164 };
+
+static void bind_null_ssbos(uint32_t* cb0, uint64_t null_gpu_va);
+char ga10b_last_kernel[64];
 
 static int kernel_qmd(ga10b_chan_t* ch, ga10b_module_t* m, int kernel,
                       const uint32_t grid[3], const uint32_t block[3],
@@ -51,6 +55,11 @@ struct ga10b_module {
     void* image;                       /* private copy the parser points into */
     ga10b_gmmu_t* mm;                  /* VM the code/banks were uploaded into */
     mod_kernel_t k[KUBIN_MAX_KERNELS];
+    /* Module-scope device globals: .nv.global.init contents + .nv.global
+     * zeroed in one buffer; bank-4 relocs patch its GPU VA into the banks. */
+    void* global_cpu_va;
+    uint64_t global_gpu_va;
+    uint32_t global_size;
 };
 
 int ga10b_buf_alloc(ga10b_gmmu_t* mm, uint32_t size, void** va,
@@ -90,10 +99,30 @@ ga10b_module_t* ga10b_module_load(ga10b_gmmu_t* mm, const void* image,
     memcpy(m->image, image, size);
     m->mm = mm;
     int parse_rc = cubin_parse(&m->img, m->image, size);
-    if (parse_rc != KUBIN_OK || cubin_needs_relocation(&m->img)) {
+    /* Accept device-global cubins only when every relocation is the bank-4
+     * R_CUDA_64 pattern resolved below; anything else stays refused. */
+    if (parse_rc != KUBIN_OK ||
+        (cubin_needs_relocation(&m->img) && !cubin_reloc_supported(&m->img))) {
         klog("ga10b: cubin rejected (%u bytes) parse=%d kernels=%d reloc=%d\n",
              size, parse_rc, m->img.nkernels, cubin_needs_relocation(&m->img));
         goto fail;
+    }
+    /* Module-scope device storage, uploaded before the constant banks so
+     * the bank-4 address table can be patched with its GPU VA.  Uncached
+     * like the banks: the SM reads it with plain global loads. */
+    m->global_size = cubin_global_size(&m->img);
+    if (m->global_size != 0) {
+        if (ga10b_buf_alloc(mm, m->global_size, &m->global_cpu_va,
+                            &m->global_gpu_va, 0) != 0)
+            goto fail;
+        memset(m->global_cpu_va, 0, m->global_size);
+        if (m->img.global_init_size != 0)
+            memcpy(m->global_cpu_va, m->img.global_init,
+                   m->img.global_init_size);
+        klog("ga10b: globals %u bytes va=%llx init=%u bss=%u relocs=%u\n",
+             m->global_size, (unsigned long long)m->global_gpu_va,
+             m->img.global_init_size, m->img.global_bss_size,
+             m->img.nreloc_entries);
     }
     for (int i = 0; i < m->img.nkernels; i++) {
         const struct cubin_kernel* k = &m->img.kernels[i];
@@ -103,6 +132,15 @@ ga10b_module_t* ga10b_module_load(ga10b_gmmu_t* mm, const void* image,
             goto fail;
         mk->code_cpu_va = code;
         memcpy(code, k->text, k->text_size);
+        /* The GMMU maps code non-coherent (NCOH): the GPU instruction fetch
+         * reads DRAM, not the CPU cache.  Clean the dirty code lines to DRAM
+         * so the SM fetches the real SASS, not stale zeros (CTA stall pc=0).
+         * gpud runs at EL0, so use the kernel cache-maintenance syscall. */
+        sys_cache_op(code, k->text_size, SYS_CACHE_OP_CLEAN);
+        klog("ga10b: MAP %s code_va=%llx text=%u\n",
+             k->name, (unsigned long long)mk->code_va, k->text_size);
+        if (!strcmp(k->name, "gemv"))
+            ga10b_gmmu_dump(mm, mk->code_va);
         /* constant banks: kernel-owned first, else the module-wide one */
         for (uint32_t b = 0; b < KUBIN_NUM_CBANKS; b++) {
             const struct cubin_cbank* src =
@@ -119,6 +157,19 @@ ga10b_module_t* ga10b_module_load(ga10b_gmmu_t* mm, const void* image,
                 goto fail;
             if (src->size != 0 && src->data != NULL)
                 memcpy(mk->bank_va[b], src->data, src->size);
+            /* Relocations resolve against the module-wide banks only; a
+             * kernel-owned bank of the same index replaces it wholesale
+             * (and would carry its own, refused, relocation sections). */
+            if (src == &m->img.cbank[b]) {
+                for (uint32_t r = 0; r < m->img.nreloc_entries; r++) {
+                    const struct cubin_reloc* rel = &m->img.relocs[r];
+                    if (rel->bank != (int)b || !rel->supported)
+                        continue;
+                    uint64_t val = m->global_gpu_va + rel->global_offset +
+                                   rel->addend;
+                    memcpy((uint8_t*)mk->bank_va[b] + rel->offset, &val, 8);
+                }
+            }
         }
         /* FNV-1a of the SASS: compare against the host build of the same
          * shader to tell an on-device miscompile from a GPU-side fault */
@@ -133,6 +184,12 @@ ga10b_module_t* ga10b_module_load(ga10b_gmmu_t* mm, const void* image,
     __asm__ volatile("dsb sy" ::: "memory");
     return m;
 fail:
+    if (m->global_cpu_va != NULL) {
+        if (m->global_gpu_va != 0)
+            ga10b_gmmu_unmap_free(mm, m->global_gpu_va,
+                                  (m->global_size + 4095u) & ~4095u);
+        ga10b_dma_free(m->global_cpu_va);
+    }
     free(m->image);
     free(m);
     return NULL;
@@ -181,6 +238,8 @@ int ga10b_kernel_launch_dyn(ga10b_chan_t* ch, ga10b_module_t* m, int kernel,
         cb0[CB0_GRID_DIM / 4u + i] = grid[i];
     }
     cb0[CB0_STACK_PTR / 4u] = (local + 0xfu) & ~0xfu;
+    if (k->param_base == 0)   /* kudacc SSBO-base layout only */
+        bind_null_ssbos(cb0, ch->null_gpu_va);
     return kernel_submit(ch, m, kernel, grid, block, dyn_smem);
 }
 
@@ -211,6 +270,16 @@ static int kernel_qmd(ga10b_chan_t* ch, ga10b_module_t* m, int kernel,
         klog("ga10b: QMD build failed for %s\n", k->name);
         return -1;
     }
+    snprintf(ga10b_last_kernel, sizeof ga10b_last_kernel, "%s", k->name);
+    if (!strcmp(k->name, "gemv") || !strcmp(k->name, "rmsnorm")) {
+        klog("ga10b: KQMD %s reg=%u pb=0x%x pt=%u sh=%u fr=%u ms=%u\n", k->name,
+             k->reg_count, k->param_base, k->param_total, k->shared_size,
+             k->frame_size, k->min_stack);
+        for (int wi = 0; wi < 64; wi++)
+            klog("ga10b: KQMD %s w[%d]=%08x\n", k->name, wi, q->w[wi]);
+    }
+    klog("ga10b: QMD %s shared=%u block=%ux%ux%u grid=%u pay=%u\n",
+         k->name, k->shared_size, block[0], block[1], block[2], grid[0], l.payload);
     return 0;
 }
 
@@ -267,11 +336,26 @@ int ga10b_kernel_queue_dyn(ga10b_chan_t* ch, ga10b_module_t* m, int kernel,
         cb0[CB0_GRID_DIM / 4u + i] = grid[i];
     }
     cb0[CB0_STACK_PTR / 4u] = (local + 0xfu) & ~0xfu;
+    if (k->param_base == 0)   /* kudacc SSBO-base layout only */
+        bind_null_ssbos(cb0, ch->null_gpu_va);
     memcpy(slot, cb0, size);
     struct kuda_qmd q;
     if (kernel_qmd(ch, m, kernel, grid, block, dyn_smem, slot_gpu_va, &q) != 0)
         return -1;
     return ga10b_compute_queue(ch, q.w);
+}
+
+/* Bind NULL SSBO bases (VA 0) to the channel's readable scratch: the backend
+ * lowers null-guarded loads unconditionally, so the load needs mapped memory
+ * even when u_null_mask discards its result.  A valid GPU VA is never 0, so a
+ * zero base unambiguously means a NULL (or unused) pointer argument. */
+static void bind_null_ssbos(uint32_t* cb0, uint64_t null_gpu_va)
+{
+    for (uint32_t i = 0; i < NV_MAX_SSBO; i++) {
+        uint64_t* slot = (uint64_t*)((uint8_t*)cb0 + NV_SSBO_BASE_OFF + i * 8u);
+        if (*slot == 0)
+            *slot = null_gpu_va;
+    }
 }
 
 /* Launch a compiler-generated compute kernel (nvcompiler cubin).  Unlike the
@@ -338,6 +422,12 @@ const char* ga10b_devd_kernel_name(const ga10b_module_t* m, int kid) {
 void ga10b_dev_module_free(ga10b_module_t* m) {
     if (m == NULL)
         return;
+    if (m->global_cpu_va != NULL) {
+        if (m->global_gpu_va != 0)
+            ga10b_gmmu_unmap_free(m->mm, m->global_gpu_va,
+                                  (m->global_size + 4095u) & ~4095u);
+        ga10b_dma_free(m->global_cpu_va);
+    }
     for (int i = 0; i < m->img.nkernels; i++) {
         mod_kernel_t* mk = &m->k[i];
         if (mk->code_va != 0) {

@@ -502,28 +502,67 @@ void nv_lds(uint32_t out[4], uint8_t dst, nv_src addr, int32_t offset,
     set_dst(out, dst);
     uint8_t ar = (addr.kind == NV_SRC_ZERO) ? NV_RZ : addr.reg;
     nv_set_field(out, 24, 32, ar);
-    nv_set_field(out, 32, 38, NV_URZ);
     nv_set_field(out, 73, 76, mt);
     nv_set_field(out, 78, 80, 0);
     nv_set_field(out, 87, 88, 0);
     nv_set_field(out, 40, 64, (uint32_t)offset);
-    nv_set_field(out, 91, 92, 1);
+    /* shared offset form (nvcc LDS [R+imm]): no uniform base, bit91=0.
+     * The uniform-base form (URZ + bit91=1) makes the hardware treat the
+     * register as a 64-bit generic address -> OOR_ADDR on a shared offset. */
+    nv_set_field(out, 91, 92, 0);
     finish(out, c);
 }
 
 void nv_sts(uint32_t out[4], nv_src addr, nv_src data, int32_t offset,
             enum nvmt mt, nv_ctrl c) {
     memset(out, 0, 16);
-    nv_set_field(out, 0, 12, 0x988);
+    /* 0x388 = shared immediate-offset form (nvcc STS [R+imm]); 0x988 is the
+     * uniform-base/generic form which faults OOR_ADDR on a shared offset. */
+    nv_set_field(out, 0, 12, 0x388);
     uint8_t ar = (addr.kind == NV_SRC_ZERO) ? NV_RZ : addr.reg;
     nv_set_field(out, 24, 32, ar);
     uint8_t dr = (data.kind == NV_SRC_ZERO) ? NV_RZ : data.reg;
     nv_set_field(out, 32, 40, dr);
-    nv_set_field(out, 64, 70, NV_URZ);
     nv_set_field(out, 73, 76, mt);
     nv_set_field(out, 78, 80, 0);
     nv_set_field(out, 40, 64, (uint32_t)offset);
-    nv_set_field(out, 91, 92, 1);
+    nv_set_field(out, 91, 92, 0);
+    finish(out, c);
+}
+
+/* ---- SHFL (hardware warp shuffle, sm_87) ---------------------------------
+ * IDX: opcode 0x589, lane register in bits[32:40].  UP/DOWN/BFLY: opcode
+ * 0xf89, mode base in bits[56:64] (DOWN 0x08, BFLY 0x0c), delta packed into
+ * bits[48:64]; clamp (max lane, 0x1f for full warp) in bits[40:48].  Guard
+ * predicate PT, dst[16:24], source value[24:32].  Encoding matched against
+ * nvcc sm_87 output. */
+static int shfl_log2(uint32_t v) { int l = 0; while (v > 1) { v >>= 1; l++; } return l; }
+
+void nv_shfl(uint32_t out[4], uint8_t dst, uint8_t src, int mode,
+             nv_src delta, uint32_t clamp, nv_ctrl c) {
+    memset(out, 0, 16);
+    /* mode: 0=IDX 1=UP 2=DOWN 3=BFLY */
+    nv_set_field(out, 0, 12, mode == 0 ? 0x589 : 0xf89);
+    set_dst(out, dst);
+    nv_set_field(out, 24, 32, src);
+    nv_set_field(out, 40, 48, clamp);
+    if (mode == 0) {
+        nv_set_field(out, 32, 40, delta.reg);
+    } else {
+        uint32_t base = mode == 3 ? 0x0c : mode == 2 ? 0x08 : 0x04;
+        if (delta.kind == NV_SRC_IMM) {
+            uint32_t d = delta.imm;
+            int lg = shfl_log2(d);
+            uint32_t b3 = base + (d >= 8 ? (uint32_t)(lg - 2) : 0);
+            uint32_t b2 = d < 8 ? (0x20u << lg) : 0;
+            nv_set_field(out, 48, 56, b2);
+            nv_set_field(out, 56, 64, b3);
+        } else {
+            nv_set_field(out, 32, 40, delta.reg);
+            nv_set_field(out, 56, 64, base);
+        }
+    }
+    out[2] = 0x000e0000u;   /* SHFL lane-select field (nvcc constant) */
     finish(out, c);
 }
 

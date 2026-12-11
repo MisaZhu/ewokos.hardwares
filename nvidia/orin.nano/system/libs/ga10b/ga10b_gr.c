@@ -1566,11 +1566,15 @@ void ga10b_gr_launch_postmortem(void) {
      * 0x9 illegal encoding, 0xd out-of-range register, 0xe out-of-range
      * address, 0x10 invalid address space, 0x17 MMU fault ... */
     for (uint32_t t = 0; t < gr.tpc_total && t < GA10B_MAX_TPC_PER_GPC; t++)
-        klog("ga10b: tpc%u sm0 warp_esr=%08x pc=%08x global_esr=%08x tpc_exc=%08x\n",
+        klog("ga10b: tpc%u sm0 warp_esr=%08x pc=%08x global_esr=%08x tpc_exc=%08x sm1_esr=%08x sm1_pc=%08x\n",
              t, ga10b_rd(0x00504730u + t * GA10B_TPC_STRIDE),
              ga10b_rd(0x00504738u + t * GA10B_TPC_STRIDE),
              ga10b_rd(0x00504734u + t * GA10B_TPC_STRIDE),
-             ga10b_rd(0x00504508u + t * GA10B_TPC_STRIDE));
+             ga10b_rd(0x00504508u + t * GA10B_TPC_STRIDE),
+             ga10b_rd(0x00505730u + t * GA10B_TPC_STRIDE),
+             ga10b_rd(0x00505738u + t * GA10B_TPC_STRIDE));
+    klog("ga10b: SMS warp_mask=%08x global_esr=%08x\n",
+         ga10b_rd(0x00419ea8u), ga10b_rd(0x00419eb4u));
 }
 
 /* the dispatch methods of one QMD; 0 when its local memory cannot be served */

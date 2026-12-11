@@ -437,8 +437,9 @@ int ga10b_dev_launch_queue(ga10b_module_t* m, int kernel,
                            void* const* args, uint32_t dyn_smem) {
     if (dev.state != 1)
         return -1;
-    return ga10b_kernel_queue_dyn(&dev.ch, m, kernel, grid, block, args,
-                                  dyn_smem);
+    /* DEBUG: force synchronous dispatch to isolate queued-ring vs barrier */
+    return ga10b_kernel_launch_dyn(&dev.ch, m, kernel, grid, block, args,
+                                   dyn_smem);
 }
 
 int ga10b_dev_launch_drain(uint32_t* retired) {

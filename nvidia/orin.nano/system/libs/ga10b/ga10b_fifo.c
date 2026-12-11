@@ -27,9 +27,11 @@
  * real in DMA memory; only the MMIO handshake is logged, not executed.
  */
 
+extern char ga10b_last_kernel[64];
 #include <string.h>
 
 #include <ewoksys/klog.h>
+#include <ewoksys/sys.h>
 
 #include "ga10b.h"
 #include "ga10b_regs.h"
@@ -407,6 +409,18 @@ int ga10b_chan_create(ga10b_gmmu_t* mm, ga10b_chan_t* ch,
         goto fail;
     }
 
+    /* readable scratch for NULL SSBO bases (null-guarded loads are lowered
+     * unconditionally; u_null_mask discards the value).  4MB covers the
+     * largest vocab-row offset. */
+    if (ga10b_buf_alloc(mm, 4u * 1024u * 1024u, &ch->null_va,
+                        &ch->null_gpu_va, 1) != 0 || ch->null_gpu_va == 0) {
+        klog("ga10b: chan null scratch alloc failed\n");
+        goto fail;
+    }
+    memset(ch->null_va, 0, 4u * 1024u * 1024u);
+    sys_cache_op(ch->null_va, 4u * 1024u * 1024u, SYS_CACHE_OP_CLEAN);
+
+
     ch->chid = rl->next_chid++;
     ch->tsgid = rl->next_tsgid++;
     chan_init_instance(ch);
@@ -488,7 +502,7 @@ int ga10b_chan_wait_sem(ga10b_chan_t* ch, uint32_t val, uint32_t tries) {
     if (*sem >= val)
         return 0;
     if (tries != 0u)
-        klog("ga10b: sem timeout want=%u got=%u\n", val, *sem);
+        klog("ga10b: sem timeout want=%u got=%u last=%s\n", val, *sem, ga10b_last_kernel);
     return -1;
 }
 
@@ -517,5 +531,6 @@ void ga10b_chan_destroy(ga10b_chan_t* ch) {
     ga10b_dma_free(ch->gr_ctx_va);
     ga10b_dma_free(ch->gr_patch_va);
     ga10b_dma_free(ch->gr_hdr_va);
+    ga10b_dma_free(ch->null_va);
     memset(ch, 0, sizeof(*ch));
 }
