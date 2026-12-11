@@ -9,6 +9,7 @@
  * binary-image hook with the same parse.
  */
 #include "internal.h"
+#include <stdio.h>
 #include "cubin.h"
 #include "orin_kuda_bsp.h"
 #include <stdlib.h>
@@ -43,9 +44,13 @@ CUresult orin_module_parse(CUmodule mod, const void *image, size_t size_hint,
         return KUDA_ERROR_NO_BINARY_FOR_GPU;
     }
     /* Module-scope device globals need .nv.global storage plus relocation
-     * of the bank-4 address table; refuse them until the loader does that,
+     * of the bank-4 address table.  The GA10B upload implements the bank-4
+     * R_CUDA_64 pattern (cubin_reloc_supported); refuse anything else
      * rather than run code that reads unrelocated addresses. */
-    if (cubin_needs_relocation(&img)) {
+    if (cubin_needs_relocation(&img) && !cubin_reloc_supported(&img)) {
+        printf("DBG reloc nrelocs=%u ginit=%u gbss=%u nk=%u sm=%u size=%u\n",
+               img.nrelocs, img.global_init_size, img.global_bss_size,
+               img.nkernels, img.sm, img.size);
         free(copy);
         return KUDA_ERROR_NOT_SUPPORTED;
     }

@@ -220,6 +220,11 @@ void nv_lds(uint32_t out[4], uint8_t dst, nv_src addr, int32_t offset,
             enum nvmt mt, nv_ctrl c);
 void nv_sts(uint32_t out[4], nv_src addr, nv_src data, int32_t offset,
             enum nvmt mt, nv_ctrl c);
+/* hardware warp shuffle: mode 0=IDX 1=UP 2=DOWN 3=BFLY(XOR); delta is a lane
+ * register (IDX) or a delta register / power-of-two immediate (UP/DOWN/BFLY);
+ * clamp is the max lane index (0x1f for a full 32-lane warp). */
+void nv_shfl(uint32_t out[4], uint8_t dst, uint8_t src, int mode,
+             nv_src delta, uint32_t clamp, nv_ctrl c);
 /* constant load: LDC (per-thread) / ULDC (uniform) */
 void nv_ldc(uint32_t out[4], uint8_t dst, nv_src offset, uint8_t cbuf,
             uint32_t cb_off, enum nvmt mt, nv_ctrl c);

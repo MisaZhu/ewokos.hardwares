@@ -49,8 +49,9 @@ static void check_resume_targets(const struct nv_be_result* be, int need_sync) {
     CK(!need_sync || bssy > 0);
 }
 
-static void check_cubin(struct nv_be_result* be, const char* name) {
-    check_resume_targets(be, 1);
+static void check_cubin(struct nv_be_result* be, const char* name,
+                        int need_sync) {
+    check_resume_targets(be, need_sync);
     uint32_t need = nv_cubin_build(be->bin, be->bin_words, &be->meta, name,
                                    NULL, 0, NULL, 0, NULL, 0);
     CK(need > 0);
@@ -70,14 +71,14 @@ static void check_cubin(struct nv_be_result* be, const char* name) {
     free(buf);
 }
 
-static void compile(nir_shader* s, const char* name) {
+static void compile(nir_shader* s, const char* name, int need_sync) {
     struct nv_be_result be;
     char log[1024] = {0};
     if (!nv_be_compile_compute(s, &be, 1, log, sizeof(log))) {
         fprintf(stderr, "COMPILE FAIL %s: %s\n", name, log);
         exit(1);
     }
-    check_cubin(&be, name);
+    check_cubin(&be, name, need_sync);
     nv_be_result_free(&be);
     ralloc_free(s);
 }
@@ -212,7 +213,7 @@ int main(void) {
         nir_pop_if(&b, nif);
         nir_def* r = nir_if_phi(&b, a, e);
         nir_store_shared(&b, r, nir_imm_int(&b, 0), .base = 0);
-        compile(s, "if_else_phi");
+        compile(s, "if_else_phi", 1);
     }
     /* early_return: if (tid.x >= 4) return; store_shared(f2i(i2f(x)+1)) */
     {
@@ -227,7 +228,8 @@ int main(void) {
         nir_pop_if(&b, nif);
         nir_def* f = nir_fadd(&b, nir_i2f32(&b, x), nir_imm_float(&b, 1.0f));
         nir_store_shared(&b, nir_f2i32(&b, f), nir_imm_int(&b, 0), .base = 0);
-        compile(s, "early_return");
+        /* A lone return lowers to a predicated EXIT, so no scope is opened. */
+        compile(s, "early_return", 0);
     }
     /* loop_break: loop { x = load_shared(0); if (x >= 4) break;
      *               store_shared(x + 1, 0) }  (counter in shared, no SSA phi) */
@@ -245,7 +247,7 @@ int main(void) {
         nir_store_shared(&b, nir_iadd(&b, x, nir_imm_int(&b, 1)),
                          nir_imm_int(&b, 0), .base = 0);
         nir_pop_loop(&b, loop);
-        compile(s, "loop_break");
+        compile(s, "loop_break", 1);
     }
     const unsigned sizes[] = {1, 17, 32, 64, 256};
     for (unsigned i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++)

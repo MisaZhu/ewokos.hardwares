@@ -87,7 +87,13 @@ typedef struct {
     int resume;      /* BSSY destination after this scope's BSYNC */
     int escapes;     /* break/continue paths that leave through this merge */
     int targeted;    /* an escaping path lands here: reset the escape register */
+    int is_loop;     /* single-scope loop: continue lanes redirect to head */
+    int head;        /* loop head label (continue target) */
 } nv_scope;
+
+/* esc_reg high bit marks a continue escape (redirect to loop head at the loop
+ * scope); the low bits carry the target scope depth. */
+#define NV_CONT_FLAG 0x80000000u
 
 typedef struct {
     nir_function_impl* impl;
@@ -119,6 +125,8 @@ typedef struct {
     nv_scope scope[NV_MAX_SCOPE];
     int nscope;
     int loop_scope[NV_MAX_SCOPE];
+    int loop_head[NV_MAX_SCOPE];   /* head label of each open loop (continue target) */
+    int loop_uniform[NV_MAX_SCOPE];/* warp-uniform loop: plain BRA, no BSSY/BSYNC */
     int nloop_scope;
     uint8_t ssbo_used[NV_MAX_SSBO];
 } nv_ctx;
@@ -134,25 +142,53 @@ static void fail(nv_ctx* c, const char* fmt, ...) {
 }
 
 /* ---- scheduling control ------------------------------------------------- */
+/* Dependency-tracked scoreboard on B0: memory ops (LDG/STG/SHFL) signal B0
+ * and raise mem_pending; the next ALU waits B0 then clears it.  ALU-after-ALU
+ * uses a conservative fixed delay (15) with no barrier wait, so B0 is held
+ * only transiently across a memory op, not permanently across the loop
+ * back-edge.  BSSY/BSYNC/branch always wait B0 so memory results retire. */
+static int g_mem_pending;
 static nv_ctrl ct_make(int has_dst, int has_src, int delay) {
     nv_ctrl k = nv_ctrl_none();
-    k.wt_mask = 0x3;
-    if (has_dst) k.wr_bar = 0;
-    if (has_src) k.rd_bar = 1;
-    k.delay = (uint8_t)delay;
+    (void)has_dst; (void)has_src; (void)delay;
+    k.wt_mask = g_mem_pending ? 0x20 : 0;
+    g_mem_pending = 0;
+    k.delay = 15;
     return k;
 }
 static nv_ctrl ct_alu(void)   { return ct_make(1, 1, 6); }
+static nv_ctrl ct_shfl(void) {
+    nv_ctrl k = nv_ctrl_none();
+    k.wt_mask = 0x20;
+    k.wr_bar = 5; k.rd_bar = 5; k.delay = 2; k.yld = 1;
+    g_mem_pending = 1;
+    return k;
+}
 static nv_ctrl ct_pred(void)  { return ct_make(1, 1, 13); }
 static nv_ctrl ct_nosrc(void) { return ct_make(1, 0, 6); }
-static nv_ctrl ct_store(void) { return ct_make(0, 1, 4); }
+static nv_ctrl ct_store(void) {
+    nv_ctrl k = nv_ctrl_none();
+    k.wt_mask = 0x20;
+    k.rd_bar = 5; k.delay = 4;
+    g_mem_pending = 1;
+    return k;
+}
+static nv_ctrl ct_mem(void) {
+    nv_ctrl k = nv_ctrl_none();
+    k.wt_mask = 0x20;
+    k.wr_bar = 5; k.rd_bar = 5; k.delay = 6;
+    g_mem_pending = 1;
+    return k;
+}
 static nv_ctrl ct_branch(void) {
     nv_ctrl k = nv_ctrl_none();
-    k.wt_mask = 0x3f; k.delay = 5; k.yld = 1;
+    k.wt_mask = 0x20;
+    k.delay = 5; k.yld = 1;
     return k;
 }
 static nv_ctrl ct_sync(int delay) {
     nv_ctrl k = nv_ctrl_none();
+    k.wt_mask = 0x20;
     k.delay = (uint8_t)delay; k.yld = 1;
     return k;
 }
@@ -726,11 +762,16 @@ static int ssbo_block(nv_ctx* c, nir_src src) {
 /* 64-bit address base + offset in the even-aligned scratch pair R0:R1 */
 static int ssbo_addr_pair(nv_ctx* c, int block, opnd off) {
     uint32_t w[4];
+    uint32_t base = NV_SSBO_BASE_OFF + (uint32_t)block * 8;
     c->ntmp = 2;
     e_mov(c, 0, s_any(off));
     e_mov(c, 1, nv_imm(1));
-    nv_imad_wide(w, 0, nv_gpr(0), nv_gpr(1),
-                 nv_cb(0, NV_SSBO_BASE_OFF + (uint32_t)block * 8), 0, ct_alu());
+    /* R0:R1 = offset*1 + base_low as a 64-bit result (carry lands in R1) */
+    nv_imad_wide(w, 0, nv_gpr(0), nv_gpr(1), nv_cb(0, base), 0, ct_alu());
+    emit(c, w);
+    /* the SSBO base is a full 64-bit GPU VA: add the high half (c[base+4])
+     * into R1, else the VA window high bits are dropped -> MMU fault */
+    nv_iadd3(w, 1, nv_gpr(1), nv_cb(0, base + 4), nv_zero(), ct_alu());
     emit(c, w);
     return 0;
 }
@@ -801,7 +842,7 @@ static void emit_intrinsic(nv_ctx* c, nir_intrinsic_instr* intr) {
         for (unsigned i = 0; i < ncomp; i++) {
             nv_ldg(w, (uint8_t)(dr + (int)i), nv_gpr((uint8_t)ap), 1,
                    nv_ugpr64((uint8_t)ur), (int32_t)(4 * i), NV_MT_B32,
-                   NV_ORD_WEAK, NV_EV_NORMAL, 0, ct_alu());
+                   NV_ORD_WEAK, NV_EV_NORMAL, 0, ct_mem());
             emit(c, w);
         }
         return;
@@ -824,6 +865,27 @@ static void emit_intrinsic(nv_ctx* c, nir_intrinsic_instr* intr) {
             nv_stg(w, nv_gpr((uint8_t)ap), 1, nv_ugpr64((uint8_t)ur), data,
                    (int32_t)(4 * i), NV_MT_B32, NV_ORD_WEAK, NV_EV_NORMAL,
                    ct_store());
+            emit(c, w);
+        }
+        return;
+    }
+    case nir_intrinsic_shuffle:
+    case nir_intrinsic_shuffle_xor:
+    case nir_intrinsic_shuffle_up:
+    case nir_intrinsic_shuffle_down: {
+        int mode = intr->intrinsic == nir_intrinsic_shuffle ? 0 :
+                   intr->intrinsic == nir_intrinsic_shuffle_up ? 1 :
+                   intr->intrinsic == nir_intrinsic_shuffle_down ? 2 : 3;
+        uint32_t dimm;
+        nv_src delta;
+        if (eval_const_comp(intr->src[1].ssa, 0, &dimm))
+            delta = nv_imm(dimm);
+        else
+            delta = s_reg(c, get_opnd(c, intr->src[1].ssa, 0));
+        for (unsigned i = 0; i < ncomp; i++) {
+            nv_src val = s_reg(c, get_opnd(c, intr->src[0].ssa, i));
+            nv_shfl(w, (uint8_t)(dr + (int)i), val.reg, mode, delta, 0x1f,
+                    ct_shfl());
             emit(c, w);
         }
         return;
@@ -910,21 +972,30 @@ static void e_bra_if(nv_ctx* c, int label, nv_pred guard) {
         nv_set_guard(c->out->w[c->out->n - 1], guard);
 }
 
+/* GA10B has 16 convergence/scoreboard barriers per warp (B0..B15, as nvcc
+ * clears at entry).  The serial scheduler occupies B0; BSSY divergence
+ * barriers live in B1..B15, indexed by scope depth + 1. */
+#define NV_BSSY_BASE 0
+#define NV_BSSY_MAX  5    /* B0..B4; memory scoreboard on B5 */
+
 static int push_scope(nv_ctx* c) {
-    if (c->nscope >= NV_MAX_SCOPE) {
-        fail(c, "control flow nested deeper than %d", NV_MAX_SCOPE);
+    if (c->nscope >= NV_BSSY_MAX) {
+        fail(c, "control flow nested deeper than %d", NV_BSSY_MAX);
         return 0;
     }
     int d = c->nscope++;
+    int bar = d + NV_BSSY_BASE;
     c->scope[d].merge = nv_asm_label(c->out);
     c->scope[d].resume = nv_asm_label(c->out);
     c->scope[d].escapes = 0;
     c->scope[d].targeted = 0;
+    c->scope[d].is_loop = 0;
+    c->scope[d].head = -1;
     /* barrier registers hold garbage at kernel entry: clear before arming */
     uint32_t w[4];
-    nv_bclear(w, (uint8_t)d, ct_sync(1));
+    nv_bclear(w, (uint8_t)bar, ct_sync(1));
     emit(c, w);
-    nv_asm_bssy(c->out, (uint8_t)d, c->scope[d].resume, nv_pt(), ct_sync(1));
+    nv_asm_bssy(c->out, (uint8_t)bar, c->scope[d].resume, nv_pt(), ct_sync(1));
     return d;
 }
 
@@ -933,36 +1004,78 @@ static void pop_scope(nv_ctx* c) {
     nv_scope s = c->scope[d];
     uint32_t w[4];
     nv_asm_bind(c->out, s.merge);
-    nv_bsync(w, (uint8_t)d, nv_pt(), ct_sync(5));
+    nv_bsync(w, (uint8_t)(d + NV_BSSY_BASE), nv_pt(), ct_sync(5));
     emit(c, w);
     /* NAK's bar_sync_nv places the BSSY label after BSYNC.  Branches still
      * land on merge so every arriving lane participates in the sync. */
     nv_asm_bind(c->out, s.resume);
     if (s.escapes) {
-        /* lanes heading for an outer scope carry its depth: pass them on */
-        nv_isetp(w, 0, nv_gpr((uint8_t)c->esc_reg), nv_imm((uint32_t)d),
+        /* lanes heading for an outer scope carry its depth in the low bits of
+         * esc_reg (high bit = continue): pass them on to the enclosing merge */
+        c->ntmp = 0;
+        int t = tmp_reg(c);
+        nv_lop3(w, (uint8_t)t, nv_gpr((uint8_t)c->esc_reg),
+                nv_imm(0x7fffffffu), nv_zero(), 0xc0, nv_pt(), ct_alu());
+        emit(c, w);
+        nv_isetp(w, 0, nv_gpr((uint8_t)t), nv_imm((uint32_t)d),
                  NV_ICMP_LT, NV_SET_AND, nv_pt(), 0, 0, ct_pred());
         emit(c, w);
         e_bra_if(c, c->scope[d - 1].merge, nv_p(0));
+        if (s.is_loop) {
+            /* continue lanes reaching the loop scope redirect to the head */
+            nv_lop3(w, (uint8_t)t, nv_gpr((uint8_t)c->esc_reg),
+                    nv_imm(NV_CONT_FLAG), nv_zero(), 0xc0, nv_pt(), ct_alu());
+            emit(c, w);
+            nv_isetp(w, 0, nv_gpr((uint8_t)t), nv_zero(),
+                     NV_ICMP_NE, NV_SET_AND, nv_pt(), 0, 0, ct_pred());
+            emit(c, w);
+            e_bra_if(c, s.head, nv_p(0));
+        }
     }
     if (s.targeted)
         e_mov(c, c->esc_reg, nv_imm(0xffffffffu));
 }
 
-/* leave for scope `target` through every enclosing merge point */
-static void emit_escape(nv_ctx* c, int target) {
+/* leave for scope `target` through every enclosing merge point.  cont marks
+ * a continue: esc_reg carries NV_CONT_FLAG so the loop scope redirects it to
+ * the head instead of the exit. */
+static void emit_escape_ex(nv_ctx* c, int target, int cont, nv_pred guard,
+                           int guarded) {
     int inner = c->nscope - 1;
     if (target < 0 || target > inner) {
         fail(c, "jump to a scope that is not open");
         return;
     }
-    if (target != inner) {
-        e_mov(c, c->esc_reg, nv_imm((uint32_t)target));
+    uint32_t val = (uint32_t)target | (cont ? NV_CONT_FLAG : 0u);
+    if (target != inner || cont) {
+        if (guarded) {
+            uint32_t w[4];
+            nv_mov(w, (uint8_t)c->esc_reg, nv_imm(val), ct_alu());
+            nv_set_guard(w, guard);
+            emit(c, w);
+        } else {
+            e_mov(c, c->esc_reg, nv_imm(val));
+        }
         for (int i = inner; i > target; i--)
             c->scope[i].escapes++;
         c->scope[target].targeted = 1;
+        c->scope[target].escapes++;   /* continue lands at loop scope merge */
     }
-    e_bra(c, c->scope[inner].merge);
+    if (guarded)
+        e_bra_if(c, c->scope[inner].merge, guard);
+    else
+        e_bra(c, c->scope[inner].merge);
+}
+
+static void emit_escape(nv_ctx* c, int target) {
+    emit_escape_ex(c, target, 0, nv_pt(), 0);
+}
+
+/* Guarded escape: only lanes satisfying `guard` leave for `target`; the rest
+ * fall through.  esc_reg is written under the same guard so non-escaping
+ * lanes keep the sentinel and are not mistaken for escapees at pop_scope. */
+static void emit_escape_guarded(nv_ctx* c, int target, nv_pred guard) {
+    emit_escape_ex(c, target, 0, guard, 1);
 }
 
 typedef struct {
@@ -1076,8 +1189,16 @@ static void emit_block(nv_ctx* c, nir_block* block) {
             fail(c, "break/continue outside a loop");
             break;
         }
-        emit_escape(c, c->loop_scope[c->nloop_scope - 1] +
-                       (jump->type == nir_jump_continue ? 1 : 0));
+        if (c->loop_uniform[c->nloop_scope - 1]) {
+            /* uniform loop: plain branch, no convergence escape */
+            int lbl = (jump->type == nir_jump_continue)
+                          ? c->loop_head[c->nloop_scope - 1]
+                          : c->loop_scope[c->nloop_scope - 1];
+            e_bra(c, lbl);
+        } else {
+            emit_escape(c, c->loop_scope[c->nloop_scope - 1] +
+                           (jump->type == nir_jump_continue ? 1 : 0));
+        }
         break;
     default:
         fail(c, "unsupported jump type %d", jump->type);
@@ -1103,8 +1224,140 @@ static bool list_is_trivial(struct exec_list* list) {
     return true;
 }
 
+/* If `list` is a single block holding exactly one jump instruction, return
+ * it; else NULL.  Used to predicate simple `if (cond) break/continue/return;`
+ * guards without spending a BSSY barrier (the jump escapes to the enclosing
+ * loop scope, which already has one). */
+static nir_jump_instr* sole_jump(struct exec_list* list) {
+    if (!exec_list_is_singular(list))
+        return NULL;
+    nir_cf_node* first = exec_node_data(nir_cf_node, exec_list_get_head(list),
+                                        node);
+    if (first->type != nir_cf_node_block)
+        return NULL;
+    nir_block* b = nir_cf_node_as_block(first);
+    nir_instr* only = NULL;
+    nir_foreach_instr(instr, b) {
+        if (only != NULL)
+            return NULL;
+        only = instr;
+    }
+    if (only != NULL && only->type == nir_instr_type_jump)
+        return nir_instr_as_jump(only);
+    return NULL;
+}
+
+/* Conservative warp-uniform test: a value is uniform if it is constant or
+ * derives only from uniforms / workgroup ids.  Lane-dependent sources
+ * (local_invocation_id, SSBO data, shuffles, phis) make it divergent.  A
+ * uniform `if` splits no lanes, so it needs no BSSY divergence barrier. */
+static bool is_uniform_def(nir_def* def, int depth) {
+    if (depth > 32 || def == NULL)
+        return false;
+    nir_instr* instr = nir_def_instr(def);
+    if (instr == NULL)
+        return false;
+    switch (instr->type) {
+    case nir_instr_type_load_const:
+    case nir_instr_type_undef:
+        return true;
+    case nir_instr_type_intrinsic: {
+        nir_intrinsic_instr* intr = nir_instr_as_intrinsic(instr);
+        switch (intr->intrinsic) {
+        case nir_intrinsic_load_uniform:
+        case nir_intrinsic_load_workgroup_id:
+        case nir_intrinsic_load_num_workgroups:
+        case nir_intrinsic_load_base_workgroup_id:
+        case nir_intrinsic_load_base_global_invocation_id:
+            return true;
+        default:
+            return false;
+        }
+    }
+    case nir_instr_type_alu: {
+        nir_alu_instr* alu = nir_instr_as_alu(instr);
+        /* A right shift by >= 5 collapses the 32 lanes of a warp to a single
+         * value (e.g. threadIdx.x >> 5 = warp id), so it is warp-uniform even
+         * when the source is lane-dependent. */
+        if (alu->op == nir_op_ishr || alu->op == nir_op_ushr) {
+            nir_def* sh = alu->src[1].src.ssa;
+            nir_instr* si = sh ? nir_def_instr(sh) : NULL;
+            if (si && si->type == nir_instr_type_load_const &&
+                nir_instr_as_load_const(si)->value[0].u32 >= 5)
+                return true;
+        }
+        unsigned n = nir_op_infos[alu->op].num_inputs;
+        for (unsigned i = 0; i < n; i++)
+            if (!is_uniform_def(alu->src[i].src.ssa, depth + 1))
+                return false;
+        return true;
+    }
+    default:
+        return false;
+    }
+}
+
 static void emit_if(nv_ctx* c, nir_if* nif) {
     c->ntmp = 0;
+    /* fast path: one branch is a single jump (break/continue/return).  The
+     * loop-exit `if (i >= n) break; else { body }` (or its inverse) lowers to
+     * this every for-loop; predicate the jump instead of spending a BSSY
+     * scope, since the jump escapes to the loop scope which already has one. */
+    nir_jump_instr* sj = sole_jump(&nif->then_list);
+    nir_jump_instr* ej = sole_jump(&nif->else_list);
+    nir_jump_instr* j = NULL;
+    nv_pred guard = nv_pt();
+    struct exec_list* body = NULL;
+    if (sj != NULL && (sj->type == nir_jump_return || sj->type == nir_jump_halt ||
+                       ((sj->type == nir_jump_break || sj->type == nir_jump_continue) &&
+                        c->nloop_scope > 0))) {
+        j = sj; guard = nv_p(0); body = &nif->else_list;
+    } else if (ej != NULL && (ej->type == nir_jump_return || ej->type == nir_jump_halt ||
+                              ((ej->type == nir_jump_break || ej->type == nir_jump_continue) &&
+                               c->nloop_scope > 0))) {
+        j = ej; guard = nv_pn(0); body = &nif->then_list;
+    }
+    if (j != NULL) {
+        pred_from_bool(c, get_opnd(c, nif->condition.ssa, 0));
+        if (j->type == nir_jump_return || j->type == nir_jump_halt) {
+            uint32_t w[4];
+            nv_exit(w, ct_branch());
+            nv_set_guard(w, guard);
+            emit(c, w);
+        } else {
+            int top = c->nloop_scope - 1;
+            if (c->loop_uniform[top]) {
+                int lbl = (j->type == nir_jump_continue)
+                              ? c->loop_head[top] : c->loop_scope[top];
+                e_bra_if(c, lbl, guard);
+            } else {
+                emit_escape_guarded(c, c->loop_scope[top] +
+                                    (j->type == nir_jump_continue ? 1 : 0),
+                                    guard);
+            }
+        }
+        emit_cf_list(c, body);
+        return;
+    }
+    /* uniform condition: no lane splits, so a plain conditional branch needs
+     * no BSSY divergence barrier (the body's own nested cf handles any
+     * divergence inside it).  This keeps barrier depth low on if(vec) etc. */
+    if (is_uniform_def(nif->condition.ssa, 0)) {
+        pred_from_bool(c, get_opnd(c, nif->condition.ssa, 0));
+        int merge = nv_asm_label(c->out);
+        bool else_trivial = list_is_trivial(&nif->else_list);
+        int else_label = else_trivial ? merge : nv_asm_label(c->out);
+        e_bra_if(c, else_label, nv_pn(0));
+        emit_cf_list(c, &nif->then_list);
+        if (!else_trivial) {
+            if (!nir_block_ends_in_jump(nir_if_last_then_block(nif)))
+                e_bra(c, merge);
+            nv_asm_bind(c->out, else_label);
+            emit_cf_list(c, &nif->else_list);
+        }
+        nv_asm_bind(c->out, merge);
+        return;
+    }
     pred_from_bool(c, get_opnd(c, nif->condition.ssa, 0));
     int d = push_scope(c);
     if (c->failed)
@@ -1124,16 +1377,68 @@ static void emit_if(nv_ctx* c, nir_if* nif) {
         pop_scope(c);
 }
 
+/* Does this loop body contain an explicit `continue` jump (one that targets
+ * THIS loop, not a nested loop)?  Only such jumps need the continue BSSY
+ * scope; a plain for-loop reaches its increment by fall-through and needs
+ * just the break scope.  Descend into ifs but stop at nested loops. */
+static bool cf_has_continue(struct exec_list* list) {
+    foreach_list_typed(nir_cf_node, node, node, list) {
+        if (node->type == nir_cf_node_block) {
+            nir_block* b = nir_cf_node_as_block(node);
+            nir_foreach_instr(instr, b)
+                if (instr->type == nir_instr_type_jump &&
+                    nir_instr_as_jump(instr)->type == nir_jump_continue)
+                    return true;
+        } else if (node->type == nir_cf_node_if) {
+            nir_if* nif = nir_cf_node_as_if(node);
+            if (cf_has_continue(&nif->then_list) ||
+                cf_has_continue(&nif->else_list))
+                return true;
+        }
+    }
+    return false;
+}
+
 static void emit_loop(nv_ctx* c, nir_loop* loop) {
-    /* break scope: armed once, lanes that left the loop wait at its BSYNC */
+    /* A warp-uniform loop (exit condition uniform across the warp, e.g. the
+     * grid-stride `for (i = warp; i < N; i += nw)`) splits no lanes, so it
+     * needs no BSSY/BSYNC — a plain BRA back-edge suffices.  Emitting a BSYNC
+     * for it deadlocks the warp at the loop exit.  Only divergent loops (lane
+     * -dependent induction, e.g. `j = lane`) get a convergence scope. */
+    nir_cf_node* first = exec_node_data(nir_cf_node,
+                                        exec_list_get_head(&loop->body), node);
+    if (first->type == nir_cf_node_if &&
+        is_uniform_def(nir_cf_node_as_if(first)->condition.ssa, 0)) {
+        int exit = nv_asm_label(c->out);
+        int head = nv_asm_label(c->out);
+        nv_asm_bind(c->out, head);
+        c->loop_scope[c->nloop_scope] = exit;   /* break target = exit label */
+        c->loop_head[c->nloop_scope] = head;
+        c->loop_uniform[c->nloop_scope] = 1;
+        c->nloop_scope++;
+        emit_cf_list(c, &loop->body);
+        if (c->failed)
+            return;
+        if (nir_loop_has_continue_construct(loop))
+            emit_cf_list(c, &loop->continue_list);
+        c->nloop_scope--;
+        e_bra(c, head);
+        nv_asm_bind(c->out, exit);
+        return;
+    }
+    /* divergent loop: break scope armed once + continue scope re-armed every
+     * iteration to reconverge lanes at the back-edge (nvcc re-arms the inner
+     * convergence barrier each iteration). */
     int b = push_scope(c);
     int head = nv_asm_label(c->out);
     nv_asm_bind(c->out, head);
-    /* continue scope: re-armed every iteration */
     push_scope(c);
     if (c->failed)
         return;
-    c->loop_scope[c->nloop_scope++] = b;
+    c->loop_scope[c->nloop_scope] = b;
+    c->loop_head[c->nloop_scope] = head;
+    c->loop_uniform[c->nloop_scope] = 0;
+    c->nloop_scope++;
     emit_cf_list(c, &loop->body);
     if (c->failed)
         return;
@@ -1861,6 +2166,13 @@ static void compile_impl(nv_ctx* c, nir_function_impl* impl) {
     if (c->failed)
         return;
 
+    /* Barrier registers hold garbage at warp launch.  Clear all 16 (B0..B15)
+     * as nvcc does at entry: B0 is the serial scoreboard the first ALU waits,
+     * and BSSY divergence barriers must start clean. */
+    for (unsigned bar = 0; bar < 16; bar++) {
+        nv_bclear(w, (uint8_t)bar, ct_sync(1));
+        emit(c, w);
+    }
     if (has_jump)
         e_mov(c, c->esc_reg, nv_imm(0xffffffffu));
     for (unsigned b = 0; b < NV_MAX_SSBO; b++) {
@@ -1910,7 +2222,13 @@ bool nv_be_compile_compute(nir_shader* cs, struct nv_be_result* res,
         res->bin_words = asmb->n * 4;
         res->bin = malloc(res->bin_words * sizeof(uint32_t));
         memcpy(res->bin, asmb->w, res->bin_words * sizeof(uint32_t));
-        res->meta.num_gprs = (uint32_t)c->max_reg + 2;
+        /* GA10B SM allocates GPRs per warp in granules with a minimum; a
+         * declaration below the floor stalls CTA launch (SKED pc=0).  Round
+         * up to a multiple of 8, minimum 32 (nvcc kernels never declare less). */
+        uint32_t ng = (uint32_t)c->max_reg + 2;
+        ng = (ng + 7u) & ~7u;
+        if (ng < 32u) ng = 32u;
+        res->meta.num_gprs = ng;
         res->meta.shared_bytes = nir->info.shared_size;
         res->meta.local_bytes = nir->scratch_size;
         res->meta.local_size[0] = nir->info.workgroup_size[0];
