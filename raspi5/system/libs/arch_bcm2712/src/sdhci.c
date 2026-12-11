@@ -321,8 +321,11 @@ static struct sdhci_host _host;
  * data phase back to the slow PIO copy, but this is the rootfs: after
  * this many consecutive SDMA failures the card is far better served by
  * the proven PIO path than by retrying DMA on every transfer. Any clean
- * transfer resets the streak. */
+ * transfer resets the streak. The demotion is not permanent: PIO is
+ * ~18x slower and busy-polls the FIFO, so after SDHCI_SDMA_RETRY_MS the
+ * next transfer probes SDMA again (failures are usually transient). */
 #define SDHCI_SDMA_FAIL_LIMIT   3
+#define SDHCI_SDMA_RETRY_MS     5000
 /* Set to 0 to pin the data phase to PIO (same switch style as the
  * raspix eMMC2 driver, which keeps SDMA off until proven stable). */
 #define SDHCI_SD_ENABLE_SDMA    1
@@ -331,6 +334,7 @@ static uint8_t* _sdma_bounce;
 static uint32_t _sdma_bounce_phys;
 static bool _sdma_unavailable;
 static uint32_t _sdma_fail_streak;
+static uint64_t _sdma_fail_ms;   /* last fail-streak demotion, 0 = never */
 static bool _sdma_path_logged;
 
 static int sdhci_sdma_init(void)
@@ -811,6 +815,7 @@ static int sdhci_transfer_data_sdma(struct sdhci_host *host, struct mmc_data *da
         if (stat & SDHCI_INT_ERROR) {
             if (++_sdma_fail_streak >= SDHCI_SDMA_FAIL_LIMIT) {
                 host->flags &= ~USE_SDMA;
+                _sdma_fail_ms = get_timer(0);
                 slog("sdhci: SDMA error status=0x%x, %u consecutive fails -> PIO\n",
                         stat, _sdma_fail_streak);
             }
@@ -827,6 +832,7 @@ static int sdhci_transfer_data_sdma(struct sdhci_host *host, struct mmc_data *da
         if (get_timer(start) > SDHCI_TRANSFER_TIMEOUT_MS) {
             if (++_sdma_fail_streak >= SDHCI_SDMA_FAIL_LIMIT) {
                 host->flags &= ~USE_SDMA;
+                _sdma_fail_ms = get_timer(0);
                 slog("sdhci: SDMA timeout status=0x%x, %u consecutive fails -> PIO\n",
                         stat, _sdma_fail_streak);
             }
@@ -834,8 +840,11 @@ static int sdhci_transfer_data_sdma(struct sdhci_host *host, struct mmc_data *da
         }
     }
 
-    /* A full burst completed cleanly: drop any transient-failure streak. */
+    /* A full burst completed cleanly: drop any transient-failure streak
+     * and recover a cooldown demotion (a failed probe re-demotes and
+     * renews the cooldown timestamp). */
     _sdma_fail_streak = 0;
+    host->flags |= USE_SDMA;
     if (data->flags == MMC_DATA_READ)
         memcpy(data->dest, _sdma_bounce, data->blocks * data->blocksize);
     return 0;
@@ -943,7 +952,15 @@ static int sdhci_send_command(struct mmc_cmd *cmd, struct mmc_data *data)
         if (data->flags == MMC_DATA_READ)
             mode |= SDHCI_TRNS_READ;
 
-        if ((host->flags & USE_SDMA) && trans_bytes > 0 &&
+        /* Cooldown elapsed after a fail-streak demotion: probe SDMA
+         * again instead of staying on the ~1MB/s PIO path until reboot.
+         * _sdma_fail_ms == 0 means SDMA was never demoted (e.g. compiled
+         * off), so this can never override a deliberate kill switch. */
+        bool sdma_wanted = (host->flags & USE_SDMA) != 0;
+        if (!sdma_wanted && _sdma_fail_ms != 0 && !_sdma_unavailable &&
+                get_timer(_sdma_fail_ms) >= SDHCI_SDMA_RETRY_MS)
+            sdma_wanted = true;
+        if (sdma_wanted && trans_bytes > 0 &&
                 (uint32_t)trans_bytes <= SDHCI_SDMA_BOUNCE_SIZE &&
                 sdhci_sdma_init() == 0) {
             use_sdma = true;

@@ -366,10 +366,14 @@ static bool _sdma_unavailable;
  * few-hundred-KB/s range no matter the bus clock. A single transient
  * controller error must not permanently drop back to that slow PIO copy, so
  * only disable SDMA after this many consecutive failures; any success resets
- * the streak.
+ * the streak. The demotion is not permanent either: PIO pins WLAN throughput
+ * in the few-hundred-KB/s range, so after SDHCI_SDMA_RETRY_MS the next
+ * transfer probes SDMA again (failures are usually transient).
  */
 #define SDHCI_SDMA_FAIL_LIMIT	4
+#define SDHCI_SDMA_RETRY_MS	5000
 static uint32_t _sdma_fail_streak;
+static uint64_t _sdma_fail_ms;   /* last fail-streak demotion, 0 = never */
 static bool _xfer_path_logged;
 
 static int sdhci_sdma_init(void)
@@ -1297,6 +1301,7 @@ static int sdhci_transfer_data_sdma(struct sdhci_host *host,
         if (stat & SDHCI_INT_ERROR) {
             if (++_sdma_fail_streak >= SDHCI_SDMA_FAIL_LIMIT) {
                 host->flags &= ~USE_SDMA;
+                _sdma_fail_ms = get_timer(0);
                 brcm_log("%s: SDMA error status=0x%x, %u consecutive fails -> PIO fallback\n",
                         __func__, stat, _sdma_fail_streak);
             } else {
@@ -1315,6 +1320,7 @@ static int sdhci_transfer_data_sdma(struct sdhci_host *host,
         if (get_timer(start) >= SDHCI_SDMA_TIMEOUT_MS) {
             if (++_sdma_fail_streak >= SDHCI_SDMA_FAIL_LIMIT) {
                 host->flags &= ~USE_SDMA;
+                _sdma_fail_ms = get_timer(0);
                 brcm_log("%s: SDMA timeout status=0x%x, %u consecutive fails -> PIO fallback\n",
                         __func__, stat, _sdma_fail_streak);
             } else {
@@ -1325,8 +1331,11 @@ static int sdhci_transfer_data_sdma(struct sdhci_host *host,
         }
     }
 
-    /* Full DMA burst completed cleanly: clear any transient-failure streak. */
+    /* Full DMA burst completed cleanly: clear any transient-failure streak
+     * and recover a cooldown demotion (a failed probe re-demotes and renews
+     * the cooldown timestamp). */
     _sdma_fail_streak = 0;
+    host->flags |= USE_SDMA;
     if (data->flags == MMC_DATA_READ) {
         /*
          * The controller posts DATA_END as soon as the SDIO block transfer
@@ -1440,7 +1449,15 @@ int sdhci_send_command(struct mmc_cmd *cmd, struct mmc_data *data)
         if (data->flags == MMC_DATA_READ)
             mode |= SDHCI_TRNS_READ;
 
-        if ((host->flags & USE_SDMA) &&
+        /* Cooldown elapsed after a fail-streak demotion: probe SDMA again
+         * instead of staying on the few-hundred-KB/s PIO path until reboot.
+         * _sdma_fail_ms == 0 means SDMA was never demoted, so this can never
+         * override a deliberate pin to PIO. */
+        bool sdma_wanted = (host->flags & USE_SDMA) != 0;
+        if (!sdma_wanted && _sdma_fail_ms != 0 && !_sdma_unavailable &&
+                get_timer(_sdma_fail_ms) >= SDHCI_SDMA_RETRY_MS)
+            sdma_wanted = true;
+        if (sdma_wanted &&
                 trans_bytes <= SDHCI_SDMA_BOUNCE_SIZE &&
                 sdhci_sdma_init() == 0) {
             use_sdma = true;

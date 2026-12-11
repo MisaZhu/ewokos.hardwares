@@ -6,6 +6,7 @@
 #include <ewoksys/mmio.h>
 #include <ewoksys/dma.h>
 #include <ewoksys/proc.h>
+#include <ewoksys/kernel_tic.h>
 #include <sysinfo.h>
 
 #include "mmc.h"
@@ -103,6 +104,12 @@ static uint8_t* _edma_buf = 0;          /* virtual addr of DMA bounce buffer */
 static uint32_t _edma_buf_phy = 0;      /* physical addr of DMA bounce buffer */
 static volatile uint32_t* _edma_base = 0; /* virtual addr of EDMA TPCC regs */
 static int _edma_ready = 0;
+/* Runtime EDMA failures demote reads to PIO, but the demotion is not
+ * permanent: failures are usually transient (card busy / controller
+ * glitch), so probe EDMA again after this cooldown. An init selftest
+ * failure leaves _edma_fail_ms at 0 and stays on PIO for good. */
+#define EV3_EDMA_RETRY_MS   5000u
+static uint64_t _edma_fail_ms = 0;
 
 /* Busy bit wait loop for MMCST1 */
 static int dmmc_busy_wait(volatile struct davinci_mmc_regs *regs)
@@ -369,7 +376,15 @@ davinci_mmc_send_cmd(struct davinci_mmc_regs *regs, struct mmc_cmd *cmd, struct 
         /* EDMA is used for reads only: the read path is verified against
            PIO at init (edma_selftest), a wrong write would silently damage
            the card, and writes are rare on this box anyway. */
-        use_edma = _edma_ready &&
+        int edma_ok = _edma_ready;
+        /* Cooldown elapsed after a runtime demotion: probe EDMA again
+           instead of staying on PIO until reboot. _edma_fail_ms == 0
+           means no runtime demotion happened (e.g. selftest failed at
+           init), so a deliberate pin to PIO is never overridden. */
+        if (!edma_ok && _edma_fail_ms != 0 &&
+                kernel_tic_ms(0) - _edma_fail_ms >= EV3_EDMA_RETRY_MS)
+            edma_ok = 1;
+        use_edma = edma_ok &&
                    data->flags == MMC_DATA_READ &&
                    total_bytes >= EDMA_FIFO_THRESHOLD &&
                    (total_bytes % EDMA_FIFO_THRESHOLD) == 0 &&
@@ -475,7 +490,8 @@ davinci_mmc_send_cmd(struct davinci_mmc_regs *regs, struct mmc_cmd *cmd, struct 
             dmmc_reset_ctrl(regs);
             if (wdog == 0) {
                 _edma_ready = 0;
-                printf("ev3_sd: edma rx stalled, falling back to pio\n");
+                _edma_fail_ms = kernel_tic_ms(0);
+                printf("ev3_sd: edma rx stalled, pio fallback (cooldown retry)\n");
             }
             return -1;
         }
@@ -486,13 +502,16 @@ davinci_mmc_send_cmd(struct davinci_mmc_regs *regs, struct mmc_cmd *cmd, struct 
         edma_stop(ch);
 
         if (dma_err) {
-            /* EDMA misbehaving on this board: permanently fall back to PIO */
+            /* EDMA misbehaving: fall back to PIO, but probe again after
+               the cooldown instead of staying degraded until reboot */
             _edma_ready = 0;
+            _edma_fail_ms = kernel_tic_ms(0);
             dmmc_reset_ctrl(regs);
-            printf("ev3_sd: edma rx failed, falling back to pio\n");
+            printf("ev3_sd: edma rx failed, pio fallback (cooldown retry)\n");
             return -1;
         }
 
+        _edma_ready = 1; /* a clean transfer recovers a cooldown demotion */
         memcpy(data->un.dest, _edma_buf, data->blocksize * data->blocks);
         return 0;
     }
