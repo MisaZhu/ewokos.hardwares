@@ -165,14 +165,22 @@ int ga10b_kernel_launch_dyn(ga10b_chan_t* ch, ga10b_module_t* m, int kernel,
     uint32_t local = k->frame_size > k->min_stack ? k->frame_size
                                                   : k->min_stack;
     uint32_t* cb0 = (uint32_t*)mk->bank_va[0];
+    /* Pack params BEFORE the launch-state head.  cubin_pack_params() zeroes
+     * [param_base, param_base+param_total); the kudacc backend emits params at
+     * absolute cb0 offsets with param_base=0, so that memset would otherwise
+     * wipe CB0_GRID_DIM (and block/stack), making gridDim read 0 on device
+     * (grid-stride loops then spin forever).  Params never overlap the head
+     * (uniforms start at 0x40, SSBOs at 0x200), so writing the head last is
+     * safe for both the kudacc (param_base=0) and nvcc (param_base=0x160)
+     * layouts. */
+    if (cubin_pack_params(k, args, (uint8_t*)cb0 + k->param_base,
+                          k->param_total) != KUBIN_OK)
+        return -1;
     for (uint32_t i = 0; i < 3; i++) {
         cb0[CB0_BLOCK_DIM / 4u + i] = block[i];
         cb0[CB0_GRID_DIM / 4u + i] = grid[i];
     }
     cb0[CB0_STACK_PTR / 4u] = (local + 0xfu) & ~0xfu;
-    if (cubin_pack_params(k, args, (uint8_t*)cb0 + k->param_base,
-                          k->param_total) != KUBIN_OK)
-        return -1;
     return kernel_submit(ch, m, kernel, grid, block, dyn_smem);
 }
 
@@ -248,14 +256,17 @@ int ga10b_kernel_queue_dyn(ga10b_chan_t* ch, ga10b_module_t* m, int kernel,
         memcpy(cb0, src->data, src->size);
     uint32_t local = k->frame_size > k->min_stack ? k->frame_size
                                                   : k->min_stack;
+    /* Pack params before the launch-state head -- see ga10b_kernel_launch_dyn:
+     * cubin_pack_params()'s memset would wipe CB0_GRID_DIM for the kudacc
+     * layout (param_base=0). */
+    if (cubin_pack_params(k, args, (uint8_t*)cb0 + k->param_base,
+                          k->param_total) != KUBIN_OK)
+        return -1;
     for (uint32_t i = 0; i < 3; i++) {
         cb0[CB0_BLOCK_DIM / 4u + i] = block[i];
         cb0[CB0_GRID_DIM / 4u + i] = grid[i];
     }
     cb0[CB0_STACK_PTR / 4u] = (local + 0xfu) & ~0xfu;
-    if (cubin_pack_params(k, args, (uint8_t*)cb0 + k->param_base,
-                          k->param_total) != KUBIN_OK)
-        return -1;
     memcpy(slot, cb0, size);
     struct kuda_qmd q;
     if (kernel_qmd(ch, m, kernel, grid, block, dyn_smem, slot_gpu_va, &q) != 0)

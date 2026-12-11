@@ -765,6 +765,14 @@ static void emit_intrinsic(nv_ctx* c, nir_intrinsic_instr* intr) {
         for (unsigned i = 0; i < ncomp; i++)
             e_mov(c, dr + (int)i, nv_cb(0, 0x0c + 4 * i));
         return;
+    case nir_intrinsic_load_workgroup_size:
+        /* Runtime CTA shape: the launcher writes the requested block into
+         * cb0[0x00] (CB0_BLOCK_DIM).  Only reached when the shader was
+         * compiled with info.workgroup_size_variable set; otherwise
+         * nir_lower_compute_system_values folds it to a constant first. */
+        for (unsigned i = 0; i < ncomp; i++)
+            e_mov(c, dr + (int)i, nv_cb(0, 0x00 + 4 * i));
+        return;
     case nir_intrinsic_load_uniform: {
         uint32_t ioff;
         if (!eval_const_comp(intr->src[0].ssa, 0, &ioff)) {
