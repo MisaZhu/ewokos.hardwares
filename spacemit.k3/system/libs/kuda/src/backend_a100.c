@@ -241,20 +241,16 @@ static CUresult load_image(CUmodule mod, const void *image, size_t size_hint) {
         code_mapped = 1;
     }
     /* 代码窗清零(blob 的 .bss 依赖),再写入 blob。 */
-    klog("a100: load_image memset code_va=%llx size=%u\n",
-         (unsigned long long)CODE_VA, (unsigned)K3_A100_CODE_SIZE);
     memset((void *)(uintptr_t)CODE_VA, 0, K3_A100_CODE_SIZE);
     memcpy((void *)(uintptr_t)CODE_VA, (const uint8_t *)image + sizeof(*hdr),
            hdr->blob_size);
     __asm__ volatile("fence w, w" ::: "memory");
-    klog("a100: load_image blob copied %u bytes, warmup\n", (unsigned)hdr->blob_size);
 
     /* warmup:让 hart8 先完成 blob .data.rel.ro 重定位(relro_done 置位),
        避免首个并行作业多 hart 并发重定位竞争。n=0 的 vec_add 不访存。 */
     {
         uint64_t noop[10] = {0};
         CUresult r = dispatch_slot(0, K3_OP_ADD, noop);
-        klog("a100: warmup ret=%d\n", (int)r);
         if (r != KUDA_SUCCESS)
             return r;
     }

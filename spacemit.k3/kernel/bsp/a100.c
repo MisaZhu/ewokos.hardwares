@@ -192,16 +192,6 @@ void k3_a100_entry(uint32_t hart) {
     m->selftest = (uint32_t)test;
     __asm__ volatile("cbo.flush (%0)" :: "r"(&m->magic) : "memory");
     __asm__ volatile("cbo.flush (%0)" :: "r"(&m->status) : "memory");
-    if(hart == K3_X100_CORES) {
-        a100_report(hart, "vlenb=", vlenb);
-        a100_report(hart, "sstatus=", sstatus);
-        a100_report(hart, "rvv-selftest=", (uint64_t)(int64_t)test);
-        a100_report(hart, "mbox-pa=", V2P((ewokos_addr_t)k3_a100_mbox));
-        a100_report(hart, "code-pa=", V2P((ewokos_addr_t)k3_a100_code));
-    } else {
-        a100_report(hart, "vlenb=", vlenb);
-        a100_report(hart, "rvv-selftest=", (uint64_t)(int64_t)test);
-    }
     k3_a100_ready_flags[hart] = 1;
     __asm__ volatile("fence w, w" ::: "memory");
 

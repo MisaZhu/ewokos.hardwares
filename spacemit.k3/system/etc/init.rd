@@ -5,9 +5,6 @@
 @/bin/ipcserv /drivers/k3/net /dev/eth0
 # NVMe 数据盘:首个 ext3 分区挂 /mnt(llm 模型);无盘/无 ext3 时优雅失败不阻塞
 @/bin/ipcserv /sbin/sdfsd -n /mnt
-# 命令行 llm 测试(sim 后端 ops.cubin),模型在 NVMe /mnt/models
-export A100_FORCE_SIM=1
-@/bin/llm --raw /mnt/models/Llama-3.2-1B-Instruct-Q4_K_M.gguf --cubin /lib/kuda/ops.cubin --prompt "The capital of France is" --tokens 24 > /dev/tty0
 
 $
 

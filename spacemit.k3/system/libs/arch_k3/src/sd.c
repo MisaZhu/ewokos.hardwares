@@ -3,7 +3,6 @@
 #include <ewoksys/syscall.h>
 #include <ewoksys/mmio.h>
 #include <ewoksys/sys.h>
-#include <ewoksys/klog.h>
 #include <k3_platform.h>
 
 /* K3 SDHCI (mmc@d4280000) PIO driver, ported from the kernel boot driver
@@ -356,13 +355,10 @@ static int sdhci_read_block(uint32_t sector, void *buffer) {
     if(!_card_ready || sector >= _capacity)
         return -1;
     for(int attempt = 0; attempt < 2; attempt++) {
-        if(sdhci_reinit() != 0) {
-            klog("k3_sd: reinit fail sec=%u att=%d\n", sector, attempt);
+        if(sdhci_reinit() != 0)
             continue;
-        }
         if(sdhci_read_block_raw(sector, buffer) == 0)
             return 0;
-        klog("k3_sd: rd fail sec=%u att=%d\n", sector, attempt);
     }
     return -1;
 }
@@ -431,7 +427,6 @@ static int sdhci_card_init(void) {
                 _card_ready = 1;
                 _block_addressed = 1;
                 _capacity = 0xFFFFFFF0ULL;
-                klog("k3_sd: adopted running SDHCI state div=%u\n", divs[d]);
                 return 0;
             }
         }
@@ -496,17 +491,11 @@ static int physical_init(uint64_t paddr) {
     /* SYS_MEM_MAP aligns both sides down to the page boundary; add the
        page offset back (same convention as bsp_eth). */
     uint64_t va = K3_SDHCI_VA + (paddr & 0xfffU);
-    ewokos_addr_t mr = syscall3(SYS_MEM_MAP, (ewokos_addr_t)K3_SDHCI_VA,
-                (ewokos_addr_t)paddr, 0x2000);
-    klog("k3_sd: phys map pa=%llx ret=%llx (want %llx)\n",
-         (unsigned long long)paddr, (unsigned long long)mr,
-         (unsigned long long)K3_SDHCI_VA);
-    if(mr != (ewokos_addr_t)K3_SDHCI_VA)
+    if(syscall3(SYS_MEM_MAP, (ewokos_addr_t)K3_SDHCI_VA,
+                (ewokos_addr_t)paddr, 0x2000) != (ewokos_addr_t)K3_SDHCI_VA)
         return -1;
     _sdhci_base = va;
-    int cr = sdhci_card_init();
-    klog("k3_sd: card_init=%d\n", cr);
-    if(cr != 0) {
+    if(sdhci_card_init() != 0) {
         _sdhci_base = 0;
         return -1;
     }
@@ -528,9 +517,6 @@ int32_t k3_sd_init(void) {
     if(sys_get_sys_info(&info) != 0)
         return -1;
     memcpy(&plat, info.platform_data, sizeof(plat));
-    klog("k3_sd: init magic=%x rootfs_on_sd=%d sdhci_pa=%llx initrd=%llx/%llu\n",
-         plat.magic, plat.rootfs_on_sd, (unsigned long long)plat.sdhci_paddr,
-         (unsigned long long)plat.initrd_start, (unsigned long long)plat.initrd_size);
     if(plat.magic != K3_PLATFORM_DATA_MAGIC)
         return -1;
     _initrd_paddr = plat.initrd_start;
@@ -539,18 +525,12 @@ int32_t k3_sd_init(void) {
     if(plat.rootfs_on_sd && plat.sdhci_paddr != 0 &&
        physical_init(plat.sdhci_paddr) == 0) {
         _physical = 1;
-        klog("k3_sd: rootfs on physical SDHCI (%llu sectors)\n",
-             (unsigned long long)_capacity);
         return 0;
     }
     /* no card / kernel used initrd: serve the boot ramdisk */
-    if(initrd_init() != 0) {
-        klog("k3_sd: initrd_init failed (pa=%llx size=%llu)\n",
-             (unsigned long long)_initrd_paddr, (unsigned long long)_initrd_size);
+    if(initrd_init() != 0)
         return -1;
-    }
     _physical = 0;
-    klog("k3_sd: rootfs on boot initrd\n");
     return 0;
 }
 

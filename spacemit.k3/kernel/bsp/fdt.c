@@ -389,7 +389,6 @@ int k3_fdt_parse(const void *fdt, struct k3_platform_info *info) {
     fdt_get_reg(fdt, "/soc/interrupt-controller@e0804000", &info->aplic_paddr, &info->aplic_size);
     fdt_get_reg(fdt, "/soc/interrupt-controller@e0400000", &info->imsic_paddr, &info->imsic_size);
     fdt_get_reg(fdt, "/soc/mmc@d4280000", &info->sdhci_paddr, &info->sdhci_size);
-    fdt_get_u64(fdt, "/chosen", "k3,sdhci-write-test", &info->sdhci_write_test);
     fdt_get_u64(fdt, "/chosen", "k3,rootfs-sd", &info->rootfs_from_sd);
     fdt_parse_net(fdt, info);
     return 0;

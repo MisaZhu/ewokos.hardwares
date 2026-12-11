@@ -298,12 +298,9 @@ static int sdhci_tune_rx(void) {
                 break;
             }
         }
-        if(ok) {
-            printf("[K3] SDHC rx tuned delay_code=%u\n", code);
+        if(ok)
             return 0;
-        }
     }
-    printf("[K3] SDHC rx tune failed, keep code 0\n");
     sdhci_write32(SDHC_DLINE_CTRL_REG,
                   sdhci_read32(SDHC_DLINE_CTRL_REG) & ~0x00ff0000U);
     return -1;
@@ -321,11 +318,8 @@ static int sdhci_read_block_raw(uint32_t sector, void *buffer) {
     sdhci_write16(SDHCI_TRANSFER_MODE, SDHCI_TRNS_BLK_CNT_EN | SDHCI_TRNS_READ);
     if(sdhci_command(SD_CMD_READ_SINGLE_BLOCK, sdhci_address(sector),
                      SDHCI_CMD_RESP_SHORT | SDHCI_CMD_CRC | SDHCI_CMD_INDEX |
-                     SDHCI_CMD_DATA, response) != 0) {
-        printf("[K3] SDHC rd cmd fail sector=%u addr=%u\n",
-               sector, sdhci_address(sector));
+                     SDHCI_CMD_DATA, response) != 0)
         return -1;
-    }
     /* U-Boot sdhci_transfer_data 同款单循环:BRR 置位且 PRESENT_STATE 数据
        可用时先清 BRR 再读 FIFO,直到 DATA_END。 */
     int got_block = 0;
@@ -354,10 +348,6 @@ static int sdhci_read_block_raw(uint32_t sector, void *buffer) {
         }
         if((status & SDHCI_INT_DATA_END) != 0) {
             sdhci_write32(SDHCI_INT_STATUS, SDHCI_INT_DATA_END);
-            if(sector == 9 || sector == 2)
-                printf("[K3] sec%u %08x %08x %08x %08x\n", sector,
-                       ((uint32_t*)buffer)[0], ((uint32_t*)buffer)[1],
-                       ((uint32_t*)buffer)[2], ((uint32_t*)buffer)[3]);
             return sdhci_wait_clear(SDHCI_DATA_INHIBIT);
         }
         sdhci_spin();
@@ -425,7 +415,6 @@ static int sdhci_read_block(uint32_t sector, void *buffer) {
         if(sdhci_read_block_raw(sector, buffer) == 0)
             return 0;
     }
-    printf("[K3] SDHC read FAIL sector=%u\n", sector);
     return -1;
 }
 
@@ -521,11 +510,8 @@ static int sdhci_card_init(void) {
     if(g_capacity == 0)
         return -1;
     g_card_ready = true;
-    printf("[K3] SDHC card ready rca=0x%x sectors=%llu\n", g_rca,
+    printf("[K3] SDHC card ready sectors=%llu\n",
            (unsigned long long)g_capacity);
-    printf("[K3] SDHC CID %08x %08x %08x %08x CSD %08x %08x %08x %08x\n",
-           g_cid[0], g_cid[1], g_cid[2], g_cid[3],
-           g_csd[0], g_csd[1], g_csd[2], g_csd[3]);
     return 0;
 }
 
@@ -540,34 +526,7 @@ int32_t sd_init(void) {
     g_initrd_size = info.initrd_end > info.initrd_start ?
                     info.initrd_end - info.initrd_start : 0;
     g_use_initrd = g_initrd_size != 0;
-    printf("[K3] SDHC probe base=0x%llx present=0x%x\n",
-           (unsigned long long)k3_sdhci_base,
-           k3_sdhci_base != 0 ? sdhci_read32(SDHCI_PRESENT_STATE) : 0);
-    if(sdhci_card_init() == 0) {
-        uint8_t sector[SD_BLOCK_SIZE];
-        if(sdhci_read_block(2, sector) == 0 &&
-           sector[56] == 0x53 && sector[57] == 0xef)
-            printf("[K3] SDHC sector2 ext3 magic ok\n");
-        if(info.sdhci_write_test != 0 && g_capacity > 1) {
-            uint8_t original[SD_BLOCK_SIZE];
-            uint8_t pattern[SD_BLOCK_SIZE];
-            uint8_t verify[SD_BLOCK_SIZE];
-            uint32_t test_sector = (uint32_t)(g_capacity - 1);
-            bool wrote = false;
-            for(uint32_t i = 0; i < SD_BLOCK_SIZE; i++)
-                pattern[i] = (uint8_t)(i * 37U + 0x5aU);
-            if(sdhci_read_block(test_sector, original) == 0) {
-                wrote = sdhci_write_block(test_sector, pattern) == 0;
-                if(wrote && sdhci_read_block(test_sector, verify) == 0 &&
-                   memcmp(pattern, verify, SD_BLOCK_SIZE) == 0)
-                    printf("[K3] SDHC write/read test ok sector=%u\n", test_sector);
-                else
-                    printf("[K3] SDHC write/read test failed\n");
-            }
-            if(wrote && sdhci_write_block(test_sector, original) != 0)
-                printf("[K3] SDHC write/read restore failed\n");
-        }
-    }
+    sdhci_card_init();
     g_use_initrd = g_initrd_size != 0 && !(info.rootfs_from_sd && g_card_ready);
     if(g_use_initrd || g_card_ready)
         printf("[K3] rootfs source=%s\n", g_use_initrd ? "initrd" : "sd");

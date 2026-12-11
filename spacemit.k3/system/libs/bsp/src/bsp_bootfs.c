@@ -3,7 +3,6 @@
 #include <unistd.h>
 #include <bsp/bsp_bootfs.h>
 #include <ewoksys/syscall.h>
-#include <ewoksys/klog.h>
 #include <sysinfo.h>
 #include <k3_platform.h>
 
@@ -27,14 +26,11 @@ int bsp_bootfs_map(void) {
     if (sys_get_sys_info(&info) != 0)
         return -1;
     memcpy(&pd, info.platform_data, sizeof(pd));
-    klog("bootfs: magic=%x initrd=%llx size=%llu\n", pd.magic,
-         (unsigned long long)pd.initrd_start, (unsigned long long)pd.initrd_size);
     if (pd.magic != K3_PLATFORM_DATA_MAGIC ||
             pd.initrd_start == 0 || pd.initrd_size == 0)
         return -1;
     ewokos_addr_t ret = syscall3(SYS_MEM_MAP_NOCACHE, (ewokos_addr_t)K3_BOOTFS_VA,
             (ewokos_addr_t)pd.initrd_start, (ewokos_addr_t)pd.initrd_size);
-    klog("bootfs: map ret=%llx\n", (unsigned long long)ret);
     if (ret != (ewokos_addr_t)K3_BOOTFS_VA)
         return -1;
     _bootfs_va = (uint8_t*)(uintptr_t)K3_BOOTFS_VA;
