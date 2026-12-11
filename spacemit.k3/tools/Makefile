@@ -5,7 +5,7 @@ DTC ?= dtc
 
 ROOTFS ?= ../../../system/build_riscv/k3/rootfs
 SDK ?= ../../../system/build_riscv/k3
-EWOK_LIBC ?= --start-group -lewoksys -lc -lgloss --end-group
+EWOK_LIBC ?= --start-group -lewoksys -lc -lgloss -lopenlibm --end-group
 
 all: m-mode-firmware.bin k3-qemu.dtb
 
