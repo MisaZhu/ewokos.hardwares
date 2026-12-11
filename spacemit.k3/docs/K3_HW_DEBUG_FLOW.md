@@ -800,8 +800,7 @@ serial 1943AB800959，fw 20220012，250069680×512B），挂在 **port3
   pcied 独占总线；客户端只读 `/dev/pcie0` 快照。
 - `system/libs/bsp/src/nvme.c` + `include/bsp/nvme.h`：从 8gen3 移植的轮询式 NVMe
   （admin/IO 队列、PRP、MDTS 分块、流式读、APST 关闭、超时复位恢复）。
-- `system/drivers/pcied/`：总线所有者守护进程；`system/bin/nvmetest/`：验证工具
-  （info/read/bench/write，write 为保存-写图案-回读-恢复的非破坏性测试）。
+- `system/drivers/pcied/`：总线所有者守护进程，枚举快照供 `/dev/pcie0` 客户端只读。
 - `bsp_nvme.c` 包装到共享 `bsp_nvme.h` 契约（sdfsd `-n` 可用，未接 rootfs）。
 - init.rd：k3_uartd 之后加 pcied；kernel 侧无 NVMe 相关改动。
 
