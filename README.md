@@ -34,12 +34,13 @@ hardwares/
 │   ├── orin.nano/          # NVIDIA Jetson Orin Nano (Tegra234, GA10B GPU)
 │   └── orin.nx/            # NVIDIA Jetson Orin NX 16GB on HDMI carriers (orin.nano user space)
 ├── orangepi/               # Orange Pi (Allwinner)
+├── powkiddy/
+│   └── rk3128/             # PowKiddy RK3128 board
 ├── qcom/
 │   └── 8gen3/              # Radxa Dragon QCOM8GEN3 (SC8280XP, Adreno 690 GPU)
 ├── raspi5/                 # Raspberry Pi 5 (BCM2712, VideoCore VII)
 ├── raspix/                 # Raspberry Pi 1..4 / CM4 (BCM283x, VideoCore IV/VI)
-├── virt.riscv/             # QEMU RISC-V virt (rv64)
-├── x2lite.rk3128/          # Rockchip RK3128 board
+├── qemu.riscv/             # QEMU RISC-V virt (rv64)
 └── x86/                    # x86 / x86_64 PC-style target
 ```
 
@@ -98,11 +99,11 @@ validation depth varies by board.
 | `nvidia/orin.nano/` | NVIDIA Jetson Orin Nano · Tegra234 | `aarch64` v8 | **GA10B** (Ampere, sm_87) compute + 3D; VIC 2D | yes | Real HW (UEFI loader) | Bring-up port, GPU board-verified |
 | `nvidia/orin.nx/` | NVIDIA Jetson Orin NX 16GB · Tegra234 | `aarch64` v8 | **GA10B** (inherits `orin.nano`) | yes | Real HW (UEFI loader, HDMI) | GPU and LLM board-verified |
 | `clockwork/picocalc/` | ClockworkPi PicoCalc · Rockchip RK3506 | `arm` v7 | none (framebuffer) | yes | QEMU (`raspi2b`) + real HW | Specialized board port |
-| `x2lite.rk3128/` | Rockchip RK3128 board | `arm` v7 | none (framebuffer) | yes | QEMU (`raspi2b`) + real HW | In-tree port |
+| `powkiddy/rk3128/` | Rockchip RK3128 board | `arm` v7 | none (framebuffer) | yes | QEMU (`raspi2b`) + real HW | In-tree port |
 | `miyoo/` | Miyoo handheld · Allwinner sunxi | `arm` v7 (Cortex-A7) | none (framebuffer) | yes | Real HW | Active handheld port |
 | `orangepi/` | Orange Pi · Allwinner | `arm` v7 | none (framebuffer) | no | QEMU (`raspi2b`) + real HW | In-tree port |
 | `lego.ev3/` | LEGO Mindstorms EV3 · ARM926EJ-S | `arm` v5 | none (framebuffer) | no | QEMU (`versatilepb`) + real HW | In-tree port |
-| `virt.riscv/` | QEMU RISC-V `virt` | `rv64` | none | yes (4 cores) | QEMU (MTTCG) | Active SMP desktop port |
+| `qemu.riscv/` | QEMU RISC-V `virt` | `rv64` | none | yes (4 cores) | QEMU (MTTCG) | Active SMP desktop port |
 | `x86/` | x86 / x86_64 PC | `x86` (`x64`) | none (VBE/framebuffer) | yes (4 cores) | QEMU (`pc`) | Machine-local kernel + system |
 
 The Raspberry Pi families use VideoCore, `qcom/8gen3` drives an Adreno 690 and
@@ -125,7 +126,8 @@ RISC-V, and x86 ports drive a plain framebuffer with the software/NEON/SSE
 - **libs**: `arch_bcm2712` + `videocore` + `bsp` (link order matters —
   `BSP_LFLAGS = -lbsp -lvideocore -larch_bcm2712`).
   - `arch_bcm2712`: VPU property **mailbox**, `xhci`/DWC3 USB 3, `rp1` +
-    `rp1_dsi` + `rp1_dpi` (display), `mmc`/`sdhci` (SD), `nvme`, `framebuffer`,
+    `rp1_dsi` + `rp1_dpi` (display), `mmc`/`sdhci` (SD, 50 MHz high-speed
+    after startup), `nvme`, `framebuffer`,
     `native_hdmi` (HDMI/CVT-RB timing), `gpio`, `i2c`, `spi`, `pl011_uart`.
   - `videocore`: **VideoCore VII** V3D 7.1 2D engine (see the VideoCore section).
 - **drivers**: `cpud` (temp/governor), `fand` (fan), `uartd`, `wlan` (Broadcom
@@ -223,10 +225,11 @@ RISC-V, and x86 ports drive a plain framebuffer with the software/NEON/SSE
 - **libs**: `arch_rk3506` (DesignWare `dwmmc`, `gpio`, `i2c`, `spi`,
   `framebuffer`, Rockchip `pinctrl`) + `bsp`. No VideoCore.
 
-### `x2lite.rk3128/` — Rockchip RK3128
+### `powkiddy/rk3128/` — Rockchip RK3128
 
 - **Config**: `ARCH=arm` v7, `BSP=rk3128`, `SMP=yes`, QEMU `raspi2b`.
-- **libs**: `arch_rk3128` (`dwmmc`, `framebuffer`, `sd`) + `bsp`. No VideoCore.
+- **libs**: `arch_rk3128` (`dwmmc`, `framebuffer`, `sd`) + `bsp` (software
+  `g2d`/`g3d`/`cl` dispatch layer). No VideoCore.
 
 ### `miyoo/` — Miyoo handheld (Allwinner sunxi)
 
@@ -247,7 +250,7 @@ RISC-V, and x86 ports drive a plain framebuffer with the software/NEON/SSE
 - **libs**: `arch_ev3` (`gpio`, `sdmmc`, `spi`, `uart`, `framebuffer`) + `bsp`.
   No SMP, no VideoCore; includes EV3-specific drivers and packaging.
 
-### `virt.riscv/` — QEMU RISC-V virt
+### `qemu.riscv/` — QEMU RISC-V virt
 
 - **Config**: `ARCH=rv64`, `-march=rv64g_zifencei`, `SMP=yes` (4 cores),
   `DEBUG=no` (-O2); QEMU `virt` runs MTTCG (`-accel tcg,thread=multi`,

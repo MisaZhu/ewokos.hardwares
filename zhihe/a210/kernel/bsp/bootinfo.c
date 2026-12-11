@@ -1,10 +1,12 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 
 #include "bootinfo.h"
+#include <a210_board.h>
 
 #define FDT_MAGIC UINT32_C(0xd00dfeed)
 #define FDT_HEADER_SIZE 40U
 #define PAGE_MASK UINT64_C(4095)
+#define MAX_RESERVATIONS 64
 
 enum {
     FDT_BEGIN_NODE = 1,
@@ -19,6 +21,13 @@ enum node_group {
     MEMORY,
     CPUS,
     RESERVED_MEMORY,
+    CHOSEN,
+};
+
+struct reserved_range {
+    uint64_t start;
+    uint64_t end;
+    bool in_fdt_reservemap;
 };
 
 struct parser {
@@ -31,6 +40,10 @@ struct parser {
     unsigned size_cells;
     unsigned reserve_address_cells;
     unsigned reserve_size_cells;
+    unsigned reserved_count;
+    struct reserved_range reservations[MAX_RESERVATIONS];
+    uint64_t fdt_start;
+    uint64_t fdt_end;
 };
 
 static uint32_t read32(const uint8_t *p) {
@@ -91,7 +104,8 @@ static bool read_cell_count(const uint8_t *data, size_t len, unsigned *cells) {
 
 /* The boot allocator needs one contiguous prefix of RAM. Keep all memory
  * from the first reservation onward out of that allocator. */
-static bool reserve(struct parser *state, uint64_t start, uint64_t size) {
+static bool reserve(struct parser *state, uint64_t start, uint64_t size,
+                    bool in_fdt_reservemap) {
     if (size == 0) {
         return true;
     }
@@ -102,6 +116,10 @@ static bool reserve(struct parser *state, uint64_t start, uint64_t size) {
     if (start < state->kernel_end && end > A210_KERNEL_START) {
         return false;
     }
+    if (state->reserved_count == MAX_RESERVATIONS)
+        return false;
+    state->reservations[state->reserved_count++] =
+        (struct reserved_range){start, end, in_fdt_reservemap};
     if (start < state->info.alloc_end && end > A210_KERNEL_START) {
         state->info.alloc_end = start;
     }
@@ -120,7 +138,7 @@ static bool read_ranges(struct parser *state, const uint8_t *data, size_t len,
         const uint64_t start = read_cells(data + i, ac);
         const uint64_t size = read_cells(data + i + 4U * ac, sc);
         if (reserved) {
-            if (!reserve(state, start, size)) {
+            if (!reserve(state, start, size, false)) {
                 return false;
             }
             continue;
@@ -175,6 +193,19 @@ static bool property(struct parser *state, unsigned depth, enum node_group group
             return read_ranges(state, data, len, group == RESERVED_MEMORY);
         }
     }
+    if (depth == 2 && group == CHOSEN) {
+        uint64_t *value = NULL;
+        if (name_is(name, name_len, "linux,initrd-start"))
+            value = &state->info.initrd_start;
+        else if (name_is(name, name_len, "linux,initrd-end"))
+            value = &state->info.initrd_end;
+        if (value != NULL) {
+            if (*value != 0 || (len != 4 && len != 8))
+                return false;
+            *value = read_cells(data, len / 4);
+            return *value != 0;
+        }
+    }
     if (depth == 2 && group == CPUS && name_is(name, name_len, "timebase-frequency")) {
         if (len != 4 || read32(data) == 0) {
             return false;
@@ -211,6 +242,8 @@ static bool read_structure(struct parser *state, const uint8_t *p, size_t len) {
                     group = MEMORY;
                 } else if (name_is(p, n, "cpus")) {
                     group = CPUS;
+                } else if (name_is(p, n, "chosen")) {
+                    group = CHOSEN;
                 } else if (name_is(p, n, "reserved-memory")) {
                     group = RESERVED_MEMORY;
                     state->reserve_address_cells = state->address_cells;
@@ -254,6 +287,27 @@ static bool read_structure(struct parser *state, const uint8_t *p, size_t len) {
     return false;
 }
 
+static bool valid_initrd(const struct parser *state)
+{
+    const uint64_t start = state->info.initrd_start;
+    const uint64_t end = state->info.initrd_end;
+    if (start < A210_MODEL_RAM_START || end <= start ||
+        end > A210_MODEL_RAM_END || start < state->info.ram_start ||
+        end > state->info.ram_end || (start & PAGE_MASK) || (end & PAGE_MASK) ||
+        end - start > A210_BOOTFS_INITRD_MAX ||
+        (start < state->fdt_end && end > state->fdt_start))
+        return false;
+    for (unsigned i = 0; i < state->reserved_count; ++i) {
+        struct reserved_range r = state->reservations[i];
+        /* Bootloaders may publish the initrd itself in the reservation map. */
+        if (r.in_fdt_reservemap && r.start == start && r.end == end)
+            continue;
+        if (start < r.end && end > r.start)
+            return false;
+    }
+    return true;
+}
+
 bool a210_bootinfo_parse(const void *fdt, size_t accessible_bytes,
                        uint64_t fdt_phys, uint64_t kernel_end,
                        struct a210_bootinfo *info) {
@@ -276,16 +330,18 @@ bool a210_bootinfo_parse(const void *fdt, size_t accessible_bytes,
         return false;
     }
     struct parser state = {
-        .info = { .alloc_end = A210_RAM_LIMIT, .timebase_frequency = A210_TIMEBASE_HZ },
+        .info = { .alloc_end = A210_MODEL_RAM_START, .timebase_frequency = A210_TIMEBASE_HZ },
         .kernel_end = kernel_end,
         .strings = header + strings,
         .strings_size = strings_len,
         .address_cells = 2,
         .size_cells = 1,
     };
-    if (!reserve(&state, fdt_phys, total)) {
+    if (total > UINT64_MAX - fdt_phys || !reserve(&state, fdt_phys, total, false)) {
         return false;
     }
+    state.fdt_start = fdt_phys;
+    state.fdt_end = fdt_phys + total;
     size_t pos = memreserve;
     for (;;) {
         if (structure - pos < 16) {
@@ -296,7 +352,7 @@ bool a210_bootinfo_parse(const void *fdt, size_t accessible_bytes,
         if (start == 0 && size == 0) {
             break;
         }
-        if (!reserve(&state, start, size)) {
+        if (!reserve(&state, start, size, true)) {
             return false;
         }
         pos += 16;
@@ -304,6 +360,12 @@ bool a210_bootinfo_parse(const void *fdt, size_t accessible_bytes,
     if (!read_structure(&state, header + structure, structure_len) ||
         !state.is_a210 || state.info.ram_end == 0) {
         return false;
+    }
+    if (state.info.initrd_start != 0 || state.info.initrd_end != 0) {
+        if (!valid_initrd(&state))
+            return false;
+    } else if (state.info.alloc_end > A210_RAM_LIMIT) {
+        state.info.alloc_end = A210_RAM_LIMIT;
     }
     if (state.info.ram_end < state.info.alloc_end) {
         state.info.alloc_end = state.info.ram_end;

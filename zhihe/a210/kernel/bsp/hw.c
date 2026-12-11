@@ -1,12 +1,15 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 
+#include <arch_context.h>
 #include <dev/sd.h>
 #include <dev/uart.h>
 #include <kernel/hw_info.h>
 #include <kernel/kernel.h>
 #include <kernel/system.h>
 #include <kstring.h>
+#include <kprintf.h>
 #include <mm/kalloc.h>
+#include <mm/mmu.h>
 #include <a210_board.h>
 #include <a210_uart.h>
 #include "bootinfo.h"
@@ -16,6 +19,7 @@ extern const uint8_t a210_ramdisk_end[];
 
 ewokos_addr_t _core_base_offset;
 static uint32_t pending_sector;
+static struct a210_ramdisk bootfs;
 
 _Static_assert(sizeof(struct a210_ramdisk) <= PLATFORM_DATA_SIZE,
                "A210 ramdisk info must fit in platform_data");
@@ -36,16 +40,27 @@ void sys_info_init_arch(void)
     if (V2P(KMALLOC_BOOT_END) + PAGE_SIZE > _sys_info.allocable_phy_mem_top)
         a210_boot_fail("ewokos a210: insufficient safe RAM for kernel bootstrap\r\n");
 
-    const struct a210_ramdisk ramdisk = {
+    bootfs = (struct a210_ramdisk){
+        .user_vlenb = riscv_probe_user_vector(),
         .phys = V2P((uintptr_t)a210_ramdisk_start),
         .size = (uintptr_t)a210_ramdisk_end - (uintptr_t)a210_ramdisk_start,
     };
-    memcpy(_sys_info.platform_data, &ramdisk, sizeof(ramdisk));
+    if (a210_boot.initrd_start != 0) {
+        bootfs.phys = a210_boot.initrd_start;
+        bootfs.size = a210_boot.initrd_end - a210_boot.initrd_start;
+        bootfs.external = 1;
+    }
+    memcpy(_sys_info.platform_data, &bootfs, sizeof(bootfs));
 }
 
 void arch_vm(page_dir_entry_t *vm)
 {
-    (void)vm;
+    /* Kernel boot readers run in the initial VM. Userspace bootfs
+     * clients install and release their own view through libbsp. */
+    if (bootfs.external != 0 && (uintptr_t)vm == KERNEL_PAGE_DIR_BASE &&
+        map_pages_size(vm, A210_RAMDISK_MAP, bootfs.phys, bootfs.size,
+                       AP_RW_D, PTE_ATTR_WRBACK) != 0)
+        a210_boot_fail("ewokos a210: could not map model boot filesystem\r\n");
 }
 
 void kalloc_arch(void)
@@ -77,11 +92,18 @@ int32_t uart_write(const void *data, uint32_t size)
 
 static uint32_t ramdisk_sectors(void)
 {
-    return ((uintptr_t)a210_ramdisk_end - (uintptr_t)a210_ramdisk_start) / A210_SECTOR_SIZE;
+    return bootfs.size / A210_SECTOR_SIZE;
 }
 
 int32_t sd_init(void)
 {
+    if (bootfs.external) {
+        const uint8_t *super = (const uint8_t *)(A210_RAMDISK_MAP + 1024);
+        if (super[56] != 0x53 || super[57] != 0xef)
+            a210_boot_fail("ewokos a210: model initrd requires an ext2 filesystem\r\n");
+        printf("a210: model bootfs at 0x%x (%u MiB)\n", bootfs.phys,
+               bootfs.size / (1024U * 1024U));
+    }
     return 0;
 }
 
@@ -103,7 +125,9 @@ int32_t sd_dev_read_blocks(int32_t sector, void *buffer, uint32_t count)
     const uint32_t limit = ramdisk_sectors();
     if (sector < 0 || (uint32_t)sector > limit || count > limit - (uint32_t)sector)
         return -1;
-    memcpy(buffer, a210_ramdisk_start + (uint32_t)sector * A210_SECTOR_SIZE,
+    const uint8_t *source = bootfs.external ?
+        (const uint8_t *)A210_RAMDISK_MAP : a210_ramdisk_start;
+    memcpy(buffer, source + (uint32_t)sector * A210_SECTOR_SIZE,
            count * A210_SECTOR_SIZE);
     return 0;
 }

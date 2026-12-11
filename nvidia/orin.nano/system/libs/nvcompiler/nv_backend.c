@@ -43,7 +43,11 @@ static const struct nir_shader_compiler_options s_options = {
     .has_fused_comp_and_csel = true,
     .has_imul24 = true,
     .has_isub = true,
-    .max_unroll_iterations = 32,
+    /* Partial unrolling of a runtime-bound loop emits one nested guard-if per
+     * unrolled iteration (plus a residual loop); each if consumes a BSSY/BSYNC
+     * barrier register and GA10B has only 16.  Keep the unroll factor small so
+     * an unrolled cascade plus real nesting stays within the barrier budget. */
+    .max_unroll_iterations = 4,
 };
 
 const struct nir_shader_compiler_options *nv_be_nir_options(void) {
@@ -839,6 +843,17 @@ static void emit_intrinsic(nv_ctx* c, nir_intrinsic_instr* intr) {
         emit(c, w);
         return;
     }
+    case nir_intrinsic_barrier:
+        /* __syncthreads(): BAR.SYNC waits for every outstanding memory op
+         * (all scoreboards) and synchronizes the CTA */
+        if (nir_intrinsic_execution_scope(intr) != SCOPE_WORKGROUP) {
+            fail(c, "barrier execution scope %u beyond workgroup",
+                 nir_intrinsic_execution_scope(intr));
+            return;
+        }
+        nv_bar(w, ct_branch());
+        emit(c, w);
+        return;
     case nir_intrinsic_load_shared: {
         nv_src addr = s_reg(c, get_opnd(c, intr->src[0].ssa, 0));
         int32_t base = (int32_t)nir_intrinsic_base(intr);
@@ -1451,6 +1466,34 @@ static bool peephole_alu(nir_builder* b, nir_alu_instr* alu) {
     nir_def* repl = NULL;
     uint32_t k;
     b->cursor = nir_before_instr(&alu->instr);
+    /* integer div/mod by a power-of-two constant: GA10B has no integer
+     * divide, so reduce to shift/mask (signed divides round toward zero,
+     * hence the sign-bias add before the arithmetic shift) */
+    if ((alu->op == nir_op_udiv || alu->op == nir_op_umod ||
+         alu->op == nir_op_idiv || alu->op == nir_op_imod) &&
+        src_const(alu, 1, &k) && k && !(k & (k - 1))) {
+        nir_def* x = nir_ssa_for_alu_src(b, alu, 0);
+        unsigned s = k > 1 ? 31 - __builtin_clz(k) : 0;
+        bool sign = alu->op == nir_op_idiv || alu->op == nir_op_imod;
+        nir_def* q;
+        if (!sign)
+            q = k > 1 ? nir_ushr_imm(b, x, s) : x;
+        else if (k > 1)
+            q = nir_ishr_imm(b, nir_iadd(b, x,
+                    nir_iand_imm(b, nir_ishr_imm(b, x, 31), k - 1)), s);
+        else
+            q = x;
+        if (alu->op == nir_op_umod || alu->op == nir_op_imod) {
+            if (k == 1)
+                repl = nir_imm_int(b, 0);
+            else if (!sign)
+                repl = nir_iand_imm(b, x, k - 1);
+            else
+                repl = nir_isub(b, x, nir_ishl_imm(b, q, s));
+        } else {
+            repl = q;
+        }
+    }
     if ((alu->op == nir_op_fmul ||
          ((alu->op == nir_op_fadd || alu->op == nir_op_fsub) &&
           !(alu->fp_math_ctrl & nir_fp_preserve_signed_zero)))) {
@@ -1539,12 +1582,206 @@ static bool nv_peephole(nir_shader* nir) {
     return progress;
 }
 
+/* GA10B has no integer divide unit: expand div/mod with a non-power-of-two
+ * divisor into a 32-step restoring shift-subtract sequence.  Power-of-two
+ * constants stay for the peephole (shift/mask).  Signed ops divide absolute
+ * values and fix the signs afterwards (C99: quotient truncates toward zero,
+ * remainder takes the dividend's sign). */
+static void divmod_seq(nir_builder* b, nir_def* x, nir_def* y,
+                       nir_def** qout, nir_def** rout) {
+    nir_def* q = nir_imm_int(b, 0);
+    nir_def* r = nir_imm_int(b, 0);
+    for (int i = 31; i >= 0; i--) {
+        nir_def* bit = nir_iand_imm(b, nir_ushr_imm(b, x, (unsigned)i), 1);
+        r = nir_ior(b, nir_ishl_imm(b, r, 1), bit);
+        nir_def* ge = nir_uge(b, r, y);
+        r = nir_bcsel(b, ge, nir_isub(b, r, y), r);
+        q = nir_ior(b, nir_ishl_imm(b, q, 1),
+                    nir_bcsel(b, ge, nir_imm_int(b, 1), nir_imm_int(b, 0)));
+    }
+    *qout = q;
+    *rout = r;
+}
+
+static bool lower_int_div(nir_shader* nir) {
+    bool progress = false;
+    nir_foreach_function_impl(impl, nir) {
+        nir_builder b = nir_builder_create(impl);
+        nir_foreach_block(block, impl) {
+            nir_foreach_instr_safe(instr, block) {
+                if (instr->type != nir_instr_type_alu)
+                    continue;
+                nir_alu_instr* alu = nir_instr_as_alu(instr);
+                if (alu->op != nir_op_udiv && alu->op != nir_op_umod &&
+                    alu->op != nir_op_idiv && alu->op != nir_op_imod)
+                    continue;
+                if (alu->def.bit_size != 32 || alu->def.num_components != 1)
+                    continue;
+                uint32_t k;
+                if (def_const(alu->src[1].src.ssa, alu->src[1].swizzle[0], &k) &&
+                    k && !(k & (k - 1)))
+                    continue;   /* peephole reduces it to shift/mask */
+                b.cursor = nir_before_instr(instr);
+                nir_def* x = nir_ssa_for_alu_src(&b, alu, 0);
+                nir_def* y = nir_ssa_for_alu_src(&b, alu, 1);
+                nir_def *q, *r;
+                if (alu->op == nir_op_udiv || alu->op == nir_op_umod) {
+                    divmod_seq(&b, x, y, &q, &r);
+                } else {
+                    nir_def* sx = nir_ilt(&b, x, nir_imm_int(&b, 0));
+                    nir_def* sy = nir_ilt(&b, y, nir_imm_int(&b, 0));
+                    nir_def* ax = nir_bcsel(&b, sx, nir_ineg(&b, x), x);
+                    nir_def* ay = nir_bcsel(&b, sy, nir_ineg(&b, y), y);
+                    divmod_seq(&b, ax, ay, &q, &r);
+                    q = nir_bcsel(&b, nir_ine(&b, sx, sy), nir_ineg(&b, q), q);
+                    r = nir_bcsel(&b, sx, nir_ineg(&b, r), r);
+                }
+                nir_def_rewrite_uses(&alu->def,
+                    (alu->op == nir_op_udiv || alu->op == nir_op_idiv) ? q : r);
+                nir_instr_remove(instr);
+                progress = true;
+            }
+        }
+    }
+    return progress;
+}
+
+/* root variable of a deref chain, or NULL for cast/pointer chains */
+static nir_variable* deref_root_var(nir_deref_instr* d) {
+    while (d->deref_type != nir_deref_type_var) {
+        if (d->deref_type != nir_deref_type_array &&
+            d->deref_type != nir_deref_type_struct)
+            return NULL;
+        d = nir_instr_as_deref(nir_def_instr(d->parent.ssa));
+    }
+    return d->var;
+}
+
+/* Dynamically indexed private arrays cannot scalarize to SSA and this
+ * backend has no per-thread scratch (LDL/STL) path: give each thread a
+ * private slice of a new shared array instead (slice base =
+ * local_invocation_index * array_len, so threads never alias).  Runs before
+ * the shared explicit-io lowering, which then handles the new variable.
+ * Only flat element access is supported; anything else is left alone. */
+static bool lower_private_arrays(nir_shader* nir) {
+    if (nir->info.stage != MESA_SHADER_COMPUTE)
+        return false;
+    unsigned nthreads = nir->info.workgroup_size[0] *
+                        nir->info.workgroup_size[1] *
+                        nir->info.workgroup_size[2];
+    bool progress = false;
+    nir_foreach_function_impl(impl, nir) {
+        nir_foreach_variable_in_list_safe(var, &impl->locals) {
+            if (var->data.mode != nir_var_function_temp ||
+                !glsl_type_is_array(var->type))
+                continue;
+            bool dynamic = false, simple = true;
+            nir_foreach_block(block, impl) {
+                nir_foreach_instr(instr, block) {
+                    if (instr->type == nir_instr_type_deref) {
+                        nir_deref_instr* d = nir_instr_as_deref(instr);
+                        if (deref_root_var(d) != var)
+                            continue;
+                        if (d->deref_type == nir_deref_type_var)
+                            continue;
+                        if (d->deref_type != nir_deref_type_array ||
+                            nir_instr_as_deref(nir_def_instr(d->parent.ssa))
+                                ->deref_type != nir_deref_type_var) {
+                            simple = false;   /* nested/struct access */
+                            continue;
+                        }
+                        if (!nir_src_is_const(d->arr.index))
+                            dynamic = true;
+                    } else if (instr->type == nir_instr_type_intrinsic) {
+                        nir_intrinsic_instr* intr = nir_instr_as_intrinsic(instr);
+                        if (intr->intrinsic != nir_intrinsic_load_deref &&
+                            intr->intrinsic != nir_intrinsic_store_deref &&
+                            intr->intrinsic != nir_intrinsic_copy_deref)
+                            continue;
+                        nir_deref_instr* d = nir_src_as_deref(intr->src[0]);
+                        if (d && d->deref_type == nir_deref_type_var &&
+                            d->var == var)
+                            simple = false;   /* whole-array access */
+                    }
+                }
+            }
+            if (!dynamic || !simple)
+                continue;
+            unsigned len = glsl_get_length(var->type);
+            const struct glsl_type* elem = glsl_get_array_element(var->type);
+            nir_variable* sv = nir_variable_create(
+                nir, nir_var_mem_shared,
+                glsl_array_type(elem, len * nthreads, 0),
+                ralloc_asprintf(nir, "priv_%s", var->name ? var->name : "arr"));
+            /* pass 1: offset every element index into the thread's slice */
+            nir_foreach_block(block, impl) {
+                nir_foreach_instr(instr, block) {
+                    if (instr->type != nir_instr_type_deref)
+                        continue;
+                    nir_deref_instr* d = nir_instr_as_deref(instr);
+                    if (d->deref_type != nir_deref_type_array ||
+                        deref_root_var(d) != var)
+                        continue;
+                    d->modes = nir_var_mem_shared;
+                    nir_builder b = nir_builder_create(impl);
+                    b.cursor = nir_before_instr(instr);
+                    nir_def* ix = d->arr.index.ssa;
+                    if (ix->bit_size != 32)
+                        ix = nir_i2i32(&b, ix);
+                    /* flat local index from local_invocation_id (which the
+                     * backend emits) and the baked workgroup size */
+                    nir_def* lid = nir_load_local_invocation_id(&b);
+                    unsigned sx = nir->info.workgroup_size[0];
+                    unsigned sy = nir->info.workgroup_size[1];
+                    nir_def* li = nir_channel(&b, lid, 0);
+                    if (sy > 1 || nir->info.workgroup_size[2] > 1) {
+                        li = nir_iadd(&b, li,
+                            nir_imul(&b, nir_channel(&b, lid, 1),
+                                     nir_imm_int(&b, (int)sx)));
+                        li = nir_iadd(&b, li,
+                            nir_imul(&b, nir_channel(&b, lid, 2),
+                                     nir_imm_int(&b, (int)(sx * sy))));
+                    }
+                    nir_def* base = nir_imul(&b, li, nir_imm_int(&b, (int)len));
+                    nir_src_rewrite(&d->arr.index, nir_iadd(&b, base, ix));
+                }
+            }
+            /* pass 2: re-root the var derefs onto the shared array */
+            nir_foreach_block(block, impl) {
+                nir_foreach_instr(instr, block) {
+                    if (instr->type != nir_instr_type_deref)
+                        continue;
+                    nir_deref_instr* d = nir_instr_as_deref(instr);
+                    if (d->deref_type == nir_deref_type_var && d->var == var) {
+                        d->var = sv;
+                        d->type = sv->type;
+                        d->modes = nir_var_mem_shared;
+                    }
+                }
+            }
+            exec_node_remove(&var->node);
+            progress = true;
+        }
+    }
+    return progress;
+}
+
 static void lower(nir_shader* nir) {
+    /* shared variables: assign byte offsets (info.shared_size) and turn
+     * derefs into load_shared/store_shared; private locals become SSA where
+     * the indexing allows it */
+    lower_private_arrays(nir);
+    nir_lower_vars_to_explicit_types(nir, nir_var_mem_shared,
+                                     glsl_get_natural_size_align_bytes);
+    nir_lower_explicit_io(nir, nir_var_mem_shared,
+                          nir_address_format_32bit_offset);
+    nir_lower_vars_to_ssa(nir);
     nir_lower_system_values(nir);
     nir_lower_compute_system_values(nir, NULL);
     nir_lower_alu_to_scalar(nir, NULL, NULL);
     nir_lower_load_const_to_scalar(nir);
     nir_lower_phis_to_scalar(nir, NULL, NULL);
+    lower_int_div(nir);
     for (int i = 0; i < 16; i++) {
         bool progress = false;
         progress |= nir_opt_copy_prop(nir);
@@ -1661,6 +1898,8 @@ bool nv_be_compile_compute(nir_shader* cs, struct nv_be_result* res,
         res->bin = malloc(res->bin_words * sizeof(uint32_t));
         memcpy(res->bin, asmb->w, res->bin_words * sizeof(uint32_t));
         res->meta.num_gprs = (uint32_t)c->max_reg + 2;
+        res->meta.shared_bytes = nir->info.shared_size;
+        res->meta.local_bytes = nir->scratch_size;
         res->meta.local_size[0] = nir->info.workgroup_size[0];
         res->meta.local_size[1] = nir->info.workgroup_size[1];
         res->meta.local_size[2] = nir->info.workgroup_size[2];

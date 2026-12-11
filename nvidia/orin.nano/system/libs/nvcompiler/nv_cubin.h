@@ -29,6 +29,26 @@ struct nv_cubin_param {
     uint16_t size;     /* bytes */
 };
 
+/* One kernel of a multi-kernel cubin: SASS + launch metadata + cbank0 image
+ * (cbank0 may be NULL when cbank0_size==0). */
+struct nv_cubin_kernel {
+    const char* name;
+    const uint32_t* sass;
+    uint32_t sass_words;
+    struct nv_kernel_meta meta;
+    const struct nv_cubin_param* params;
+    uint32_t nparams;
+    const uint8_t* cbank0;
+    uint32_t cbank0_size;
+};
+
+/* Build a multi-kernel cubin: one .text.<name>/.nv.info.<name>/
+ * .nv.constant0.<name>[/.nv.shared.<name>] per kernel, merged symtab and
+ * .nv.info (REGCOUNT/FRAME_SIZE keyed by symbol index).  Same out/cap/return
+ * contract as nv_cubin_build. */
+uint32_t nv_cubin_build_multi(const struct nv_cubin_kernel* kernels,
+                              uint32_t nkernels, uint8_t* out, uint32_t cap);
+
 /* Build a single-kernel cubin.  sass/sass_words is the instruction stream
  * (4 u32 per instruction); meta supplies regcount / shared / local / param
  * layout; params[nparams] describes the cbank0 param window; cbank0 is the
