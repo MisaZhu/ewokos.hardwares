@@ -1245,6 +1245,25 @@ static void test_second_client_isolation(void) {
            == GA10B_RPC_E_INVAL);
     EXPECT(g_copy_calls == copies_before + 1);
 
+    /* a compute launch may not hand the kernel another session's VA */
+    ga10b_rpc_launchc_t lc;
+    memset(&lc, 0, sizeof(lc));
+    lc.handle = g_mod->handle;
+    lc.kid = (int32_t)ga10b_module_kernel(g_mod, "vecadd");
+    lc.nssbo = 1;
+    uint64_t* ssbo = (uint64_t*)r.req_va;
+    int launches_before = g_launchc.called;
+    ssbo[0] = rep.slot_base;   /* client 2's slot window */
+    EXPECT(daemon_call((int)getpid(), GA10B_RPC_LAUNCH_COMPUTE, &lc, sizeof(lc),
+                       NULL, 0) == GA10B_RPC_E_INVAL);
+    ssbo[0] = ar.gpu_va;       /* client 2's persistent alloc */
+    EXPECT(daemon_call((int)getpid(), GA10B_RPC_LAUNCH_COMPUTE, &lc, sizeof(lc),
+                       NULL, 0) == GA10B_RPC_E_INVAL);
+    ssbo[0] = r.slot_base;     /* client 1's own slot 0 */
+    EXPECT(daemon_call((int)getpid(), GA10B_RPC_LAUNCH_COMPUTE, &lc, sizeof(lc),
+                       NULL, 0) == 0);
+    EXPECT(g_launchc.called == launches_before + 1);
+
     ga10b_rpc_free_t f = { .gpu_va = ar.gpu_va, .size = 4096 };
     EXPECT(daemon_call((int)getpid(), GA10B_RPC_FREE, &f, sizeof(f), NULL, 0)
            == GA10B_RPC_E_INVAL);

@@ -570,6 +570,12 @@ static int do_launch_compute(gpud_sess_t* s, const ga10b_rpc_launchc_t* req) {
     const uint64_t* ssbo = (const uint64_t*)(p + req->unif_dwords * 4u);
     const uint32_t* texdesc =
         (const uint32_t*)(p + req->unif_dwords * 4u + req->nssbo * 8u);
+    /* One VM serves every session, so each SSBO base the kernel may
+     * dereference has to belong to this session; texture VAs ride the same
+     * table (the texdesc rows carry only dimensions). */
+    for (uint32_t i = 0; i < req->nssbo; i++)
+        if (!sess_owns_va_range(s, ssbo[i], 1))
+            return GA10B_RPC_E_INVAL;
     if (ga10b_dev_launch_compute(m, req->kid, req->grid, req->block,
                                  unif, req->unif_dwords, ssbo, req->nssbo,
                                  texdesc, req->texdesc_dwords) != 0)
