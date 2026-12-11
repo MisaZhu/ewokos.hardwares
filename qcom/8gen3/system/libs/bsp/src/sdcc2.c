@@ -15,6 +15,7 @@
 #include <ewoksys/syscall.h>
 #include <ewoksys/proc.h>
 #include <ewoksys/dma.h>
+#include <ewoksys/kernel_tic.h>
 #include <sd/sd.h>
 #include <bsp/sdcc2.h>
 
@@ -48,6 +49,11 @@
 #define SDCC2_ADMA64 1
 #endif
 #define SDCC2_ADMA_BLOCKS 32U
+/* A failed ADMA transfer drops the read path to single-block PIO, which is
+ * ~4x slower and busy-waits per block (the sdfsd worker then pins a core).
+ * The failure is usually transient (card busy / controller glitch), so probe
+ * ADMA again after this cooldown instead of staying degraded until reboot. */
+#define SDCC2_ADMA_RETRY_MS 5000u
 
 /* MMIO layout, mirrored from kernel/bsp/hw_arch.h.  All windows are mapped at
  * the same offset inside one user-space base so the driver macros below stay
@@ -877,6 +883,7 @@ static uint8_t* _adma_desc_va;
 static uint32_t _adma_desc_pa;
 static int32_t _adma_tried;
 static int32_t _adma_ok;
+static uint64_t _adma_fail_ms;
 
 static __attribute__((unused)) int32_t sdcc2_adma_setup(void) {
     ewokos_addr_t va;
@@ -1753,21 +1760,29 @@ int32_t sdcc2_read_blocks(int32_t sector, void* buf, uint32_t count) {
         uint32_t limit = 1U;
         uint32_t chunk;
         int32_t done = 0;
+        int32_t try_adma = 0;
 
 #if SDCC2_USE_ADMA
-        if (_adma_ok)
+        try_adma = _adma_ok;
+        if (!try_adma && _adma_data_pa != 0 &&
+                kernel_tic_ms(0) - _adma_fail_ms >= SDCC2_ADMA_RETRY_MS)
+            try_adma = 1;   /* cooldown elapsed: probe ADMA again */
+        if (try_adma)
             limit = SDCC2_ADMA_BLOCKS;
 #endif
         chunk = remaining > limit ? limit : remaining;
         if (!_physical_sd_multi_ready)
             chunk = 1U;
 #if SDCC2_USE_ADMA
-        if (_adma_ok && chunk > 0U) {
+        if (try_adma && chunk > 0U) {
             if (sdcc2_adma_xfer(0, sdcc2_sector_address(block),
-                        out, chunk) == 0)
+                        out, chunk) == 0) {
                 done = 1;
+                _adma_ok = 1;   /* recovered from a degraded stretch */
+            }
             else {
                 _adma_ok = 0;
+                _adma_fail_ms = kernel_tic_ms(0);
                 chunk = 1U;
             }
         }
