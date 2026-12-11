@@ -20,11 +20,27 @@
 #define SDHCI_HOST_CONTROL 0x28
 #define SDHCI_POWER_CONTROL 0x29
 #define SDHCI_CLOCK_CONTROL 0x2c
+#define SDHCI_TIMEOUT_CONTROL 0x2e
 #define SDHCI_SOFTWARE_RESET 0x2f
 #define SDHCI_INT_STATUS 0x30
 #define SDHCI_INT_ENABLE 0x34
 #define SDHCI_ERROR_STATUS 0x32
 #define SDHCI_CAPABILITIES 0x40
+
+/* Spacemit vendor registers (sdhci-of-k1.c): legacy SD mode needs
+ * TX_INT_CLK_SEL (0x11c bit30) for data hold time after reset. */
+#define SDHC_OP_EXT_REG 0x108
+#define SDHC_OVRRD_CLK_OEN 0x00000800U
+#define SDHC_FORCE_CLK_ON 0x00001000U
+#define SDHC_TX_CFG_REG 0x11c
+#define SDHC_TX_INT_CLK_SEL 0x40000000U
+#define SDHC_RX_CFG_REG 0x118
+#define SDHC_DLINE_CTRL_REG 0x130
+#define SDHC_DLINE_PU 0x00000001U
+#define SDHC_DLINE_CFG_REG 0x134
+/* K3 CAPS base-clock field reads 0; the real base is the APMU SDH0
+ * core clock U-Boot sets to 204.8 MHz (pll1_d6_409p6 / 2). */
+#define K3_SDHCI_BASE_HZ 204800000U
 
 #define SDHCI_CMD_INHIBIT 0x00000001U
 #define SDHCI_DATA_INHIBIT 0x00000002U
@@ -34,6 +50,7 @@
 
 #define SDHCI_RESET_ALL 0x01
 #define SDHCI_RESET_CMD 0x02
+#define SDHCI_RESET_DATA 0x04
 #define SDHCI_POWER_330 0x0f
 #define SDHCI_CLOCK_INT_EN 0x0001
 #define SDHCI_CLOCK_INT_STABLE 0x0002
@@ -51,11 +68,13 @@
 
 #define SDHCI_INT_RESPONSE 0x00000001
 #define SDHCI_INT_DATA_END 0x00000002
+#define SDHCI_INT_BUFFER_READ_READY 0x00000020
 #define SDHCI_INT_ERROR 0x00008000
 
 #define SD_CMD_GO_IDLE_STATE 0
 #define SD_CMD_SEND_IF_COND 8
 #define SD_CMD_SEND_CSD 9
+#define SD_CMD_SEND_STATUS 13
 #define SD_CMD_SEND_CID 2
 #define SD_CMD_SEND_RELATIVE_ADDR 3
 #define SD_CMD_SELECT_CARD 7
@@ -128,7 +147,7 @@ static int sdhci_reset(void) {
 static int sdhci_set_clock(uint32_t hz) {
     uint32_t caps = sdhci_read32(SDHCI_CAPABILITIES);
     uint32_t base_mhz = (caps >> 8) & 0x3fU;
-    uint32_t base_hz = base_mhz != 0 ? base_mhz * 1000000U : 50000000U;
+    uint32_t base_hz = base_mhz != 0 ? base_mhz * 1000000U : K3_SDHCI_BASE_HZ;
     uint32_t divider = (base_hz + hz * 2U - 1U) / (hz * 2U);
     uint16_t clock;
 
@@ -148,8 +167,20 @@ static int sdhci_set_clock(uint32_t hz) {
 
 static int sdhci_command(uint32_t command, uint32_t argument,
                          uint32_t flags, uint32_t *response) {
-    if(sdhci_wait_clear(SDHCI_CMD_INHIBIT) != 0)
+    /* 本控制器数据电路在每笔传输后残留状态,下一笔数据命令前必须 DATA 软复位,
+       否则 DATA_END 永不来(成功读后 DATA_INHIBIT 虽清,内部状态仍脏)。 */
+    if((flags & SDHCI_CMD_DATA) != 0) {
+        sdhci_write8(SDHCI_SOFTWARE_RESET, SDHCI_RESET_DATA);
+        for(uint32_t i = 0; i < 10000; i++) {
+            if((sdhci_read8(SDHCI_SOFTWARE_RESET) & SDHCI_RESET_DATA) == 0)
+                break;
+            sdhci_spin();
+        }
+    }
+    if(sdhci_wait_clear(SDHCI_CMD_INHIBIT | SDHCI_DATA_INHIBIT) != 0)
         return -1;
+    sdhci_write32(SDHCI_INT_STATUS, 0xffffU);
+    sdhci_write32(SDHCI_INT_ENABLE, 0xffffffffU);
     sdhci_write32(SDHCI_ARGUMENT, argument);
     sdhci_write16(SDHCI_COMMAND, (uint16_t)((command << 8) | flags));
 
@@ -244,27 +275,158 @@ static uint32_t sdhci_address(uint32_t sector) {
     return g_block_addressed ? sector : sector * SD_BLOCK_SIZE;
 }
 
-static int sdhci_read_block(uint32_t sector, void *buffer) {
+/* RX 延迟线扫描:本控制器默认 delay_code=0 时连续读数据 CRC 错(首读可对、
+   后续采样漂移)。以"连续 3 次读 sector2 均成功且 ext3 魔数正确"为判据,
+   扫 RX delay_code 找稳定采样点(对照 U-Boot spacemit_sdhci_execute_tuning)。 */
+static int sdhci_read_block_raw(uint32_t sector, void *buffer);
+static int sdhci_tune_rx(void) {
+    uint8_t b[SD_BLOCK_SIZE];
+    sdhci_write32(SDHC_RX_CFG_REG,
+                  (sdhci_read32(SDHC_RX_CFG_REG) & ~0xcU) | 0x4U);
+    sdhci_write32(SDHC_DLINE_CFG_REG,
+                  sdhci_read32(SDHC_DLINE_CFG_REG) & ~0xffU);
+    sdhci_write32(SDHC_DLINE_CTRL_REG,
+                  sdhci_read32(SDHC_DLINE_CTRL_REG) | SDHC_DLINE_PU);
+    for(uint32_t code = 0; code < 256; code += 8) {
+        uint32_t v = sdhci_read32(SDHC_DLINE_CTRL_REG);
+        sdhci_write32(SDHC_DLINE_CTRL_REG, (v & ~0x00ff0000U) | (code << 16));
+        int ok = 1;
+        for(int r = 0; r < 3; r++) {
+            if(sdhci_read_block_raw(2, b) != 0 ||
+               b[56] != 0x53 || b[57] != 0xef) {
+                ok = 0;
+                break;
+            }
+        }
+        if(ok) {
+            printf("[K3] SDHC rx tuned delay_code=%u\n", code);
+            return 0;
+        }
+    }
+    printf("[K3] SDHC rx tune failed, keep code 0\n");
+    sdhci_write32(SDHC_DLINE_CTRL_REG,
+                  sdhci_read32(SDHC_DLINE_CTRL_REG) & ~0x00ff0000U);
+    return -1;
+}
+
+static int sdhci_read_block_raw(uint32_t sector, void *buffer) {
     uint32_t response[4];
     uint8_t *bytes = buffer;
 
-    if(!g_card_ready || sector >= g_capacity)
-        return -1;
-    sdhci_write16(SDHCI_BLOCK_SIZE, SD_BLOCK_SIZE);
+    /* K3 CAPS 超时计时钟 128MHz,TIMEOUT_CONTROL=0 仅 2^13/128M=64µs,
+       卡数据响应需 ms 级 → 必超时;0xe 给足 ~1s(对照 U-Boot sdhci)。 */
+    sdhci_write8(SDHCI_TIMEOUT_CONTROL, 0x0e);
+    sdhci_write16(SDHCI_BLOCK_SIZE, (7 << 12) | SD_BLOCK_SIZE);
     sdhci_write16(SDHCI_BLOCK_COUNT, 1);
     sdhci_write16(SDHCI_TRANSFER_MODE, SDHCI_TRNS_BLK_CNT_EN | SDHCI_TRNS_READ);
     if(sdhci_command(SD_CMD_READ_SINGLE_BLOCK, sdhci_address(sector),
                      SDHCI_CMD_RESP_SHORT | SDHCI_CMD_CRC | SDHCI_CMD_INDEX |
-                     SDHCI_CMD_DATA, response) != 0)
+                     SDHCI_CMD_DATA, response) != 0) {
+        printf("[K3] SDHC rd cmd fail sector=%u addr=%u\n",
+               sector, sdhci_address(sector));
         return -1;
-    for(uint32_t i = 0; i < SD_BLOCK_SIZE / 4; i++) {
-        uint32_t value = sdhci_read32(SDHCI_BUFFER);
-        bytes[i * 4] = (uint8_t)value;
-        bytes[i * 4 + 1] = (uint8_t)(value >> 8);
-        bytes[i * 4 + 2] = (uint8_t)(value >> 16);
-        bytes[i * 4 + 3] = (uint8_t)(value >> 24);
     }
-    return sdhci_data_done();
+    /* U-Boot sdhci_transfer_data 同款单循环:BRR 置位且 PRESENT_STATE 数据
+       可用时先清 BRR 再读 FIFO,直到 DATA_END。 */
+    int got_block = 0;
+    for(uint32_t i = 0; i < 200000; i++) {
+        uint32_t status = sdhci_read32(SDHCI_INT_STATUS);
+        if((status & SDHCI_INT_ERROR) != 0) {
+            sdhci_write32(SDHCI_INT_STATUS, 0xffffU);
+            return -1;
+        }
+        if(!got_block && (status & SDHCI_INT_BUFFER_READ_READY) != 0) {
+            if((sdhci_read32(SDHCI_PRESENT_STATE) & SDHCI_DATA_AVAILABLE) == 0) {
+                sdhci_spin();
+                continue;
+            }
+            sdhci_write32(SDHCI_INT_STATUS, SDHCI_INT_BUFFER_READ_READY);
+            for(uint32_t d = 0; d < 2000; d++)
+                sdhci_spin();
+            for(uint32_t j = 0; j < SD_BLOCK_SIZE / 4; j++) {
+                uint32_t value = sdhci_read32(SDHCI_BUFFER);
+                bytes[j * 4] = (uint8_t)value;
+                bytes[j * 4 + 1] = (uint8_t)(value >> 8);
+                bytes[j * 4 + 2] = (uint8_t)(value >> 16);
+                bytes[j * 4 + 3] = (uint8_t)(value >> 24);
+            }
+            got_block = 1;
+        }
+        if((status & SDHCI_INT_DATA_END) != 0) {
+            sdhci_write32(SDHCI_INT_STATUS, SDHCI_INT_DATA_END);
+            if(sector == 9 || sector == 2)
+                printf("[K3] sec%u %08x %08x %08x %08x\n", sector,
+                       ((uint32_t*)buffer)[0], ((uint32_t*)buffer)[1],
+                       ((uint32_t*)buffer)[2], ((uint32_t*)buffer)[3]);
+            return sdhci_wait_clear(SDHCI_DATA_INHIBIT);
+        }
+        sdhci_spin();
+    }
+    return -1;
+}
+
+static int sdhci_reinit(void) {
+    uint32_t response[4];
+    if(sdhci_reset() != 0)
+        return -1;
+    sdhci_write32(SDHC_TX_CFG_REG,
+                  sdhci_read32(SDHC_TX_CFG_REG) | SDHC_TX_INT_CLK_SEL);
+    sdhci_write32(SDHC_OP_EXT_REG,
+                  sdhci_read32(SDHC_OP_EXT_REG) |
+                  SDHC_OVRRD_CLK_OEN | SDHC_FORCE_CLK_ON);
+    sdhci_write8(SDHCI_POWER_CONTROL, SDHCI_POWER_330);
+    if(sdhci_set_clock(400000) != 0)
+        return -1;
+    sdhci_write8(SDHCI_HOST_CONTROL, 0);
+    sdhci_write32(SDHCI_INT_STATUS, 0xffffU);
+    sdhci_write32(SDHCI_INT_ENABLE, 0xffffffffU);
+    if(sdhci_command(SD_CMD_GO_IDLE_STATE, 0, SDHCI_CMD_RESP_NONE, NULL) != 0)
+        return -1;
+    if(sdhci_command(SD_CMD_SEND_IF_COND, 0x1aaU,
+                     SDHCI_CMD_RESP_SHORT | SDHCI_CMD_CRC, response) != 0)
+        return -1;
+    for(uint32_t i = 0; i < 100; i++) {
+        if(sdhci_command(SD_CMD_APP_CMD, 0, SDHCI_CMD_RESP_SHORT, response) != 0)
+            return -1;
+        if(sdhci_command(SD_ACMD_SD_SEND_OP_COND, 0x40ff8000U,
+                         SDHCI_CMD_RESP_SHORT, response) != 0)
+            return -1;
+        if((response[0] & 0x80000000U) != 0)
+            break;
+        if(i == 99)
+            return -1;
+        sdhci_spin();
+    }
+    if(sdhci_command(SD_CMD_SEND_CID, 0, SDHCI_CMD_RESP_LONG, g_cid) != 0)
+        return -1;
+    if(sdhci_command(SD_CMD_SEND_RELATIVE_ADDR, 0, SDHCI_CMD_RESP_SHORT,
+                     response) != 0)
+        return -1;
+    g_rca = response[0] & 0xffff0000U;
+    if(sdhci_command(SD_CMD_SEND_CSD, g_rca, SDHCI_CMD_RESP_LONG, g_csd) != 0)
+        return -1;
+    if(sdhci_command(SD_CMD_SELECT_CARD, g_rca, SDHCI_CMD_RESP_SHORT,
+                     response) != 0)
+        return -1;
+    if(sdhci_command(SD_CMD_SET_BLOCKLEN, SD_BLOCK_SIZE, SDHCI_CMD_RESP_SHORT,
+                     response) != 0)
+        return -1;
+    return 0;
+}
+
+static int sdhci_read_block(uint32_t sector, void *buffer) {
+    if(!g_card_ready || sector >= g_capacity)
+        return -1;
+    /* 本控制器连续读第二笔起间歇 CMD 超时;每笔读前重初始化使每次都为
+       可靠的"首读"。慢但稳,启动期读扇区数有限可接受。 */
+    for(int attempt = 0; attempt < 2; attempt++) {
+        if(sdhci_reinit() != 0)
+            continue;
+        if(sdhci_read_block_raw(sector, buffer) == 0)
+            return 0;
+    }
+    printf("[K3] SDHC read FAIL sector=%u\n", sector);
+    return -1;
 }
 
 static int sdhci_write_block(uint32_t sector, const void *buffer) {
@@ -273,7 +435,8 @@ static int sdhci_write_block(uint32_t sector, const void *buffer) {
 
     if(!g_card_ready || sector >= g_capacity)
         return -1;
-    sdhci_write16(SDHCI_BLOCK_SIZE, SD_BLOCK_SIZE);
+    sdhci_write8(SDHCI_TIMEOUT_CONTROL, 0x0e);
+    sdhci_write16(SDHCI_BLOCK_SIZE, (7 << 12) | SD_BLOCK_SIZE);
     sdhci_write16(SDHCI_BLOCK_COUNT, 1);
     sdhci_write16(SDHCI_TRANSFER_MODE, SDHCI_TRNS_BLK_CNT_EN);
     if(sdhci_command(SD_CMD_WRITE_SINGLE_BLOCK, sdhci_address(sector),
@@ -305,6 +468,16 @@ static int sdhci_card_init(void) {
         return -1;
     if(sdhci_reset() != 0)
         return -1;
+    /* legacy SD needs the internal TX clock for data hold time
+       (sdhci-of-k1.c reset hook); leave the delay lines at reset
+       defaults - HS200-tuned values left by the bootloader break
+       legacy data transfers. */
+    sdhci_write32(SDHC_TX_CFG_REG,
+                  sdhci_read32(SDHC_TX_CFG_REG) | SDHC_TX_INT_CLK_SEL);
+    /* 强制 SDCLK 常开,避免自动门控在连续传输间停时钟致 DATA_INHIBIT 卡死 */
+    sdhci_write32(SDHC_OP_EXT_REG,
+                  sdhci_read32(SDHC_OP_EXT_REG) |
+                  SDHC_OVRRD_CLK_OEN | SDHC_FORCE_CLK_ON);
     sdhci_write8(SDHCI_POWER_CONTROL, SDHCI_POWER_330);
     if(sdhci_set_clock(400000) != 0)
         return -1;
@@ -343,6 +516,7 @@ static int sdhci_card_init(void) {
     if(sdhci_command(SD_CMD_SET_BLOCKLEN, SD_BLOCK_SIZE, SDHCI_CMD_RESP_SHORT,
                      response) != 0)
         return -1;
+    sdhci_tune_rx();
     g_capacity = sdhci_capacity(g_csd);
     if(g_capacity == 0)
         return -1;
@@ -397,6 +571,12 @@ int32_t sd_init(void) {
     g_use_initrd = g_initrd_size != 0 && !(info.rootfs_from_sd && g_card_ready);
     if(g_use_initrd || g_card_ready)
         printf("[K3] rootfs source=%s\n", g_use_initrd ? "initrd" : "sd");
+    /* 用户态 sdfsd 必须与内核用同一 rootfs 来源,否则写回会丢/读错盘 */
+    {
+        k3_platform_data_t* plat = (k3_platform_data_t*)_sys_info.platform_data;
+        if(plat->magic == K3_PLATFORM_DATA_MAGIC)
+            plat->rootfs_on_sd = (!g_use_initrd && g_card_ready) ? 1 : 0;
+    }
     return g_use_initrd || g_card_ready ? 0 : -1;
 }
 

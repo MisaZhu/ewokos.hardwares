@@ -41,6 +41,15 @@ static uint8_t k3_a100_code[128 * 1024] __attribute__((aligned(4096)));
 
 volatile uint32_t k3_a100_ready_flags[K3_HART_MAX];
 
+/* 发布实际物理地址给用户态(BSS 符号地址随内核布局漂移,不可硬编码) */
+uint64_t k3_a100_mbox_paddr(void) {
+    return V2P((ewokos_addr_t)k3_a100_mbox);
+}
+
+uint64_t k3_a100_code_paddr(void) {
+    return V2P((ewokos_addr_t)k3_a100_code);
+}
+
 extern void k3_early_puts(const char *s);
 extern void k3_early_hex(uint64_t value);
 extern void k3_a100_trap_vector(void);
@@ -63,6 +72,9 @@ void k3_a100_trap(uint64_t cause, uint64_t epc, uint64_t tval, uint64_t hart) {
     m->dbg_epc = epc;
     m->dbg_tval = tval;
     m->status = K3_A100_STATUS_ERROR;
+    a100_report(hart, "TRAP cause=", cause);
+    a100_report(hart, "TRAP epc=", epc);
+    a100_report(hart, "TRAP tval=", tval);
     __asm__ volatile("cbo.flush (%0)" :: "r"(&m->status) : "memory");
     while(1)
         __asm__ volatile("wfi");

@@ -786,3 +786,94 @@ net 探测失败也能优雅退出，标准 init 照常起到 root shell（init.
 **剩余**：ARP/DHCP/ping/持续收发验收需用户态网络工具（最小 rootfs 无 ping/ifconfig/
 dhclient），属网络功能验证，非驱动 bring-up 本身。GMAC 驱动 bring-up（eth0 注册 +
 link up 1000Mb/s）已完成。
+
+## 24. 2026-12-10 NVMe 驱动 bring-up 完成（PCIe port3 + WD SN520 2230）
+
+**真机验证通过**：枚举 / identify / 读 / 写 / flush 全链路，16MB 流式读 **800 MB/s**
+（Gen3 x1 接近理论上限）。盘：**PC SN520 NVMe WDC 128GB**（2230 M-Key，
+serial 1943AB800959，fw 20220012，250069680×512B），挂在 **port3
+（pcie@80c00000，Gen3 x1）**；port0（x4 M-Key 2280）空槽，link down 优雅跳过。
+
+### 24.1 代码结构（全部板级，仿 8gen3 模式）
+
+- `system/libs/bsp/src/pcie.c` + `include/bsp/pcie.h`：RC bring-up + 枚举 + BAR 分配，
+  pcied 独占总线；客户端只读 `/dev/pcie0` 快照。
+- `system/libs/bsp/src/nvme.c` + `include/bsp/nvme.h`：从 8gen3 移植的轮询式 NVMe
+  （admin/IO 队列、PRP、MDTS 分块、流式读、APST 关闭、超时复位恢复）。
+- `system/drivers/pcied/`：总线所有者守护进程；`system/bin/nvmetest/`：验证工具
+  （info/read/bench/write，write 为保存-写图案-回读-恢复的非破坏性测试）。
+- `bsp_nvme.c` 包装到共享 `bsp_nvme.h` 契约（sdfsd `-n` 可用，未接 rootfs）。
+- init.rd：k3_uartd 之后加 pcied；kernel 侧无 NVMe 相关改动。
+
+### 24.2 bring-up 序列（对照 Linux pcie-spacemit-k1.c + phy-k3-pcie.c + U-Boot）
+
+pinctrl（perst/clkreq 脚复用）→ **PLL2 + pll2_d6 门控** → APMU 时钟/解复位 →
+soft-reset toggle → PERST# assert → lane mux → PHY（PU cal + lane init + PLL lock）
+→ 100ms → PERST# deassert → DBI RC 设置 → iATU（CFG0 + MEM + IB）→ LTSSM_EN →
+DBI LNKSTA 等链路 → 100ms → 枚举。
+
+### 24.3 踩坑清单（全部真机实测）
+
+1. **slv 时钟父链是 PLL2，必须显式开启**（最隐蔽）：`pcieX_slv_clk` 父时钟 =
+   pll2_d6。只开 APMU 门控位不够——PLL2 未使能/未锁定时，**CPU 读配置空间直接
+   拖死总线**（DBI/ATU 访问却正常，极容易误判）。PLL2 寄存器在 APB pll syscon
+   0xd4090000+0x118/0x11c/0x120（3GHz：SWCR1=0x0b3e2000，SWCR3|=0xa0558c8c，
+   SWCR2|=BIT(16) 使能），锁定状态在 MPMU 0xd4050000+0x10 BIT(25)；d6 门控 =
+   SWCR2 BIT(5)。
+2. **配置访问必须用非 shift CFG0 + 逐次重编程 ATU**（Linux other_conf 路径）：
+   K3 DT config 资源只有 64KB，Linux 不走 ECAM。cfg-shift 模式（无论 target 怎么
+   填）在本 SoC 上读配置会挂总线。ATU region 0：cpu=config 基址，size 64KB，
+   target=bus<<24|dev<<19|fn<<16，每次 BDF 变化完整重写 base/limit/target/ctrl
+   并重新置 ENABLE。
+3. **cfg 地址必须 4 字节对齐**：ECAM 分支漏掉 `reg & ~3` 时，16 位寄存器读
+   （如 0x2e subsystem ID）产生非对齐 32 位访问 → data abort（access fault）。
+4. **CRSSVE 必须开**（根口 RTCTL cap+0x1c bit0）：否则盘复位后初始化期间返回
+   CRS，DWC 硬件重试会持有 AXI 总线。开了之后软件轮询 vendor id==0x0001 重试。
+5. **lane mode 编码**：PORT_LINK_CONTROL(0x710) bits[21:16] = (1<<lanes)-1
+   （x1=1、x2=3、x4=7）；写成 (1<<(lanes-1))-1 会让 x1 变 0（保留值）。
+6. **phy_ahb "link" 块（port3=0x82a00000）读会挂总线**：链路判定改用 DBI PCIe
+   cap LNKSTA 的 DLL-active（bit13）+ DEBUG0(0x728) LTSSM，完全不碰 link 块。
+7. **X100 缓存维护用标准 Zicbom，不是 T-Head th.dcache.\***：th.dcache.cva 实测
+   非法指令（TVAL=0x0295000b）。X100 是 RVA23（dtb isa-extensions 含 zicbom/
+   zicbop/zicboz/svpbmt，cbom-block-size=64）。cbo.clean=0x0015200f、
+   cbo.inval=0x0005200f、cbo.flush=0x0025200f（rs1=a0）。
+8. **C906_EXTEND 的 PTE 位序对 X100 是错的**：开了之后早期启动即挂死
+   （sys info done 之后）。X100 支持的是标准 **Svpbmt**（PTE[62:61]：01=NC、
+   10=IO），不是 C906 的 bit61-63 编码。**最终修复**：riscv `set_pte_flags`
+   实现标准 Svpbmt——MMIO(DEV)→IO、DMA 池(NOCACHE)→NC、RAM 保持默认缓存。
+   DMA 页全系统无缓存别名，设备 DMA 天然一致，无需逐次 CMO，也消除了
+   SMP 迁移时脏行写回覆盖设备数据的问题（此前 cacheable DMA + 显式 CMO
+   方案在"写测试后跑流式读"时出现 PRP 被脏行覆盖 → NVMe 0x400b 错误 →
+   内核踩坏指针）。QEMU 同样支持 Svpbmt，无需板级开关。
+9. **DMA 用 32 位设备地址 + inbound ATU 翻译**：K3 DRAM 在 4G 以上
+   （0x102000000），IB region 0 把设备 [0,2G) 映射到 CPU [4G,6G)，NVMe 驱动把
+   所有交给设备的物理地址减 0x100000000（DMA 池须在前 2G，contig_phy_range=2G
+   保证，驱动有越界检查）。
+10. **Zicbom CMO 钩子保留**：rv64 `arch_cache_op`/`dcache_flush_range` 已实现
+    cbo.clean/inval/flush（板级按 model 非 QEMU 置位 riscv_thead_cmo），供
+    SYS_CACHE_OP 与内核 DMA 属性切换使用；Svpbmt NC 映射下对 DMA 页是空操作，
+    作为属性未生效（menvcfg.PBMTE=0）时的兜底。
+
+### 24.4 QEMU 行为
+
+- pcied 两端口均优雅失败（PLL2 未建模，lock 超时），发布 0 设备快照，不阻塞启动。
+- TCG 下完整启动到 login 约需 **100s+**（8 核仿真慢）；verify_qemu.sh 超时已改
+  150s，markers 更新为当前汇总式 SMP/IPI 打印 + 标准 init 的 login。
+- rootfs 里 llm 任务的 models/llama.gguf（770M）超出 64M 镜像：打包前临时移出
+  （真机 blob 用 rsync --exclude=models 的副本打包）。
+
+### 24.5 验证记录（20:22 真机，Svpbmt 最终构建）
+
+```
+k3 pcied: fn[1] port1 01:00.0 15b7:5004 class=010802 gen3 x1
+nvme: ready PC SN520 NVMe WDC 128GB nsze=250069680 bs=512 max_xfer=524288 qd=64
+read lba=0 blocks=1 ok, 1 ms        ← GPT 保护 MBR，55aa 签名正确
+write test: pattern verified at lba=250065584
+write test: original restored, PASS
+bench: 16 MB in 20 ms = 800 MB/s    ← 写测试之后跑，顺序敏感场景已修复
+bench: 64 MB in 80 ms = 800 MB/s
+read lba=100000 blocks=256 ok, 1 ms ← PRP 列表路径
+```
+
+**剩余**：rootfs=nvme（sdfsd -n + kernel.conf）未接（当前 initrd 启动，AUTO 策略
+SD 优先，NVMe 只作后备）；持续 IO 压测与掉电恢复未做。

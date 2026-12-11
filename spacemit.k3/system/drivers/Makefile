@@ -1,4 +1,4 @@
-DIRS = k3_uartd net
+DIRS = k3_uartd net pcied
 
 all: $(DIRS)
 

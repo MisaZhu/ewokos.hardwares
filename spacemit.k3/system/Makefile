@@ -25,7 +25,7 @@ all: x_sys
 include $(SYS_ROOT_DIR)/platform/make.inc
 FINAL_DIR = build_$(ARCH)/$(HW)-rootfs
 
-DIRS = libs $(SYS_ROOT_DIR)/basic $(SYS_ROOT_DIR)/gui drivers $(SYS_ROOT_DIR)/xwin
+DIRS = libs $(SYS_ROOT_DIR)/basic $(SYS_ROOT_DIR)/gui drivers bin $(SYS_ROOT_DIR)/xwin
 
 # parallel phases with the same ordering the old serial loop guaranteed
 prep:
@@ -40,6 +40,8 @@ $(SYS_ROOT_DIR)/gui: $(SYS_ROOT_DIR)/basic
 	@$(MAKE) -C $(SYS_ROOT_DIR)/gui
 drivers: $(SYS_ROOT_DIR)/basic
 	@$(MAKE) -C drivers
+bin: drivers
+	@$(MAKE) -C bin
 $(SYS_ROOT_DIR)/xwin: $(SYS_ROOT_DIR)/gui
 	@$(MAKE) -C $(SYS_ROOT_DIR)/xwin
 
@@ -52,7 +54,7 @@ k3_apps: $(SYS_ROOT_DIR)/basic
 		$(MAKE) -C $(SYS_ROOT_DIR)/basic/bin/$$app || exit 1; \
 	done
 
-rootfs: basic drivers k3_apps
+rootfs: basic drivers bin k3_apps
 	@mkdir -p ${TARGET_DIR}/etc
 	@cp -Rp etc/. ${TARGET_DIR}/etc/
 	@$(MAKE) final
@@ -62,9 +64,9 @@ x_sys: $(DIRS)
 	@cp -Rp etc/. ${TARGET_DIR}/etc/
 	@$(MAKE) final
 
-.PHONY: x_sys rootfs basic k3_apps prep libs drivers $(DIRS)
+.PHONY: x_sys rootfs basic k3_apps prep libs drivers bin $(DIRS)
 
-CLEAN_DIRS = libs drivers $(SYS_ROOT_DIR)/xwin $(SYS_ROOT_DIR)/gui $(SYS_ROOT_DIR)/basic
+CLEAN_DIRS = libs drivers bin $(SYS_ROOT_DIR)/xwin $(SYS_ROOT_DIR)/gui $(SYS_ROOT_DIR)/basic
 clean:
 	@for dir in $(CLEAN_DIRS); do \
 		$(MAKE) -C $$dir clean; \

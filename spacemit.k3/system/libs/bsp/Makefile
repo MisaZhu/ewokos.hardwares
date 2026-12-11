@@ -15,7 +15,7 @@ CFLAGS += -I $(SYS_DIR)/basic/libs/libc/ewoksys/include \
 	-I ../../../include \
 	-Iinclude -I $(TARGET_DIR)/include
 
-LIB_BSP_OBJS = $(ARCH)/src/bsp_sd.o $(ARCH)/src/bsp_usb.o $(ARCH)/src/bsp_bt.o $(ARCH)/src/bsp_bootfs.o $(ARCH)/src/bsp_eth.o $(ARCH)/src/bsp_init.o $(ARCH)/src/bsp_nvme.o
+LIB_BSP_OBJS = $(ARCH)/src/bsp_sd.o $(ARCH)/src/bsp_usb.o $(ARCH)/src/bsp_bt.o $(ARCH)/src/bsp_bootfs.o $(ARCH)/src/bsp_eth.o $(ARCH)/src/bsp_init.o $(ARCH)/src/bsp_nvme.o $(ARCH)/src/pcie.o $(ARCH)/src/nvme.o
 
 BSP = $(TARGET_DIR)/lib/libbsp.a
 

@@ -4,7 +4,7 @@
 #include <stdint.h>
 
 #define K3_PLATFORM_DATA_MAGIC 0x4b335454U
-#define K3_PLATFORM_DATA_VERSION 2U
+#define K3_PLATFORM_DATA_VERSION 4U
 #define K3_PHY_MODE_RGMII 1U
 
 typedef struct {
@@ -25,8 +25,17 @@ typedef struct {
     /* 真机上 initrd 由 U-Boot 重定位,地址不固定,必须由内核告诉用户态 */
     uint64_t initrd_start;
     uint64_t initrd_size;
+    /* SD 卡启动:内核 sd_init() 决定 rootfs 来源后发布,用户态 sdfsd 据此
+       选择物理 SDHCI 或 initrd 包装 */
+    uint64_t sdhci_paddr;
+    uint32_t rootfs_on_sd;
+    uint32_t reserved3;
+    /* A100 mailbox/code 窗的实际物理地址:内核 BSS 符号地址随布局漂移,
+       必须由内核发布,用户态不得硬编码(否则映射错址回退 sim) */
+    uint64_t a100_mbox_paddr;
+    uint64_t a100_code_paddr;
 } k3_platform_data_t;
 
-typedef char k3_platform_data_size_check[(sizeof(k3_platform_data_t) == 80) ? 1 : -1];
+typedef char k3_platform_data_size_check[(sizeof(k3_platform_data_t) == 112) ? 1 : -1];
 
 #endif

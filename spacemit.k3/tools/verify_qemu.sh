@@ -18,47 +18,30 @@ sd_image="$build_dir/sd-test.img"
 cp "$machine_dir/../../system/build_riscv/k3/rootfs.ext3" "$sd_image"
 
 if command -v timeout >/dev/null 2>&1; then
-    (sleep 2; printf 'AI') | K3_SD_IMAGE="$sd_image" timeout 8s "$machine_dir/tools/run_qemu.sh" -no-reboot >"$log" 2>&1 || true
+    K3_SD_IMAGE="$sd_image" timeout 150s "$machine_dir/tools/run_qemu.sh" -no-reboot >"$log" 2>&1 || true
 else
-    (sleep 2; printf 'AI'; sleep 6) | K3_SD_IMAGE="$sd_image" "$machine_dir/tools/run_qemu.sh" -no-reboot >"$log" 2>&1 &
+    K3_SD_IMAGE="$sd_image" "$machine_dir/tools/run_qemu.sh" -no-reboot >"$log" 2>&1 &
     pid=$!
-    sleep 8
+    sleep 150
     kill "$pid" 2>/dev/null || true
     wait "$pid" 2>/dev/null || true
 fi
 
+# Markers follow the current boot flow: aggregated SMP/IPI report, standard
+# /sbin/init (not the old /sbin/boot test program), userspace UART RX.
 for marker in \
     '[K3] fdt copied' \
     '[K3] mmu on' \
     '[K3] model=Spacemit K3 QEMU' \
     '[K3] AIA ready' \
-    '[K3] secondary core 1 ready' \
-    '[K3] secondary core 2 ready' \
-    '[K3] secondary core 3 ready' \
-    '[K3] secondary core 4 ready' \
-    '[K3] secondary core 5 ready' \
-    '[K3] secondary core 6 ready' \
-    '[K3] secondary core 7 ready' \
+    '[K3] smp: 7 secondary cores ready, 6 cores got IPI' \
     '[K3] IPI core 0 received' \
-    '[K3] IPI core 1 received' \
-    '[K3] IPI core 2 received' \
-    '[K3] IPI core 3 received' \
-    '[K3] IPI core 4 received' \
-    '[K3] IPI core 5 received' \
-    '[K3] IPI core 6 received' \
     '[K3] SDHC card ready' \
     '[K3] SDHC sector2 ext3 magic ok' \
     '[K3] SDHC write/read test ok' \
     '[K3] rootfs source=sd' \
-    '[K3-QEMU] user init online machine=spacemit-k3 cores=8 page=4096' \
-    '[K3-QEMU] GMAC metadata' \
-    '[K3-QEMU] user heap ok' \
-    '[K3-QEMU] SMP worker id=' \
-    '[K3-QEMU] SMP thread stress ok threads=4' \
-    '[K3-QEMU] SMP TLS ok threads=4' \
-    '[K3-QEMU] timer delta=' \
-    '[K3] uart rx=0x41' \
-    '[K3] uart rx=0x49'; do
+    'kernel: loading init ... [ok]' \
+    'login:'; do
     grep -Fq "$marker" "$log" || {
         echo "missing QEMU marker: $marker" >&2
         exit 1

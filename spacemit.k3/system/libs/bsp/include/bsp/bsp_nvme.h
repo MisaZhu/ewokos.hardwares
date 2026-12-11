@@ -4,9 +4,9 @@
 #include <stdint.h>
 
 /* Shared BSP NVMe block API (same contract on every machine, so generic
- * consumers like sdfsd compile unchanged).  K3 exposes no NVMe controller
- * (the QEMU model does not implement PCIe): bsp_nvme_init() always fails and
- * the block ops below are unreachable no-op stubs. */
+ * consumers like sdfsd compile unchanged).  On K3 the real hardware path
+ * goes through pcied (/dev/pcie0) + the polled NVMe driver in <bsp/nvme.h>;
+ * under QEMU (no PCIe model) bsp_nvme_init() simply fails. */
 
 int bsp_nvme_init(void);
 

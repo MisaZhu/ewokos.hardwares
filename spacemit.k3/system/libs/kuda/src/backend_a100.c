@@ -8,9 +8,11 @@
  */
 #include "internal.h"
 #include <k3_a100.h>
+#include <k3_platform.h>
 #include <ewoksys/syscall.h>
 #include <ewoksys/dma.h>
 #include <ewoksys/sys.h>
+#include <ewoksys/klog.h>
 #include <syscalls.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -20,6 +22,22 @@
 
 #define MBOX_VA 0x54010000ULL
 #define CODE_VA 0x54011000ULL
+
+/* 实际物理地址由内核经平台数据发布(BSS 符号会漂移);常量仅作旧内核回退 */
+static uint64_t a100_mbox_pa = K3_A100_MBOX_PA_DEFAULT;
+static uint64_t a100_code_pa = K3_A100_CODE_PA_DEFAULT;
+
+static void a100_load_pa(void) {
+    sys_info_t info;
+    k3_platform_data_t plat;
+    if (sys_get_sys_info(&info) != 0)
+        return;
+    memcpy(&plat, info.platform_data, sizeof(plat));
+    if (plat.magic == K3_PLATFORM_DATA_MAGIC && plat.a100_mbox_paddr != 0) {
+        a100_mbox_pa = plat.a100_mbox_paddr;
+        a100_code_pa = plat.a100_code_paddr;
+    }
+}
 
 static volatile struct k3_a100_mailbox *mbox;
 static int code_mapped;
@@ -106,7 +124,8 @@ static int overlaps(CUdeviceptr a, size_t a_bytes, CUdeviceptr b, size_t b_bytes
 static int map_mbox(void) {
     if (mbox)
         return 1;
-    if (syscall3(SYS_MEM_MAP_NOCACHE, MBOX_VA, K3_A100_MBOX_PA_DEFAULT,
+    a100_load_pa();
+    if (syscall3(SYS_MEM_MAP_NOCACHE, MBOX_VA, a100_mbox_pa,
                  4096) != MBOX_VA)
         return 0;
     mbox = (volatile struct k3_a100_mailbox *)(uintptr_t)MBOX_VA;
@@ -127,6 +146,9 @@ static int probe(void) {
         if (m->vlenb != 0 && m->selftest == 0)
             a100_cores++;
     }
+    klog("a100: probe cores=%d mbox_pa=%llx code_pa=%llx\n",
+         a100_cores, (unsigned long long)a100_mbox_pa,
+         (unsigned long long)a100_code_pa);
     return 1;
 }
 
@@ -213,22 +235,26 @@ static CUresult load_image(CUmodule mod, const void *image, size_t size_hint) {
     if (!map_mbox())
         return KUDA_ERROR_NO_DEVICE;
     if (!code_mapped) {
-        if (syscall3(SYS_MEM_MAP_NOCACHE, CODE_VA, K3_A100_CODE_PA_DEFAULT,
+        if (syscall3(SYS_MEM_MAP_NOCACHE, CODE_VA, a100_code_pa,
                      K3_A100_CODE_SIZE) != CODE_VA)
             return KUDA_ERROR_UNKNOWN;
         code_mapped = 1;
     }
     /* 代码窗清零(blob 的 .bss 依赖),再写入 blob。 */
+    klog("a100: load_image memset code_va=%llx size=%u\n",
+         (unsigned long long)CODE_VA, (unsigned)K3_A100_CODE_SIZE);
     memset((void *)(uintptr_t)CODE_VA, 0, K3_A100_CODE_SIZE);
     memcpy((void *)(uintptr_t)CODE_VA, (const uint8_t *)image + sizeof(*hdr),
            hdr->blob_size);
     __asm__ volatile("fence w, w" ::: "memory");
+    klog("a100: load_image blob copied %u bytes, warmup\n", (unsigned)hdr->blob_size);
 
     /* warmup:让 hart8 先完成 blob .data.rel.ro 重定位(relro_done 置位),
        避免首个并行作业多 hart 并发重定位竞争。n=0 的 vec_add 不访存。 */
     {
         uint64_t noop[10] = {0};
         CUresult r = dispatch_slot(0, K3_OP_ADD, noop);
+        klog("a100: warmup ret=%d\n", (int)r);
         if (r != KUDA_SUCCESS)
             return r;
     }
@@ -291,11 +317,11 @@ static CUresult submit_slot(int slot, enum k3_a100_op op, const uint64_t *p) {
     volatile struct k3_a100_mailbox *m = mbox + slot;
     memcpy(job_args[slot], p, 10 * sizeof(uint64_t));
     m->status = K3_A100_STATUS_IDLE;
-    m->fn_pa = K3_A100_CODE_PA_DEFAULT; /* dispatch 入口在 blob 偏移 0 */
+    m->fn_pa = a100_code_pa; /* dispatch 入口在 blob 偏移 0 */
     m->arg[0] = op;
     m->arg[1] = job_args_pa[slot];
     /* blob 调试回写用本槽物理地址 */
-    m->arg[2] = K3_A100_MBOX_PA_DEFAULT +
+    m->arg[2] = a100_mbox_pa +
                 (uint64_t)slot * sizeof(struct k3_a100_mailbox);
     __asm__ volatile("fence w, w" ::: "memory");
     m->magic = ++job_seq[slot];
@@ -313,7 +339,7 @@ static CUresult wait_slot(int slot) {
     volatile struct k3_a100_mailbox *m = mbox + slot;
     unsigned long wait = 0;
     while (m->status != K3_A100_STATUS_DONE &&
-           m->status != K3_A100_STATUS_ERROR && wait < 4000000000UL) {
+           m->status != K3_A100_STATUS_ERROR && wait < 200000000UL) {
         __asm__ volatile(".long 0x0100000F" ::: "memory"); /* RISC-V pause */
         wait++;
     }

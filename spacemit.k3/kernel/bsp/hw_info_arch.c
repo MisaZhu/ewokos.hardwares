@@ -84,10 +84,25 @@ void sys_info_init_arch(void) {
     }
 
     k3_early_puts("[K3] fdt parsed\n");
+    /* X100 (RVA23) implements Zicbom; QEMU does not.  Enable
+     * the real cache maintenance hooks only on the physical SoC. */
+    {
+        extern int riscv_thead_cmo;
+        const char* m = k3_platform.model;
+        if(!strstr(m, "QEMU") && !strstr(m, "qemu"))
+            riscv_thead_cmo = 1;
+    }
     k3_platform.net.initrd_start = k3_platform.initrd_start;
     k3_platform.net.initrd_size =
         k3_platform.initrd_end > k3_platform.initrd_start ?
         k3_platform.initrd_end - k3_platform.initrd_start : 0;
+    k3_platform.net.sdhci_paddr = k3_platform.sdhci_paddr;
+    {
+        extern uint64_t k3_a100_mbox_paddr(void);
+        extern uint64_t k3_a100_code_paddr(void);
+        k3_platform.net.a100_mbox_paddr = k3_a100_mbox_paddr();
+        k3_platform.net.a100_code_paddr = k3_a100_code_paddr();
+    }
     if(k3_platform.net.magic == K3_PLATFORM_DATA_MAGIC)
         memcpy(_sys_info.platform_data, &k3_platform.net,
                sizeof(k3_platform_data_t));
