@@ -20,8 +20,8 @@ all: $(TESTS)
 test_sass_golden: test_sass_golden.c ../nv_sass.c ../nv_sass.h
 	$(CC) $(CFLAGS) test_sass_golden.c ../nv_sass.c -o $@
 
-test_asm: test_asm.c ../nv_sass.c ../nv_sass.h
-	$(CC) $(CFLAGS) test_asm.c ../nv_sass.c -o $@
+test_asm: test_asm.c ../nv_sass.c ../nv_sass.h host/nv_emu.c host/nv_emu.h host/nv_ref_math.h
+	$(CC) $(CFLAGS) -ffp-contract=off test_asm.c ../nv_sass.c host/nv_emu.c -lm -o $@
 
 emit_probe: emit_probe.c ../nv_sass.c ../nv_sass.h
 	$(CC) $(CFLAGS) emit_probe.c ../nv_sass.c -o $@

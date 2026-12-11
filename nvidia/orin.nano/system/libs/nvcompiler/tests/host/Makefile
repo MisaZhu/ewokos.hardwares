@@ -40,9 +40,10 @@ test_compile_cubin: test_compile_cubin.c $(NV)/nv_backend.c $(NV)/nv_tex.c $(NV)
 	$(CC) $(CFLAGS) -I$(KUDA) test_compile_cubin.c $(NV)/nv_backend.c $(NV)/nv_tex.c \
 	  $(NV)/nv_sass.c $(NV)/nv_cubin.c $(KUDA)/cubin.c obj/libnirhost.a -o $@
 
-test_control_flow: test_control_flow.c $(NV)/nv_backend.c $(NV)/nv_tex.c $(NV)/nv_sass.c $(NV)/nv_cubin.c $(KUDA)/cubin.c obj/libnirhost.a
-	$(CC) $(CFLAGS) -I$(KUDA) test_control_flow.c $(NV)/nv_backend.c $(NV)/nv_tex.c \
-	  $(NV)/nv_sass.c $(NV)/nv_cubin.c $(KUDA)/cubin.c obj/libnirhost.a -o $@
+test_control_flow: test_control_flow.c nv_emu.c nv_emu.h nv_ref_math.h $(NV)/nv_backend.c $(NV)/nv_tex.c $(NV)/nv_sass.c $(NV)/nv_cubin.c $(KUDA)/cubin.c obj/libnirhost.a
+	$(CC) $(CFLAGS) -ffp-contract=off -I$(KUDA) test_control_flow.c nv_emu.c \
+	  $(NV)/nv_backend.c $(NV)/nv_tex.c $(NV)/nv_sass.c $(NV)/nv_cubin.c \
+	  $(KUDA)/cubin.c obj/libnirhost.a -lm -o $@
 
 test_ssbo: test_ssbo.c $(NV)/nv_backend.c $(NV)/nv_tex.c $(NV)/nv_sass.c $(NV)/nv_cubin.c $(KUDA)/cubin.c obj/libnirhost.a
 	$(CC) $(CFLAGS) -I$(KUDA) test_ssbo.c $(NV)/nv_backend.c $(NV)/nv_tex.c \
