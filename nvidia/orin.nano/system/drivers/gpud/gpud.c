@@ -110,6 +110,26 @@ static ga10b_module_t* sess_module(gpud_sess_t* s, int32_t handle) {
     return NULL;
 }
 
+static int sess_owns_va_range(const gpud_sess_t* s, uint64_t va,
+                              uint32_t bytes) {
+    if (bytes == 0 || va > UINT64_MAX - (uint64_t)bytes)
+        return 0;
+    if (va >= s->slot_base && va < s->slot_base + GA10B_RPC_WINDOW_SPAN) {
+        uint64_t off = va - s->slot_base;
+        uint32_t idx = (uint32_t)(off / GA10B_RPC_SLOT_SPAN);
+        uint64_t in_slot = off % GA10B_RPC_SLOT_SPAN;
+        uint32_t sz = s->slot_size[idx];
+        return sz != 0 && in_slot <= (uint64_t)sz &&
+               (uint64_t)bytes <= (uint64_t)sz - in_slot;
+    }
+    for (const gpud_alloc_t* a = s->allocs; a != NULL; a = a->next) {
+        if (va >= a->va && va - a->va <= (uint64_t)a->size &&
+            (uint64_t)bytes <= (uint64_t)a->size - (va - a->va))
+            return 1;
+    }
+    return 0;
+}
+
 static int do_open(uint32_t pid, const ga10b_rpc_open_t* req,
                    ga10b_rpc_open_rep_t* rep) {
     gpud_sess_t* s = sess_live(pid);
@@ -615,6 +635,9 @@ static int gpud_request(vdevice_t* dev, int from_pid, int cmd,
         if (req == NULL || sz != (int32_t)sizeof(ga10b_rpc_copy_t))
             return GA10B_RPC_E_INVAL;
         const ga10b_rpc_copy_t* r = (const ga10b_rpc_copy_t*)req;
+        if (!sess_owns_va_range(s, r->dst_va, r->bytes) ||
+            !sess_owns_va_range(s, r->src_va, r->bytes))
+            return GA10B_RPC_E_INVAL;
         if (ga10b_dev_copy(r->dst_va, r->src_va, r->bytes) != 0)
             return GA10B_RPC_E_FAILED;
         return 0;
