@@ -17,12 +17,22 @@
  */
 #include "efi.h"
 
-/* Must match machines/qcom/8gen3/kernel/config.mk, mkos.lds.S and bsp/hw_arch.h.
- *
- * QCOM8GEN3_QEMU_TEST builds the same loader for a QEMU virt smoke test: only
- * the DRAM base and the fixed bootinfo/kernel physical addresses change,
- * so the SFS -> ExitBootServices -> jump path can be exercised without a
- * board.  The mock payload is loader/test/mock_kernel.S. */
+/* Must match the selected platform's kernel/config.mk, mkos.lds.S and ABI
+ * header.  QCOM8GEN3_QEMU_TEST exercises the firmware handoff without touching
+ * board MMIO; QCOM8GEN3_VIRT selects the machine.virt layout and payload path. */
+#ifdef QCOM8GEN3_VIRT
+#include <virt_platform.h>
+#define QCOM8GEN3_RAM_BASE        VIRT_RAM_BASE
+#define QCOM8GEN3_KERNEL_PHYS     VIRT_KERNEL_PHYS
+#define QCOM8GEN3_BOOTINFO_PHYS   VIRT_BOOTINFO_PHYS
+#define QCOM8GEN3_BOOTINFO_SIZE   VIRT_BOOTINFO_SIZE
+#define QCOM8GEN3_BOOTINFO_MAGIC  VIRT_BOOTINFO_MAGIC
+#define QCOM8GEN3_BOOTINFO_VERSION VIRT_BOOTINFO_VERSION
+#define QCOM8GEN3_RD_FLAG_BOOT_ONLY VIRT_RD_FLAG_BOOT_ONLY
+#define QCOM8GEN3_MAX_RESV        VIRT_MAX_RESV
+#define QCOM8GEN3_BOOT_DIR        "virt"
+typedef virt_bootinfo_t qcom8gen3_bootinfo_t;
+#else
 #ifdef QCOM8GEN3_QEMU_TEST
 #define QCOM8GEN3_RAM_BASE        0x40000000ULL
 #define QCOM8GEN3_KERNEL_PHYS     0x80080000ULL
@@ -32,10 +42,6 @@
 #define QCOM8GEN3_KERNEL_PHYS     0x90080000ULL
 #define QCOM8GEN3_BOOTINFO_PHYS   0x90070000ULL
 #endif
-#define QCOM8GEN3_KERNEL_RESERVE  (4ULL * 1024 * 1024)
-#define QCOM8GEN3_KERNEL_MTFTP_MAX (4ULL * 1024 * 1024)
-#define QCOM8GEN3_INITRAMFS_MTFTP_MAX (32ULL * 1024 * 1024)
-#define QCOM8GEN3_ROOTFS_MTFTP_MAX (160ULL * 1024 * 1024)
 #define QCOM8GEN3_BOOTINFO_SIZE   0x10000ULL
 /* No RAM-size cap: the 16GB board ships two discontiguous DRAM banks
  * (0x80000000..0x400000000 and 0x800000000..0x880000000) with a 16GB
@@ -45,14 +51,8 @@
 #define QCOM8GEN3_BOOTINFO_MAGIC   0x42385145u
 #define QCOM8GEN3_BOOTINFO_VERSION 1
 #define QCOM8GEN3_RD_FLAG_BOOT_ONLY (1u << 0)
-
-#define QCOM8GEN3_BOOT_SOURCE_UNKNOWN 0u
-#define QCOM8GEN3_BOOT_SOURCE_SD      1u
-#define QCOM8GEN3_BOOT_SOURCE_USB     2u
-#define QCOM8GEN3_BOOT_SOURCE_NVME    3u
-#define QCOM8GEN3_BOOT_SOURCE_NET     4u
-
 #define QCOM8GEN3_MAX_RESV 32
+#define QCOM8GEN3_BOOT_DIR "8gen3"
 
 typedef struct {
     uint64_t base;
@@ -97,6 +97,19 @@ typedef struct {
      * can publish the real board name in sys_info.machine (MACHINE_MAX). */
     char model[32];
 } qcom8gen3_bootinfo_t;
+#endif
+
+#define QCOM8GEN3_KERNEL_RESERVE  (4ULL * 1024 * 1024)
+#define QCOM8GEN3_KERNEL_MTFTP_MAX (4ULL * 1024 * 1024)
+#define QCOM8GEN3_INITRAMFS_MTFTP_MAX (32ULL * 1024 * 1024)
+#define QCOM8GEN3_ROOTFS_MTFTP_MAX (160ULL * 1024 * 1024)
+#define QCOM8GEN3_USABLE_LIMIT    (8ULL * 1024 * 1024 * 1024)
+
+#define QCOM8GEN3_BOOT_SOURCE_UNKNOWN 0u
+#define QCOM8GEN3_BOOT_SOURCE_SD      1u
+#define QCOM8GEN3_BOOT_SOURCE_USB     2u
+#define QCOM8GEN3_BOOT_SOURCE_NVME    3u
+#define QCOM8GEN3_BOOT_SOURCE_NET     4u
 
 static EFI_SYSTEM_TABLE* gST;
 static EFI_BOOT_SERVICES* gBS;
@@ -1413,15 +1426,15 @@ static void* read_initrd_loadfile2(uint64_t* out_size) {
 static const char* path_name(int which, int i) {
     if (which == 0) {           /* kernel */
         switch (i) {
-        case 0: return "\\8gen3\\KERNEL.BIN";
+        case 0: return "\\" QCOM8GEN3_BOOT_DIR "\\KERNEL.BIN";
         }
     } else if (which == 1) {    /* legacy full rootfs */
         switch (i) {
-        case 0: return "\\8gen3\\ROOTFS.IMG";
+        case 0: return "\\" QCOM8GEN3_BOOT_DIR "\\ROOTFS.IMG";
         }
     } else {                    /* boot-only ramfs */
         switch (i) {
-        case 0: return "\\8gen3\\INITRAMFS.IMG";
+        case 0: return "\\" QCOM8GEN3_BOOT_DIR "\\INITRAMFS.IMG";
         }
     }
     return 0;
@@ -1522,15 +1535,15 @@ static void* read_file_mtftp4(const char* path, uint64_t max_size,
 static const char* pxe_path_name(int which, int i) {
     if (which == 0) {
         switch (i) {
-        case 0: return "8gen3/KERNEL.BIN";
+        case 0: return QCOM8GEN3_BOOT_DIR "/KERNEL.BIN";
         }
     } else if (which == 1) {
         switch (i) {
-        case 0: return "8gen3/ROOTFS.IMG";
+        case 0: return QCOM8GEN3_BOOT_DIR "/ROOTFS.IMG";
         }
     } else {
         switch (i) {
-        case 0: return "8gen3/INITRAMFS.IMG";
+        case 0: return QCOM8GEN3_BOOT_DIR "/INITRAMFS.IMG";
         }
     }
     return 0;
@@ -2825,7 +2838,11 @@ uint64_t efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE* SystemTable) {
 #endif
 
     con_puts("\n");
+#ifdef QCOM8GEN3_VIRT
+    con_puts("=== EwokOS virt UEFI loader ===\n");
+#else
     con_puts("=== EwokOS QCOM8GEN3 UEFI loader ===\n");
+#endif
     con_puts("[uefi] firmware rev ");
     con_hex(SystemTable->Revision);
     con_puts("\n");

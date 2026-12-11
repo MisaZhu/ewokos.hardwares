@@ -8,14 +8,8 @@
 #ifndef QCOM8GEN3_EFI_H
 #define QCOM8GEN3_EFI_H
 
-typedef unsigned char      uint8_t;
-typedef unsigned short     uint16_t;
-typedef unsigned int       uint32_t;
-typedef unsigned long long uint64_t;
-typedef signed char        int8_t;
-typedef short              int16_t;
-typedef int                int32_t;
-typedef long long          int64_t;
+#include <stdint.h>
+
 typedef uint16_t           CHAR16;
 typedef uint8_t            BOOLEAN;
 typedef unsigned long      UINTN;
@@ -23,7 +17,6 @@ typedef void*              EFI_HANDLE;
 typedef uint64_t           EFI_STATUS;
 typedef uint64_t           EFI_PHYSICAL_ADDRESS;
 typedef uint64_t           EFI_VIRTUAL_ADDRESS;
-typedef unsigned long      uintptr_t;
 
 #define EFI_SUCCESS          0ULL
 #define EFI_ERROR_BIT        0x8000000000000000ULL
