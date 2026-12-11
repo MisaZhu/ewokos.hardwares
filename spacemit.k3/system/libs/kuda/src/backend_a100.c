@@ -62,7 +62,11 @@ static CUresult alloc_span(CUcontext ctx, CUdeviceptr *address, size_t bytes) {
     struct span *s = malloc(sizeof(*s));
     if (!s)
         return KUDA_ERROR_OUT_OF_MEMORY;
-    ewokos_addr_t va = dma_alloc((uint32_t)bytes);
+    /* A100 向量 load/store 旁路 L1 仅缓存于 L2,且 cbo.flush 的 PoC 是 L2
+       而非 DRAM。X100 若用 NC 映射直读 DRAM 会绕过 L2 拿到旧值。故设备
+       内存用 cacheable 映射,由本后端在 H2D 后 clean、D2H 前 inval,经
+       共享 L2 与 A100 交换数据。 */
+    ewokos_addr_t va = dma_alloc_cached((uint32_t)bytes);
     if (!va) {
         free(s);
         return KUDA_ERROR_OUT_OF_MEMORY;
@@ -305,13 +309,14 @@ static size_t quant_row_bytes(enum k3_a100_op op, int cols) {
 /* 向槽 slot 打包 p[10] 并提交(不等待)。并行算子先提交全部槽再统一等。 */
 static CUresult submit_slot(int slot, enum k3_a100_op op, const uint64_t *p) {
     if (!job_args[slot]) {
-        job_args[slot] = (uint64_t *)(uintptr_t)dma_alloc(128);
+        job_args[slot] = (uint64_t *)(uintptr_t)dma_alloc_cached(128);
         if (!job_args[slot])
             return KUDA_ERROR_OUT_OF_MEMORY;
         job_args_pa[slot] = dma_phy_addr((ewokos_addr_t)job_args[slot]);
     }
     volatile struct k3_a100_mailbox *m = mbox + slot;
     memcpy(job_args[slot], p, 10 * sizeof(uint64_t));
+    sys_cache_op(job_args[slot], 128, SYS_CACHE_OP_CLEAN);
     m->status = K3_A100_STATUS_IDLE;
     m->fn_pa = a100_code_pa; /* dispatch 入口在 blob 偏移 0 */
     m->arg[0] = op;
@@ -633,11 +638,13 @@ static CUresult memcpy_h2d(CUcontext ctx, CUdeviceptr dst, const void *src,
                            size_t n) {
     (void)ctx;
     memcpy((void *)(uintptr_t)dst, src, n);
+    sys_cache_op((void *)(uintptr_t)dst, (unsigned)n, SYS_CACHE_OP_CLEAN);
     return KUDA_SUCCESS;
 }
 
 static CUresult memcpy_d2h(CUcontext ctx, void *dst, CUdeviceptr src, size_t n) {
     (void)ctx;
+    sys_cache_op((void *)(uintptr_t)src, (unsigned)n, SYS_CACHE_OP_INVAL);
     memcpy(dst, (const void *)(uintptr_t)src, n);
     return KUDA_SUCCESS;
 }
@@ -645,7 +652,9 @@ static CUresult memcpy_d2h(CUcontext ctx, void *dst, CUdeviceptr src, size_t n) 
 static CUresult memcpy_d2d(CUcontext ctx, CUdeviceptr dst, CUdeviceptr src,
                            size_t n) {
     (void)ctx;
+    sys_cache_op((void *)(uintptr_t)src, (unsigned)n, SYS_CACHE_OP_INVAL);
     memcpy((void *)(uintptr_t)dst, (const void *)(uintptr_t)src, n);
+    sys_cache_op((void *)(uintptr_t)dst, (unsigned)n, SYS_CACHE_OP_CLEAN);
     return KUDA_SUCCESS;
 }
 
@@ -653,6 +662,7 @@ static CUresult memset_d8(CUcontext ctx, CUdeviceptr dst, unsigned char v,
                           size_t n) {
     (void)ctx;
     memset((void *)(uintptr_t)dst, v, n);
+    sys_cache_op((void *)(uintptr_t)dst, (unsigned)n, SYS_CACHE_OP_CLEAN);
     return KUDA_SUCCESS;
 }
 
@@ -662,6 +672,7 @@ static CUresult memset_d32(CUcontext ctx, CUdeviceptr dst, unsigned int v,
     uint32_t *p = (uint32_t *)(uintptr_t)dst;
     for (size_t i = 0; i < n / 4; i++)
         p[i] = v;
+    sys_cache_op((void *)(uintptr_t)dst, (unsigned)n, SYS_CACHE_OP_CLEAN);
     return KUDA_SUCCESS;
 }
 

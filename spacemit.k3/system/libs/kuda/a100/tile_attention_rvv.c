@@ -49,7 +49,11 @@ static void weighted_values(const float *v, const float *weights, float *out, si
         vfloat32m4_t acc = __riscv_vfmv_v_f_f32m4(0.0f, vl);
         for (size_t p = 0; p < n; ++p) {
             vfloat32m4_t vp = __riscv_vle32_v_f32m4(v + p * kv_stride + i, vl);
-            acc = __riscv_vfmacc_vf_f32m4(acc, weights[p], vp, vl);
+            /* weights 由 softmax 向量写落 L2;标量读 weights[p] 会命中 L1 旧副本,
+               改用向量 load(旁路 L1 直取 L2)拿新权重再广播。 */
+            float wp = __riscv_vfmv_f_s_f32m1_f32(
+                __riscv_vle32_v_f32m1(weights + p, 1));
+            acc = __riscv_vfmacc_vf_f32m4(acc, wp, vp, vl);
         }
         __riscv_vse32_v_f32m4(out + i, __riscv_vfmul_vf_f32m4(acc, inv_sum, vl), vl);
     }
@@ -72,7 +76,10 @@ int toqr_tile_attention_gqa(const float *q, const float *k, const float *v, floa
 
         for (int p = 0; p < plen; ++p) {
             float s = scale * dot(q + q_offset, k + (size_t)p * kv_stride + kv_offset, hd);
-            scores[p] = s;
+            /* scores 用向量 store 直落 L2(与后续 softmax 向量读同侧),避免
+               标量写落 L1 而向量读旁路 L1 拿到代码窗 DRAM 旧值。 */
+            __riscv_vse32_v_f32m1(scores + p,
+                                  __riscv_vfmv_s_f_f32m1(s, 1), 1);
             if (s > max_score)
                 max_score = s;
         }
