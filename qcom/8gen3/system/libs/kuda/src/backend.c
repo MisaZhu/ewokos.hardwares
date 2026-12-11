@@ -623,6 +623,7 @@ static CUresult q8b_event_elapsed(CUevent start, CUevent end, float *ms)
 
 static const struct kuda_backend q8b_backend = {
     .name = "qcom8gen3-adreno",
+    .image_arch = Q8B_KUDA_ARCH,
     .probe = q8b_probe,
     .device_name = q8b_device_name,
     .device_attr = q8b_device_attr,

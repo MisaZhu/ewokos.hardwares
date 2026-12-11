@@ -456,6 +456,7 @@ static CUresult ga10b_event_elapsed(CUevent a, CUevent b, float *ms)
 
 static const struct kuda_backend ga10b_backend = {
     .name = "orin-ga10b",
+    .image_arch = KUDA_GA10B_SM,
     .probe = ga10b_probe,
     .device_name = ga10b_device_name,
     .device_attr = ga10b_device_attr,
