@@ -1,6 +1,9 @@
 @/bin/ipcserv /drivers/raspi5/uartd         /dev/tty0
 @set_stdio /dev/tty0
 
+# Minimal power daemon: root-gated PM-watchdog shutdown/reboot on /dev/power0.
+@/bin/ipcserv /drivers/raspi5/powerd        /dev/power0
+
 @/bin/ipcserv /drivers/timerd          
 @/bin/ipcserv /drivers/piped           /dev/pipe0
 @/bin/ipcserv /drivers/ramfsd          /tmp

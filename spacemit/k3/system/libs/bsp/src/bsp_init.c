@@ -28,3 +28,7 @@ const char* bsp_init_driver_dir(void) {
 int bsp_init_early_pcie_owner(void) {
     return INIT_EARLY_PCIE_OWNER;
 }
+
+const char* bsp_init_serial_driver(void) {
+    return INIT_SERIAL_DRIVER;
+}

@@ -1,4 +1,4 @@
-BASIC_DIRS = uartd fand cpud nvmefsd hdmi_soundd
+BASIC_DIRS = uartd fand cpud nvmefsd hdmi_soundd powerd
 basic: $(BASIC_DIRS)
 
 NETWORK_DIRS = wlan

@@ -14,6 +14,7 @@
 #include <ewoksys/vfs.h>
 #include <ewoksys/ipc.h>
 #include <ewoksys/kernel_tic.h>
+#include <ewoksys/klog.h>
 #include <arch/bcm2712/gpio.h>
 #include <arch/bcm2712/i2c.h>
 #include "gt911/gt911.h"
@@ -57,10 +58,16 @@ static mt_slot_t mt_slots[MT_MAX_CONTACTS];
 static uint64_t mt_last_frame_ms = 0;
 static bool mt_zero_frame = false;
 
+/*
+ * Standard i2c.touch wiring, same as the proven raspix profile 0: software
+ * I2C on GPIO2/3 with reset 17 / irq 4. The RP1 hardware controller on the
+ * same pins never got an address ACK (pinmux/clock path unproven), so keep
+ * the bit-bang transport the raspix baseline validates.
+ */
 static const GT911_Platform_t gt911_platform = {
-    .bus = BCM2712_I2C_BUS_HEADER,
-    .sda = -1,
-    .scl = -1,
+    .bus = -1,
+    .sda = 2,
+    .scl = 3,
     .rst = 17,
     .irq = 4,
     .addr = 0,
@@ -81,7 +88,7 @@ static const GT911_Platform_t* const gt911_platform_profiles[] = {
 };
 
 static const GT911_Platform_t* gt911_platform_active =
-    &gt911_platform_dpi;
+    &gt911_platform;
 
 static bool tp_irq_asserted(void) {
     if (gt911_platform_active->irq < 0)
@@ -308,6 +315,9 @@ static int tp_loop(vdevice_t* dev, void* p) {
             i2c_fail_count = 0;
             if (mt_release_all())
                 need_wakeup = true;
+            /* pace the reinit storm: a dead slave must not spin the bus */
+            slog("gt911_touchd: i2c fail streak, backoff + reinit\n");
+            usleep(200000);
             if (GT911_Init(gt911_platform_active) == GT911_OK) {
                 memset(mt_slots, 0, sizeof(mt_slots));
                 mt_zero_frame = false;
@@ -361,7 +371,10 @@ int main(int argc, char** argv) {
     if (optind < argc)
         mnt_point = argv[optind];
 
-    GT911_Init(gt911_platform_active);
+    GT911_Status_t init_ret = GT911_Init(gt911_platform_active);
+    if (init_ret != GT911_OK)
+        slog("gt911_touchd: init fail ret=%d profile=%s\n", init_ret,
+                gt911_platform_active == &gt911_platform ? "legacy" : "dpi");
     if (gt911_platform_active->irq >= 0) {
         bcm2712_gpio_init();
         bcm2712_gpio_config((uint32_t)gt911_platform_active->irq, GPIO_FUNC_INPUT);

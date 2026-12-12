@@ -11,6 +11,8 @@
 #include <stdio.h>
 #include <unistd.h>
 #include <ewoksys/proc.h>
+#include <ewoksys/klog.h>
+#include <ewoksys/kernel_tic.h>
 #include <arch/bcm2712/gpio.h>
 #include <arch/bcm2712/i2c.h>
 #include "gt911/gt911.h"
@@ -27,7 +29,16 @@ static GT911_Platform_t gt911_platform = {
     .addr = 0,
 };
 
-#define GT911_GPIO_I2C_DELAY_LOOPS 32u
+/*
+ * Bit-bang edge delay: spun against the free-running counter (same discipline
+ * as the proven raspix arch_bcm283x i2c stack). A plain instruction-loop delay
+ * is ~50ns on Cortex-A76, two orders of magnitude past the GT911 400kHz
+ * ceiling. 2us per edge keeps Fast-mode tLOW>=1.3us/tHIGH>=0.6us with margin.
+ * Never usleep here: tick-quantised sleeps inflate a touch read to ~180ms.
+ */
+#define GT911_I2C_DELAY_NS      2000u
+#define GT911_SPIN_ITERS_PER_US 200u
+#define GT911_SPIN_MAX_ITERS    2000000u
 #define GT911_MAX_TOUCH_POINTS    5u
 #define GT911_FIRST_POINT_READ_LEN 6u
 
@@ -36,66 +47,77 @@ static inline bool gt911_use_gpio_i2c(void) {
 }
 
 static inline void gt911_i2c_delay(void) {
-    for (volatile uint32_t i = 0; i < GT911_GPIO_I2C_DELAY_LOOPS; ++i)
-        __asm__ volatile("" ::: "memory");
+    uint64_t start;
+    if (kernel_tic_fine_cnt(&start) == 0 &&
+            kernel_tic_spin_until(start, GT911_I2C_DELAY_NS,
+                    GT911_SPIN_MAX_ITERS) == 0)
+        return;
+    {
+        volatile uint32_t n = GT911_SPIN_ITERS_PER_US * 2;
+        while (n--) { }
+    }
 }
 
-static inline void gt911_gpio_release(uint32_t pin) {
-    bcm2712_gpio_pull(pin, GPIO_PULL_UP);
-    bcm2712_gpio_config(pin, GPIO_FUNC_INPUT);
-}
-
-static inline void gt911_gpio_drive_low(uint32_t pin) {
-    bcm2712_gpio_config(pin, GPIO_FUNC_OUTPUT);
-    bcm2712_gpio_write(pin, false);
+/*
+ * Push-pull drive on both lines, exactly like the proven raspix bit-bang
+ * stack: open-drain emulation (INPUT + internal pull-up for high) rises in
+ * microseconds through the weak internal pull-up and the slave never sees a
+ * valid clock. SDA is released to INPUT only while the slave owns the line.
+ */
+static inline void gt911_i2c_sda_out(void) {
+    bcm2712_gpio_config(gt911_platform.sda, GPIO_FUNC_OUTPUT);
 }
 
 static void gt911_gpio_i2c_init(void) {
     bcm2712_gpio_init();
     bcm2712_gpio_pull(gt911_platform.sda, GPIO_PULL_UP);
     bcm2712_gpio_pull(gt911_platform.scl, GPIO_PULL_UP);
-    gt911_gpio_release(gt911_platform.sda);
-    gt911_gpio_release(gt911_platform.scl);
+    bcm2712_gpio_config(gt911_platform.sda, GPIO_FUNC_INPUT);
+    bcm2712_gpio_config(gt911_platform.scl, GPIO_FUNC_INPUT);
 }
 
 static void gt911_i2c_start(void) {
-    gt911_gpio_release(gt911_platform.sda);
-    gt911_gpio_release(gt911_platform.scl);
     gt911_i2c_delay();
-    gt911_gpio_drive_low(gt911_platform.sda);
+    bcm2712_gpio_config(gt911_platform.scl, GPIO_FUNC_OUTPUT);
+    gt911_i2c_sda_out();
+    bcm2712_gpio_write(gt911_platform.sda, true);
     gt911_i2c_delay();
-    gt911_gpio_drive_low(gt911_platform.scl);
+    bcm2712_gpio_write(gt911_platform.scl, true);
+    gt911_i2c_delay();
+    bcm2712_gpio_write(gt911_platform.sda, false);
+    gt911_i2c_delay();
+    bcm2712_gpio_write(gt911_platform.scl, false);
 }
 
 static void gt911_i2c_stop(void) {
-    gt911_gpio_drive_low(gt911_platform.sda);
+    bcm2712_gpio_write(gt911_platform.sda, false);
     gt911_i2c_delay();
-    gt911_gpio_release(gt911_platform.scl);
+    bcm2712_gpio_write(gt911_platform.scl, true);
     gt911_i2c_delay();
-    gt911_gpio_release(gt911_platform.sda);
+    bcm2712_gpio_write(gt911_platform.sda, true);
     gt911_i2c_delay();
+    bcm2712_gpio_config(gt911_platform.sda, GPIO_FUNC_INPUT);
 }
 
 static void gt911_i2c_write_bit(uint8_t data) {
-    if (data)
-        gt911_gpio_release(gt911_platform.sda);
-    else
-        gt911_gpio_drive_low(gt911_platform.sda);
+    bcm2712_gpio_write(gt911_platform.sda, data != 0);
     gt911_i2c_delay();
-    gt911_gpio_release(gt911_platform.scl);
+    bcm2712_gpio_write(gt911_platform.scl, true);
     gt911_i2c_delay();
-    gt911_gpio_drive_low(gt911_platform.scl);
+    bcm2712_gpio_write(gt911_platform.scl, false);
 }
 
 static uint8_t gt911_i2c_read_bit(void) {
     uint8_t data;
 
-    gt911_gpio_release(gt911_platform.sda);
+    bcm2712_gpio_write(gt911_platform.sda, true);
+    bcm2712_gpio_config(gt911_platform.sda, GPIO_FUNC_INPUT);
     gt911_i2c_delay();
-    gt911_gpio_release(gt911_platform.scl);
+    bcm2712_gpio_write(gt911_platform.scl, true);
     gt911_i2c_delay();
     data = bcm2712_gpio_read(gt911_platform.sda) ? 1 : 0;
-    gt911_gpio_drive_low(gt911_platform.scl);
+    bcm2712_gpio_write(gt911_platform.scl, false);
+    gt911_i2c_sda_out();
     return data;
 }
 
@@ -349,9 +371,14 @@ GT911_Status_t GT911_Init(const GT911_Platform_t* platform){
             }
         }
     }
+    slog("gt911: init fail, no probe ack (bus=%d sda=%d scl=%d rst=%d irq=%d)\n",
+            gt911_platform.bus, gt911_platform.sda, gt911_platform.scl,
+            gt911_platform.rst, gt911_platform.irq);
     return GT911_NotResponse;
 
 gt911_ready:
+    slog("gt911: ready addr=0x%02x via %s\n", gt911_addr,
+            gt911_use_gpio_i2c() ? "gpio-bitbang" : "rp1-i2c");
 
 #ifdef DOWNLOAD_CONFIG
     // GT911_Reset();

@@ -39,3 +39,7 @@ const char* bsp_init_driver_dir(void) {
 int bsp_init_early_pcie_owner(void) {
     return 0;
 }
+
+const char* bsp_init_serial_driver(void) {
+    return "uartd";
+}
