@@ -277,7 +277,7 @@ out:
 int ga10b_dev_alloc(uint32_t size, void** va, uint64_t* gpu_va) {
     pthread_mutex_lock(&r.lock);
     int rc = -1;
-    if (r.state != 1 || size == 0)
+    if (r.state != 1 || size == 0 || size > UINT32_MAX - 4095u)
         goto out;
     size = (size + 4095u) & ~4095u;
     void* v = NULL;
@@ -531,11 +531,14 @@ int ga10b_dev_launch_compute(ga10b_module_t* m, int kernel,
                              const uint32_t* texdesc, uint32_t texdesc_dwords) {
     pthread_mutex_lock(&r.lock);
     int rc = -1;
-    if (r.state != 1 || m == NULL)
+    if (r.state != 1 || m == NULL || nssbo > GA10B_RPC_MAX_SSBO)
         goto out;
-    uint32_t ub = unif_dwords * 4u, sb = nssbo * 8u, tb = texdesc_dwords * 4u;
-    if (ub + sb + tb > r.req_size)
+    uint64_t ub64 = (uint64_t)unif_dwords * 4ull;
+    uint64_t sb64 = (uint64_t)nssbo * 8ull;
+    uint64_t tb64 = (uint64_t)texdesc_dwords * 4ull;
+    if (ub64 + sb64 + tb64 > (uint64_t)r.req_size)
         goto out;
+    uint32_t ub = (uint32_t)ub64, sb = (uint32_t)sb64, tb = (uint32_t)tb64;
     (void)queue_flush(0);
     uint8_t* p = (uint8_t*)r.req_va;
     if (ub != 0)
