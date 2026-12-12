@@ -414,6 +414,10 @@ int ga10b_dev_launch_async(ga10b_module_t* m, int kernel,
     return ga10b_dev_launch_dyn(m, kernel, grid, block, args, dyn_smem);
 }
 
+int ga10b_dev_poisoned(void) {
+    return 0;   /* in-process launches wait inline; no sticky queue state */
+}
+
 int ga10b_dev_flush(void) {
     return dev.state == 1 ? 0 : -1;
 }
@@ -437,9 +441,8 @@ int ga10b_dev_launch_queue(ga10b_module_t* m, int kernel,
                            void* const* args, uint32_t dyn_smem) {
     if (dev.state != 1)
         return -1;
-    /* DEBUG: force synchronous dispatch to isolate queued-ring vs barrier */
-    return ga10b_kernel_launch_dyn(&dev.ch, m, kernel, grid, block, args,
-                                   dyn_smem);
+    return ga10b_kernel_queue_dyn(&dev.ch, m, kernel, grid, block, args,
+                                  dyn_smem);
 }
 
 int ga10b_dev_launch_drain(uint32_t* retired) {

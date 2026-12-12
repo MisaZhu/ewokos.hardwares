@@ -252,13 +252,17 @@ $(INITRAMFS_IMAGE): FORCE
 		"$(SYSTEM_ROOT)/drivers/orin.nano/ga10bd" \
 		"$(SYSTEM_ROOT)/drivers/orin.nano/gpud" \
 		"$(RAMFS_STAGING)/drivers/orin.nano/"
-	@for t in g2dd g3dtest; do \
+	@for t in g2dd g3dtest nvmefsd gqafirst softmaxfirst rmsnormfirst addrmsfirst bwprobe; do \
 		if [ -f "$(SYSTEM_ROOT)/drivers/orin.nano/$$t" ]; then \
 			cp -p "$(SYSTEM_ROOT)/drivers/orin.nano/$$t" \
 				"$(RAMFS_STAGING)/drivers/orin.nano/"; \
 		fi; \
 	done
 	@cp -p "$(SYSTEM_ROOT)/drivers/orin.nano/ga10bd" "$(RAMFS_STAGING)/bin/ga"
+	@if [ -f "$(SYSTEM_ROOT)/bin/llm" ]; then \
+		cp -p "$(SYSTEM_ROOT)/bin/llm" "$(RAMFS_STAGING)/bin/llm"; \
+		echo "==== staged llm into bootfs bin ===="; \
+	fi
 	@mkdir -p "$(RAMFS_STAGING)/drivers/orin.nano/firmware"
 	@cp -p "$(SYSTEM_ROOT)/drivers/orin.nano/firmware/vic.bin" \
 		"$(SYSTEM_ROOT)/drivers/orin.nano/firmware/LICENCE.nvidia" \
@@ -277,6 +281,9 @@ $(INITRAMFS_IMAGE): FORCE
 	fi
 	@mkdir -p "$(RAMFS_STAGING)/fs/kuda"
 	@cp -p ../system/libs/ga10b/kernels/*.cubin "$(RAMFS_STAGING)/fs/kuda/"
+	@for k in ../system/libs/ga10b/kernels/*.kfatbin; do \
+		if [ -f "$$k" ]; then cp -p "$$k" "$(RAMFS_STAGING)/fs/kuda/"; fi; \
+	done
 	@cp -p "$(SYSTEM_ROOT)/drivers/netd" \
 		"$(SYSTEM_ROOT)/drivers/nfsfsd" \
 		"$(SYSTEM_ROOT)/drivers/timerd" \

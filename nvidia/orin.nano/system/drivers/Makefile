@@ -1,4 +1,4 @@
-BASIC_DIRS = uartd net pcied i2cd orinmon gpiod sdprobe bpmpdiag fand vicprobe dceprobe gpud nvprobe
+BASIC_DIRS = uartd net pcied i2cd orinmon gpiod sdprobe bpmpdiag fand vicprobe dceprobe gpud nvprobe nvmefsd
 GUI_DIRS = fbdisplayd
 
 basic: $(BASIC_DIRS)

@@ -103,10 +103,26 @@ static int queue_flush(uint32_t flags) {
     for (;;) {
         ga10b_rpc_batch_rep_t rep;
         memset(&rep, 0, sizeof(rep));
-        if (rpc(GA10B_RPC_LAUNCH_BATCH, &req,
+        /* Bracket the RPC: gpud's QMD line only proves the daemon built a QMD,
+         * not that the reply got back.  A "begin" with no matching "end" puts
+         * the hang in the transport; no "begin" at all puts it before the
+         * flush.  Rate-limited: the console is a whole-machine stall. */
+        static unsigned long fl_n;
+        unsigned long fn = ++fl_n;
+        int trace = fn <= 8 || (fn % 64) == 0;
+        if (trace)
+            klog("ga10b: flush begin n=%u start=%u f=%lu\n",
+                 req.count, req.start, fn);
+        int rpc_rc = rpc(GA10B_RPC_LAUNCH_BATCH, &req,
                 v3 ? sizeof(req) : GA10B_RPC_BATCH_V2_SIZE, &rep,
-                v3 ? sizeof(rep) : GA10B_RPC_BATCH_REP_V2_SIZE) != 0 ||
-            rep.status != 0 || rep.done > req.count) {
+                v3 ? sizeof(rep) : GA10B_RPC_BATCH_REP_V2_SIZE);
+        if (trace)
+            klog("ga10b: flush end rc=%d status=%d done=%u f=%lu\n",
+                 rpc_rc, rep.status, rep.done, fn);
+        if (rpc_rc != 0 || rep.status != 0 || rep.done > req.count) {
+            klog("ga10b: batch fail rpc=%d status=%d done=%u/%u ver=%u "
+                 "start=%u bytes=%u\n", rpc_rc, rep.status, rep.done,
+                 req.count, r.ver, req.start, req.bytes);
             r.q_err = -1;
             break;
         }
@@ -114,6 +130,9 @@ static int queue_flush(uint32_t flags) {
             break;
         if (!v3 || rep.done == 0 || rep.next <= req.start ||
             rep.next > req.bytes) {
+            klog("ga10b: batch resume refused ver=%u done=%u/%u next=%u "
+                 "start=%u bytes=%u\n", r.ver, rep.done, req.count,
+                 rep.next, req.start, req.bytes);
             r.q_err = -1;
             break;
         }
@@ -515,6 +534,10 @@ int ga10b_dev_launch_async(ga10b_module_t* m, int kernel,
 out:
     pthread_mutex_unlock(&r.lock);
     return rc;
+}
+
+int ga10b_dev_poisoned(void) {
+    return r.q_err != 0;
 }
 
 int ga10b_dev_flush(void) {

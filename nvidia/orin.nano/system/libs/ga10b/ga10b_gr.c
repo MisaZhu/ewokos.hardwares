@@ -47,7 +47,11 @@
 #include "ga10b_gating.h"
 
 #define GR_CTX_IMAGE_FALLBACK  0x80000u   /* dry-run DISCOVER placeholder */
-#define GR_LOCAL_MEM_SIZE      0x80000u   /* 512KB shader local window */
+/* Must cover per_tpc * tpc_total for the largest per-thread local demand any
+ * loaded kernel declares (QMD SHADER_LOCAL_MEMORY_LOW_SIZE).  The nvcc sm_87
+ * ops need 64 B/lane -> per_warp 2 KiB -> per_tpc 192 KiB -> 768 KiB over 4
+ * TPCs, which the old 512 KB window rejected. */
+#define GR_LOCAL_MEM_SIZE      0x200000u  /* 2MB shader local window */
 #define GR_DISPATCH_WORDS      19u
 /* queued launches (ga10b_compute_queue): each owns a QMD and a private copy
  * of constant bank 0 until the queue is drained */

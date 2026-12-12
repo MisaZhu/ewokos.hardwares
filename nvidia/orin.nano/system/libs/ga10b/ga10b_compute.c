@@ -271,15 +271,26 @@ static int kernel_qmd(ga10b_chan_t* ch, ga10b_module_t* m, int kernel,
         return -1;
     }
     snprintf(ga10b_last_kernel, sizeof ga10b_last_kernel, "%s", k->name);
-    if (!strcmp(k->name, "gemv") || !strcmp(k->name, "rmsnorm")) {
+    /* SYS_KPRINT writes the uart with interrupts off and the kernel lock held
+     * (kernel/lib/src/kprintf.c), so console bytes stall the whole machine at
+     * baud rate: the 65-line dump below is ~3250 chars ~282 ms per launch at
+     * 115200, and it rotates the log cache past the run's own result lines. */
+    if (!ga10b.quiet &&
+        (!strcmp(k->name, "gemv") || !strcmp(k->name, "rmsnorm"))) {
         klog("ga10b: KQMD %s reg=%u pb=0x%x pt=%u sh=%u fr=%u ms=%u\n", k->name,
              k->reg_count, k->param_base, k->param_total, k->shared_size,
              k->frame_size, k->min_stack);
         for (int wi = 0; wi < 64; wi++)
             klog("ga10b: KQMD %s w[%d]=%08x\n", k->name, wi, q->w[wi]);
     }
-    klog("ga10b: QMD %s shared=%u block=%ux%ux%u grid=%u pay=%u\n",
-         k->name, k->shared_size, block[0], block[1], block[2], grid[0], l.payload);
+    /* ~56 chars ~4.9 ms of the same stall on every launch.  Keep the first few
+     * (they identify the driver build and the grid) plus a sparse sample. */
+    static unsigned long qmd_log_n;
+    unsigned long qn = ++qmd_log_n;
+    if (qn <= 8 || (qn % 64) == 0)
+        klog("ga10b: QMD %s shared=%u block=%ux%ux%u grid=%u pay=%u n=%lu\n",
+             k->name, k->shared_size, block[0], block[1], block[2], grid[0],
+             l.payload, qn);
     return 0;
 }
 

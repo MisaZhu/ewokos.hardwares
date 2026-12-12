@@ -143,10 +143,19 @@ static CUresult ga10b_ctx_destroy(CUcontext ctx)
     return KUDA_SUCCESS;
 }
 
+/* A sticky queue failure means no further kernel reaches the GPU this
+ * session, so it must not be reported as a per-launch timeout the caller
+ * could shrug off and keep computing with. */
+static CUresult ga10b_launch_error(void)
+{
+    return ga10b_dev_poisoned() ? KUDA_ERROR_CONTEXT_IS_DESTROYED
+                                : KUDA_ERROR_LAUNCH_FAILED;
+}
+
 /* Run every queued launch to completion. */
 static CUresult ga10b_drain(void)
 {
-    return ga10b_dev_flush() == 0 ? KUDA_SUCCESS : KUDA_ERROR_LAUNCH_FAILED;
+    return ga10b_dev_flush() == 0 ? KUDA_SUCCESS : ga10b_launch_error();
 }
 
 static CUresult ga10b_ctx_sync(CUcontext ctx)
@@ -287,15 +296,22 @@ static CUresult ga10b_memcpy_d2h(CUcontext ctx, void *dst, CUdeviceptr src, size
     if (!ga10b_range(ctx, src, n))
         return KUDA_ERROR_INVALID_VALUE;
     return ga10b_dev_read(ctx, dst, src, n) == 0 ? KUDA_SUCCESS
-                                                 : KUDA_ERROR_LAUNCH_FAILED;
+                                                 : ga10b_launch_error();
 }
 
 static CUresult ga10b_memcpy_d2d(CUcontext ctx, CUdeviceptr dst, CUdeviceptr src, size_t n)
 {
     void *d = ga10b_range(ctx, dst, n);
     void *s = ga10b_range(ctx, src, n);
-    if (!d || !s)
+    if (!d || !s) {
+        printf("DBG d2d fail dst=%llx src=%llx n=%zu d=%p s=%p\n",
+               (unsigned long long)dst, (unsigned long long)src, n, d, s);
+        for (struct ga10b_alloc *a = ((struct ga10b_ctx *)ctx->be_priv)->allocs;
+             a; a = a->next)
+            printf("DBG   alloc base=%llx size=%zu\n",
+                   (unsigned long long)a->gpu_va, (size_t)a->size);
         return KUDA_ERROR_INVALID_VALUE;
+    }
     ga10b_dev_sync_to_cpu();
     __asm__ volatile("dsb sy" ::: "memory");
     /* NC source reads benefit from MLP; overlapping ranges keep memmove. */
@@ -359,7 +375,7 @@ static CUresult ga10b_launch(CUcontext ctx, CUfunction f, const struct kuda_laun
         gc->cpu_dirty = 0;
     }
     int r = ga10b_dev_launch_async(m, kid, cfg->grid, cfg->block, args, dyn);
-    return r == 0 ? KUDA_SUCCESS : KUDA_ERROR_LAUNCH_FAILED;
+    return r == 0 ? KUDA_SUCCESS : ga10b_launch_error();
 }
 
 static CUresult ga10b_stream_create(CUstream s)

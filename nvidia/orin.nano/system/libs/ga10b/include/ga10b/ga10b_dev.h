@@ -48,6 +48,11 @@ int ga10b_dev_launch_async(ga10b_module_t* m, int kernel,
                            const uint32_t grid[3], const uint32_t block[3],
                            void* const* args, uint32_t dyn_smem);
 int ga10b_dev_flush(void);
+/* Non-zero once a queued launch has failed: the failure is sticky for the
+ * whole session (only close/reopen clears it), so every later launch returns
+ * an error WITHOUT reaching the GPU.  Callers must not treat that as a
+ * recoverable per-launch timeout -- no further kernel will run. */
+int ga10b_dev_poisoned(void);
 /* compiler-generated compute kernel: uniform blob + SSBO base VAs + texture
  * descriptors (nv_meta.h NV_TEXDESC_OFF) filled into constant bank 0; see
  * ga10b_kernel_launch_compute */
