@@ -3,7 +3,7 @@ include make.inc
 export HW=k3
 export ARCH=riscv
 
-EWOKOS_ROOT_DIR = ../../..
+EWOKOS_ROOT_DIR = ../../../..
 
 # default to parallel build; sub-makes share the jobserver via $(MAKE)
 ifeq ($(MAKELEVEL),0)

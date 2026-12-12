@@ -6,7 +6,7 @@ OS_IMG = kernel7.img
 OS_ELF = kernel7.elf
 
 
-EWOKOS_ROOT_DIR = ../../..
+EWOKOS_ROOT_DIR = ../../../..
 MACHINE=spacemit_k3
 
 BSP_OBJS = bsp/sd.o bsp/timer.o bsp/irq.o bsp/uart.o bsp/hw_info_arch.o
