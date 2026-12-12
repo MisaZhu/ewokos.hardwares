@@ -145,12 +145,14 @@ void k3_secondary_entry(uint32_t hart) {
     trap_init();
     set_boot_pgt(hart);
     load_boot_pgt((uint64_t)(uintptr_t)startup_page[hart], hart);
+#ifndef RISCV_FPU_RVV_CTX
     /* hart 8-15 是 A100 AI 域:不进通用调度,直接跑协处理 worker。 */
     if(hart >= K3_X100_CORES) {
         k3_a100_entry(hart);
         while(1)
             wfi();
     }
+#endif
     _slave_kernel_entry_c(hart);
     while(1)
         wfi();

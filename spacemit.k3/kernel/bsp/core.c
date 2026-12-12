@@ -91,7 +91,7 @@ void start_core(uint32_t core_id) {
 
 void arch_smp_report(void) {
     uint32_t ready = 0, ipi = 0;
-    for(uint32_t core = 1; core < 8; core++) {
+    for(uint32_t core = 1; core < _sys_info.cores && core < K3_HART_MAX; core++) {
         if(k3_core_ready_flags[core] != 0)
             ready++;
         if(k3_ipi_counts[core] != 0)
@@ -99,7 +99,8 @@ void arch_smp_report(void) {
     }
     /* 调试串口是 Pico 软 UART:输出量一大它的缓冲就会灌满,主循环卡住后
        主机→板子的输入也一起停,所以这里只打汇总。 */
-    printf("[K3] smp: %u secondary cores ready, %u cores got IPI\n", ready, ipi);
+    printf("[K3] smp: %u secondary cores ready, %u cores got IPI (ai_mask=0x%x)\n",
+           ready, ipi, _sys_info.core_ai_mask);
 
     /* AIA MSI 地址与域使能是全部外设中断的公共前提,保留。
        UART0 RX 归用户态 k3_uartd 轮询:这里只做 UART 侧 IER.ERBFI + MCR.OUT2
@@ -111,6 +112,7 @@ void arch_smp_report(void) {
     k3_aia_enable_domain();
     k3_uart_irq_enable();
 
+#ifndef RISCV_FPU_RVV_CTX
     /* A100 AI 域(hart 8-15):独立协处理 worker,不进通用调度。 */
     uint32_t harts = k3_enabled_harts();
     if(harts > K3_X100_CORES) {
@@ -135,4 +137,5 @@ void arch_smp_report(void) {
         printf("[K3] A100: %u/%u AI cores ready\n",
                ready, harts - K3_X100_CORES);
     }
+#endif
 }
