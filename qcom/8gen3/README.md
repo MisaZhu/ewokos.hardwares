@@ -2,7 +2,7 @@
 
 高通 SC8280XP (8cx Gen3) 板卡移植:Radxa Dragon QCOM8GEN3 主板 + TW220 面板
 (无有线 UART17 调试口、无物理 SD 卡槽,M.2 M-key 在 pcie2a/pcie3b)。
-自举通道两条,互相独立:
+通道两条,互相独立:
 
 - **PXE 网络启动**:UEFI 里 `Network` 设备最前,从 TFTP 拉
   `qcom8gen3/BOOTAA64.EFI` → KERNEL.BIN + INITRAMFS.IMG;rootfs 由 init 按策略
