@@ -1264,6 +1264,45 @@ static void test_second_client_isolation(void) {
                        NULL, 0) == 0);
     EXPECT(g_launchc.called == launches_before + 1);
 
+    /* hardening: NULL VA, nssbo cap, 32-bit wrap, odd-dword SSBO alignment */
+    ssbo[0] = 0ULL;
+    EXPECT(daemon_call((int)getpid(), GA10B_RPC_LAUNCH_COMPUTE, &lc, sizeof(lc),
+                       NULL, 0) == GA10B_RPC_E_INVAL);
+    lc.nssbo = GA10B_RPC_MAX_SSBO + 1u;
+    EXPECT(daemon_call((int)getpid(), GA10B_RPC_LAUNCH_COMPUTE, &lc, sizeof(lc),
+                       NULL, 0) == GA10B_RPC_E_INVAL);
+    lc.unif_dwords = 0x40000001u;
+    lc.nssbo = 0x20000001u;
+    lc.texdesc_dwords = 0x40000001u;
+    EXPECT(daemon_call((int)getpid(), GA10B_RPC_LAUNCH_COMPUTE, &lc, sizeof(lc),
+                       NULL, 0) == GA10B_RPC_E_INVAL);
+    lc.unif_dwords = 1u;
+    lc.nssbo = 1u;
+    lc.texdesc_dwords = 0u;
+    uint32_t uval = 0x12345678u;
+    uint64_t own_va = r.slot_base;
+    memcpy((uint8_t*)r.req_va, &uval, sizeof(uval));
+    memcpy((uint8_t*)r.req_va + 4, &own_va, sizeof(own_va));
+    EXPECT(daemon_call((int)getpid(), GA10B_RPC_LAUNCH_COMPUTE, &lc, sizeof(lc),
+                       NULL, 0) == 0);
+    EXPECT(g_launchc.called == launches_before + 2);
+    EXPECT(g_launchc.ssbo[0] == own_va);
+
+    /* hardening: do_alloc size==0, wrap-to-zero, and unaligned phy */
+    ga10b_rpc_alloc_t bad_al = { .phy = 0x300000, .size = 0 };
+    EXPECT(daemon_call((int)pid2, GA10B_RPC_ALLOC, &bad_al, sizeof(bad_al),
+                       &ar, sizeof(ar)) == GA10B_RPC_E_INVAL);
+    bad_al.size = 0xfffff800u;
+    EXPECT(daemon_call((int)pid2, GA10B_RPC_ALLOC, &bad_al, sizeof(bad_al),
+                       &ar, sizeof(ar)) == GA10B_RPC_E_INVAL);
+    bad_al.size = 4096;
+    bad_al.phy = 0x300001;
+    EXPECT(daemon_call((int)pid2, GA10B_RPC_ALLOC, &bad_al, sizeof(bad_al),
+                       &ar, sizeof(ar)) == GA10B_RPC_E_INVAL);
+    void* bad_va = NULL;
+    uint64_t bad_gpu = 0;
+    EXPECT(ga10b_dev_alloc(0xfffff800u, &bad_va, &bad_gpu) != 0);
+
     ga10b_rpc_free_t f = { .gpu_va = ar.gpu_va, .size = 4096 };
     EXPECT(daemon_call((int)getpid(), GA10B_RPC_FREE, &f, sizeof(f), NULL, 0)
            == GA10B_RPC_E_INVAL);
@@ -1274,6 +1313,11 @@ static void test_second_client_isolation(void) {
     memset(&kf, 0, sizeof(kf));
     kf.handle = 999; strcpy(kf.name, "vecadd");
     EXPECT(daemon_call((int)pid2, GA10B_RPC_KERNEL_FIND, &kf, sizeof(kf),
+                       NULL, 0) == GA10B_RPC_E_INVAL);
+    /* non-NUL-terminated kernel name must be rejected */
+    memset(kf.name, 'a', sizeof(kf.name));
+    kf.handle = g_mod->handle;
+    EXPECT(daemon_call((int)getpid(), GA10B_RPC_KERNEL_FIND, &kf, sizeof(kf),
                        NULL, 0) == GA10B_RPC_E_INVAL);
     /* tidy client 2 */
     EXPECT(daemon_call((int)pid2, GA10B_RPC_CLOSE, NULL, 0, NULL, 0) == 0);

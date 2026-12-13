@@ -190,6 +190,9 @@ static int do_map(gpud_sess_t* s, const ga10b_rpc_map_t* req) {
 
 static int do_alloc(gpud_sess_t* s, const ga10b_rpc_alloc_t* req,
                     ga10b_rpc_alloc_rep_t* rep) {
+    if (req->size == 0 || req->size > UINT32_MAX - 4095u ||
+        req->phy == 0 || (req->phy & 0xfffu) != 0)
+        return GA10B_RPC_E_INVAL;
     uint64_t va = ga10b_devd_map(req->phy, req->size);
     if (va == 0)
         return GA10B_RPC_E_NOMEM;
@@ -561,23 +564,29 @@ static int do_launch_batch(gpud_sess_t* s, const ga10b_rpc_batch_t* req,
 
 static int do_launch_compute(gpud_sess_t* s, const ga10b_rpc_launchc_t* req) {
     ga10b_module_t* m = sess_module(s, req->handle);
-    uint32_t bytes = req->unif_dwords * 4u + req->nssbo * 8u +
-                     req->texdesc_dwords * 4u;
-    if (m == NULL || req->off > s->req_size || bytes > s->req_size - req->off)
+    if (m == NULL || req->nssbo > GA10B_RPC_MAX_SSBO || req->off > s->req_size)
+        return GA10B_RPC_E_INVAL;
+    uint64_t unif_bytes = (uint64_t)req->unif_dwords * 4ull;
+    uint64_t ssbo_bytes = (uint64_t)req->nssbo * 8ull;
+    uint64_t tex_bytes = (uint64_t)req->texdesc_dwords * 4ull;
+    if (unif_bytes + ssbo_bytes + tex_bytes > (uint64_t)(s->req_size - req->off))
         return GA10B_RPC_E_INVAL;
     uint8_t* p = (uint8_t*)s->req_va + req->off;
     const uint32_t* unif = (const uint32_t*)p;
-    const uint64_t* ssbo = (const uint64_t*)(p + req->unif_dwords * 4u);
+    uint64_t ssbo[GA10B_RPC_MAX_SSBO];
+    if (req->nssbo != 0)
+        memcpy(ssbo, p + unif_bytes, (size_t)ssbo_bytes);
     const uint32_t* texdesc =
-        (const uint32_t*)(p + req->unif_dwords * 4u + req->nssbo * 8u);
+        (const uint32_t*)(p + unif_bytes + ssbo_bytes);
     /* One VM serves every session, so each SSBO base the kernel may
-     * dereference has to belong to this session; texture VAs ride the same
-     * table (the texdesc rows carry only dimensions). */
+     * dereference has to belong to this session; copy out of client-writable
+     * shm first to avoid TOCTOU races and unaligned uint64_t reads. */
     for (uint32_t i = 0; i < req->nssbo; i++)
         if (!sess_owns_va_range(s, ssbo[i], 1))
             return GA10B_RPC_E_INVAL;
     if (ga10b_dev_launch_compute(m, req->kid, req->grid, req->block,
-                                 unif, req->unif_dwords, ssbo, req->nssbo,
+                                 unif, req->unif_dwords,
+                                 req->nssbo ? ssbo : NULL, req->nssbo,
                                  texdesc, req->texdesc_dwords) != 0)
         return GA10B_RPC_E_FAILED;
     return 0;
@@ -669,6 +678,8 @@ static int gpud_request(vdevice_t* dev, int from_pid, int cmd,
         if (req == NULL || sz != (int32_t)sizeof(ga10b_rpc_kfind_t))
             return GA10B_RPC_E_INVAL;
         const ga10b_rpc_kfind_t* r = (const ga10b_rpc_kfind_t*)req;
+        if (memchr(r->name, '\0', sizeof(r->name)) == NULL)
+            return GA10B_RPC_E_INVAL;
         ga10b_module_t* m = sess_module(s, r->handle);
         if (m == NULL)
             return GA10B_RPC_E_INVAL;
