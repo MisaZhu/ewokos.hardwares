@@ -374,8 +374,8 @@ int ga10b_kernel_launch_compute(ga10b_chan_t* ch, ga10b_module_t* m, int kernel,
     const struct cubin_kernel* k = &m->img.kernels[kernel];
     mod_kernel_t* mk = &m->k[kernel];
     if (mk->bank_size[0] < NV_CB0_SIZE || nssbo > NV_MAX_SSBO ||
-        unif_dwords * 4u > NV_SSBO_BASE_OFF - NV_UNIFORM_BASE_OFF ||
-        texdesc_dwords * 4u > NV_MAX_TEX * NV_TEXDESC_STRIDE)
+        (uint64_t)unif_dwords * 4ull > NV_SSBO_BASE_OFF - NV_UNIFORM_BASE_OFF ||
+        (uint64_t)texdesc_dwords * 4ull > NV_MAX_TEX * NV_TEXDESC_STRIDE)
         return -1;
     uint32_t local = k->frame_size > k->min_stack ? k->frame_size
                                                   : k->min_stack;

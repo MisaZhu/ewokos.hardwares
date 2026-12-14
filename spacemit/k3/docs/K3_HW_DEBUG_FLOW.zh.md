@@ -1,5 +1,7 @@
 # K3 真机调试流程（bb MCP 复位/日志 + fastboot 灌入）
 
+[English](K3_HW_DEBUG_FLOW.md)
+
 2026-12-09 在 `k3_com260_ifx`（SN `COM3K3161280320`）上用 Linux 6.18.3 blob 实测通过。
 本文件只记录**已验证**的链路与实测踩到的坑；EwokOS 真机灌入的待定项见第 5 节。
 

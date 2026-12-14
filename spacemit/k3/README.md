@@ -52,10 +52,31 @@ Points that matter for the EwokOS bring-up, in expected order of work:
 - **Graphics**: framebuffer first via DPU/DSI or DP; the IMG GPU and V2D block
   are later candidates for the g2d/graph acceleration layer.
 
+## Documentation
+
+In-tree docs:
+
+- [K3 hardware debug flow](docs/K3_HW_DEBUG_FLOW.md)
+  ([中文](docs/K3_HW_DEBUG_FLOW.zh.md)) — verified real-board debug
+  chain on `k3_com260_ifx` (bb MCP reset/log via Pico UART+GPIO bridge, U-Boot
+  env, fastboot loading over Type-C), with the measured pitfalls; EwokOS
+  on-board loading open items are tracked in its §5.
+
+EwokOS wiki (<https://github.com/MisaZhu/ewokos/wiki>, source under
+[`docs/wiki/`](https://github.com/MisaZhu/ewokos/tree/master/docs/wiki) in the
+main repo) — chapters most relevant to this port:
+
+- [03 The First Bare-Metal Program](https://github.com/MisaZhu/ewokos/wiki/03-baremetal) — boot flow, MMIO and hand-written UART output
+- [05 Memory Management & the MMU](https://github.com/MisaZhu/ewokos/wiki/05-mmu) — page tables and kernel memory layout (SV39 on K3)
+- [06 Interrupts & Timers](https://github.com/MisaZhu/ewokos/wiki/06-interrupt) — interrupt handling layers and the clock heartbeat (AIA backend on K3)
+- [23 Cache Maintenance](https://github.com/MisaZhu/ewokos/wiki/23-cache) — portable cache/TLB API, DMA handoff and SMP broadcast
+- [27 GPU Support Across the Mainstream Platforms](https://github.com/MisaZhu/ewokos/wiki/27-gpu) — g2dd daemon/IPC shape and shader-compiler contract, the reference for the K3 IMG GPU/V2D path
+- [28 KUDA: a CUDA-Compatible Compute Layer](https://github.com/MisaZhu/ewokos/wiki/28-kuda) — core/BSP split and link contract behind `system/libs/kuda`, the reference for the K3 A100 backend
+
 ## References
 
 - [SpacemiT K3 datasheet (docs-chip)](https://github.com/spacemit-com/docs-chip/blob/main/en/key_stone/k3/k3_docs/k3_ds.md)
 - [SpacemiT K3 product brief (60 TOPS RVA23 AI CPU)](https://forum.spacemit.com/uploads/short-url/60aJ8cYNmrFWqHn4ddwwSzMLjlY.pdf)
 - [Sipeed K3 (RISC-V desktop AI computer, module/carrier material)](https://sipeed.com/k3)
 - [Phoronix: SpacemiT K3 Pico-ITX initial benchmarks](https://www.phoronix.com/review/spacemit-k3-pico-itx)
-- [Zhihe A210 boot probe README](../../../zhihe/a210/README.md) — reference RV64 bring-up flow
+- [Zhihe A210 boot probe README](../../zhihe/a210/README.md) — reference RV64 bring-up flow

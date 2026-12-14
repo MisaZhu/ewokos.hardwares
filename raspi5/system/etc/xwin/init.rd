@@ -14,6 +14,8 @@
 
 # take the cooling fan over from the EEPROM bootloader as early as possible
 @/bin/ipcserv /drivers/raspi5/fand          /dev/fan
+# Minimal power daemon: root-gated PM-watchdog shutdown/reboot on /dev/power0.
+@/bin/ipcserv /drivers/raspi5/powerd        /dev/power0
 @/bin/ipcserv /drivers/raspi5/cpud          /dev/cpu
 
 #@/bin/splash -m "mount NVMe at /mnt" -p 16

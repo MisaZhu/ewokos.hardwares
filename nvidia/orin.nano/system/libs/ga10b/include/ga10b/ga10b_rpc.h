@@ -54,6 +54,7 @@
 #define GA10B_RPC_REQ_SHM_SIZE  (1u << 20)      /* per-client payload shm */
 #define GA10B_RPC_NAME_MAX      128             /* KUBIN_NAME_MAX */
 #define GA10B_RPC_MAX_PARAMS    32              /* KUBIN_MAX_PARAMS */
+#define GA10B_RPC_MAX_SSBO      8u              /* NV_MAX_SSBO */
 
 typedef struct {
     uint32_t uuid;                  /* client proc uuid (pid-reuse guard) */
