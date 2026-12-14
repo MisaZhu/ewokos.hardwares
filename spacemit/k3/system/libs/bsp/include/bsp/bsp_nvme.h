@@ -28,6 +28,9 @@ typedef struct {
 
 int32_t bsp_nvme_read_phys(uint64_t start_lba, void *buf, uint64_t buf_phys,
 		uint32_t count);
+
+int32_t bsp_nvme_write_phys(uint64_t start_lba, const void *buf,
+		uint64_t buf_phys, uint32_t count);
 int32_t bsp_nvme_read_sg(const bsp_nvme_sg_t *segs, uint32_t nseg);
 uint32_t bsp_nvme_caps(void);
 
