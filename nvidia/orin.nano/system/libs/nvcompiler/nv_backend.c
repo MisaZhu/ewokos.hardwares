@@ -32,7 +32,7 @@
 
 /* ---- compiler options for sm_87 ----------------------------------------- */
 static struct nir_shader_compiler_options s_options = {
-    .lower_fpow = true,
+    .lower_fpow = false,
     .lower_fdiv = false,
     .lower_fmod = true,
     .lower_fsqrt = true,
@@ -41,6 +41,7 @@ static struct nir_shader_compiler_options s_options = {
     .lower_extract_word = true,
     .lower_insert_word = true,
     .has_fused_comp_and_csel = true,
+    .has_tanh = true,
     .has_imul24 = true,
     .has_isub = true,
     /* Partial unrolling of a runtime-bound loop emits one nested guard-if per
@@ -634,6 +635,66 @@ static void emit_alu(nv_ctx* c, nir_alu_instr* alu) {
     case nir_op_frcp:  emit_mufu(c, dr, s_any(A), NV_MUFU_RCP); return;
     case nir_op_frsq:  emit_mufu(c, dr, s_any(A), NV_MUFU_RSQ); return;
     case nir_op_fsqrt: emit_mufu(c, dr, s_any(A), NV_MUFU_SQRT); return;
+    case nir_op_ftanh: {
+        /* CUDA 13.5 libdevice tanhf: exp2/rcp for |x| >= 0.6, otherwise
+         * its odd polynomial; saturate the exponential arm at 9.010913. */
+        nv_src x = s_reg(c, A), ax = x;
+        ax.abs = 1;
+        int a = tmp_reg(c), e = tmp_reg(c), q = tmp_reg(c), p = tmp_reg(c);
+        int pd = c->pred_depth;
+        nv_fadd(w, (uint8_t)a, ax, neg_rz(), 0, 0, NV_RND_NEAREST, ct_alu());
+        emit(c, w);
+        nv_fmul(w, (uint8_t)e, nv_gpr((uint8_t)a), nv_imm(0x4038aa3bu), 0, 0,
+                NV_RND_NEAREST, ct_alu());
+        emit(c, w);
+        emit_mufu(c, e, nv_gpr((uint8_t)e), NV_MUFU_EX2);
+        nv_fadd(w, (uint8_t)e, nv_gpr((uint8_t)e), nv_imm(0x3f800000u), 0, 0,
+                NV_RND_NEAREST, ct_alu());
+        emit(c, w);
+        emit_mufu(c, e, nv_gpr((uint8_t)e), NV_MUFU_RCP);
+        e_mov(c, q, nv_imm(0xc0000000u));
+        nv_ffma(w, (uint8_t)e, nv_gpr((uint8_t)e), nv_gpr((uint8_t)q),
+                nv_imm(0x3f800000u), 0, 0, NV_RND_NEAREST, ct_alu());
+        emit(c, w);
+        nv_fsetp(w, (uint8_t)pd, nv_gpr((uint8_t)a), nv_imm(0x41102cb4u),
+                 NV_FCMP_OGE, NV_SET_AND, nv_pt(), 0, ct_pred());
+        emit(c, w);
+        nv_sel(w, (uint8_t)e, nv_imm(0x3f800000u), nv_gpr((uint8_t)e),
+               nv_p((uint8_t)pd), ct_alu());
+        emit(c, w);
+
+        nv_fmul(w, (uint8_t)q, x, x, 0, 0, NV_RND_NEAREST, ct_alu());
+        emit(c, w);
+        e_mov(c, p, nv_imm(0xbd563caeu));
+        nv_ffma(w, (uint8_t)p, nv_gpr((uint8_t)q), nv_imm(0x3c80f082u),
+                nv_gpr((uint8_t)p), 0, 0, NV_RND_NEAREST, ct_alu());
+        emit(c, w);
+        nv_ffma(w, (uint8_t)p, nv_gpr((uint8_t)p), nv_gpr((uint8_t)q),
+                nv_imm(0x3e085941u), 0, 0, NV_RND_NEAREST, ct_alu());
+        emit(c, w);
+        nv_ffma(w, (uint8_t)p, nv_gpr((uint8_t)p), nv_gpr((uint8_t)q),
+                nv_imm(0xbeaaa9edu), 0, 0, NV_RND_NEAREST, ct_alu());
+        emit(c, w);
+        nv_ffma(w, (uint8_t)p, nv_gpr((uint8_t)p), nv_gpr((uint8_t)q),
+                nv_zero(), 0, 0, NV_RND_NEAREST, ct_alu());
+        emit(c, w);
+        nv_ffma(w, (uint8_t)p, nv_gpr((uint8_t)p), x, x,
+                0, 0, NV_RND_NEAREST, ct_alu());
+        emit(c, w);
+        nv_fsetp(w, (uint8_t)pd, nv_gpr((uint8_t)a), nv_imm(0x3f19999au),
+                 NV_FCMP_OGE, NV_SET_AND, nv_pt(), 0, ct_pred());
+        emit(c, w);
+        nv_sel(w, (uint8_t)e, nv_gpr((uint8_t)e), nv_gpr((uint8_t)p),
+               nv_p((uint8_t)pd), ct_alu());
+        emit(c, w);
+        nv_lop3(w, (uint8_t)q, x, nv_imm(0x80000000u), nv_zero(), 0xc0,
+                nv_pt(), ct_alu());
+        emit(c, w);
+        nv_lop3(w, d8, nv_gpr((uint8_t)e), nv_gpr((uint8_t)q), nv_zero(), 0xfc,
+                nv_pt(), ct);
+        emit(c, w);
+        return;
+    }
     case nir_op_fdiv: {
         /* Match nvcc's normal-path reciprocal and quotient refinement. */
         nv_src sa = s_any(A), sb = s_reg(c, B);
@@ -707,6 +768,9 @@ static void emit_alu(nv_ctx* c, nir_alu_instr* alu) {
      * destination and silently corrupts e.g. the Q4_K scale conversion. */
     case nir_op_f2i32:
         nv_f2i(w, d8, s_any(A), 1, 32, 32, NV_RND_ZERO, 0, ct_mio());
+        emit(c, w); return;
+    case nir_op_f2i32_rtne:
+        nv_f2i(w, d8, s_any(A), 1, 32, 32, NV_RND_NEAREST, 0, ct_mio());
         emit(c, w); return;
     case nir_op_f2u32:
         nv_f2i(w, d8, s_any(A), 0, 32, 32, NV_RND_ZERO, 0, ct_mio());
@@ -1130,6 +1194,19 @@ static void emit_intrinsic(nv_ctx* c, nir_intrinsic_instr* intr) {
             emit(c, w);
             c->ntmp = save;
         }
+        return;
+    }
+    case nir_intrinsic_ffma: {
+        nv_src a = s_reg(c, get_opnd(c, intr->src[0].ssa, 0));
+        nv_src b = s_any(get_opnd(c, intr->src[1].ssa, 0));
+        nv_src cc = s_any(get_opnd(c, intr->src[2].ssa, 0));
+        if (b.kind == NV_SRC_IMM && cc.kind == NV_SRC_IMM) {
+            int t = tmp_reg(c);
+            e_mov(c, t, b);
+            b = nv_gpr((uint8_t)t);
+        }
+        nv_ffma(w, (uint8_t)dr, a, b, cc, 0, 0, NV_RND_NEAREST, ct_alu());
+        emit(c, w);
         return;
     }
     case nir_intrinsic_expf: {
@@ -3072,6 +3149,124 @@ static void unroll_private_array_loops(nir_shader* nir) {
     }
 }
 
+static nir_def *f32bits(nir_builder *b, uint32_t u) {
+    union { uint32_t u; float f; } v = { .u = u };
+    return nir_imm_float(b, v.f);
+}
+
+static nir_def *cuda_trig(nir_builder *b, nir_def *x, bool cosine) {
+    /* CUDA 13.5 ordinary reduction; keep the old MUFU path above its threshold. */
+    nir_def *q = nir_f2i32_rtne(b, nir_fmul_imm(b, x, 0.63661974668502808f));
+    nir_def *j = nir_i2f32(b, q);
+    nir_def *r = nir_ffma(b, j, f32bits(b, 0xbfc90fdau), x);
+    r = nir_ffma(b, j, f32bits(b, 0xb3a22168u), r);
+    r = nir_ffma(b, j, f32bits(b, 0xa7c234c5u), r);
+    if (cosine)
+        q = nir_iadd_imm(b, q, 1);
+    nir_def *r2 = nir_fmul(b, r, r);
+    nir_def *odd = nir_ine(b, nir_iand_imm(b, q, 1), nir_imm_int(b, 0));
+    nir_def *base = nir_bcsel(b, odd, f32bits(b, 0x3f800000u), r);
+    nir_def *t = nir_fmul(b, r2, base);
+    nir_def *p = nir_ffma(b, f32bits(b, 0x37cbac00u), r2,
+                          f32bits(b, 0xbab607edu));
+    p = nir_bcsel(b, odd, p, f32bits(b, 0xb94d4153u));
+    nir_def *c = nir_bcsel(b, odd, f32bits(b, 0x3d2aaabbu),
+                           f32bits(b, 0x3c0885e4u));
+    p = nir_ffma(b, p, r2, c);
+    c = nir_bcsel(b, odd, f32bits(b, 0xbeffffffu),
+                  f32bits(b, 0xbe2aaaa8u));
+    p = nir_ffma(b, p, r2, c);
+    p = nir_ffma(b, p, t, base);
+    nir_def *neg = nir_ine(b, nir_iand_imm(b, q, 2), nir_imm_int(b, 0));
+    p = nir_bcsel(b, neg, nir_fneg(b, p), p);
+
+    nir_def *turns = nir_fmul_imm(b, x, 0.15915493667125702f);
+    nir_def *raw = cosine ? nir_fcos_normalized_2_pi(b, turns)
+                          : nir_fsin_normalized_2_pi(b, turns);
+    return nir_bcsel(b, nir_fge_imm(b, nir_fabs(b, x), 105615.0f), raw, p);
+}
+
+static nir_def *cuda_pow(nir_builder *b, nir_def *a, nir_def *y) {
+    /* CUDA 13.5 compensated log2/exp2 for normal positive bases. */
+    nir_def *aa = nir_fabs(b, a);
+    nir_def *bits = nir_mov(b, aa);
+    nir_def *e = nir_iand(b, nir_isub(b, bits, nir_imm_int(b, 0x3f3504f3)),
+                          nir_imm_int(b, 0xff800000));
+    nir_def *m = nir_mov(b, nir_isub(b, nir_mov(b, aa), e));
+    nir_def *ef = nir_fmul_imm(b, nir_i2f32(b, e), 1.1920928955078125e-7f);
+    nir_def *u = nir_fsub(b, m, f32bits(b, 0x3f800000u));
+    nir_def *v = nir_fadd(b, m, f32bits(b, 0x3f800000u));
+    nir_def *r = nir_frcp(b, v);
+    nir_def *z = nir_fmul(b, nir_fmul_imm(b, u, 2.0f), r);
+    nir_def *z2 = nir_fmul(b, z, z);
+    nir_def *h = nir_fmul_imm(b, nir_fsub(b, u, z), 2.0f);
+    h = nir_ffma(b, nir_fneg(b, z), u, h);
+    h = nir_fmul(b, r, h);
+    nir_def *p = nir_ffma(b, f32bits(b, 0x3a2c32e4u), z2,
+                          f32bits(b, 0x3b52e7dbu));
+    p = nir_ffma(b, p, z2, f32bits(b, 0x3c93bb73u));
+    p = nir_ffma(b, p, z2, f32bits(b, 0x3df6384fu));
+    p = nir_fmul(b, p, z2);
+    nir_def *hi = nir_ffma(b, z, f32bits(b, 0x3fb8aa3bu), ef);
+    nir_def *lo = nir_ffma(b, z, f32bits(b, 0x3fb8aa3bu), nir_fsub(b, ef, hi));
+    lo = nir_ffma(b, h, f32bits(b, 0x3fb8aa3bu), lo);
+    lo = nir_ffma(b, z, f32bits(b, 0x32a55e34u), lo);
+    lo = nir_ffma(b, nir_fmul_imm(b, p, 3.0f), h, lo);
+    lo = nir_ffma(b, p, z, lo);
+    nir_def *sum = nir_fadd(b, hi, lo);
+    lo = nir_fsub(b, lo, nir_fsub(b, sum, hi));
+
+    nir_def *ph = nir_fmul(b, sum, y);
+    nir_def *err = nir_ffma(b, sum, y, nir_fneg(b, ph));
+    nir_def *plo = nir_ffma(b, lo, y, err);
+    nir_def *rounded = nir_fround_even(b, ph);
+    nir_def *f = nir_fadd(b, nir_fsub(b, ph, rounded), plo);
+    p = nir_ffma(b, f32bits(b, 0x391fcb8eu), f, f32bits(b, 0x3aaf85edu));
+    p = nir_ffma(b, p, f, f32bits(b, 0x3c1d9856u));
+    p = nir_ffma(b, p, f, f32bits(b, 0x3d6357bbu));
+    p = nir_ffma(b, p, f, f32bits(b, 0x3e75fdecu));
+    p = nir_ffma(b, p, f, f32bits(b, 0x3f317218u));
+    p = nir_ffma(b, p, f, f32bits(b, 0x3f800000u));
+    nir_def *ei = nir_f2i32(b, rounded);
+    nir_def *off = nir_bcsel(b, nir_flt(b, f32bits(b, 0), rounded),
+                             nir_imm_int(b, 0), nir_imm_int(b, 0x83000000));
+    nir_def *s1 = nir_mov(b, nir_iadd(b, nir_imm_int(b, 0x7f000000), off));
+    nir_def *s2 = nir_mov(b, nir_isub(b, nir_ishl_imm(b, ei, 23), off));
+    p = nir_fmul(b, nir_fmul(b, p, s1), s2);
+    nir_def *overflow = nir_flt(b, f32bits(b, 0x43180000u), nir_fabs(b, ph));
+    p = nir_bcsel(b, overflow,
+                  nir_bcsel(b, nir_flt_imm(b, ph, 0.0f),
+                            f32bits(b, 0), f32bits(b, 0x7f800000u)), p);
+
+    nir_def *raw = nir_fexp2(b, nir_fmul(b, nir_flog2(b, aa), y));
+    nir_def *normal = nir_fge_imm(b, a, 1.1754943508222875e-38f);
+    return nir_bcsel(b, normal, p, raw);
+}
+
+static void lower_cuda_math(nir_shader *nir) {
+    nir_foreach_function_impl(impl, nir) {
+        nir_builder b = nir_builder_create(impl);
+        nir_foreach_block(block, impl) {
+            nir_foreach_instr_safe(instr, block) {
+                if (instr->type != nir_instr_type_alu)
+                    continue;
+                nir_alu_instr *alu = nir_instr_as_alu(instr);
+                if (!alu || (alu->op != nir_op_fsin && alu->op != nir_op_fcos &&
+                             alu->op != nir_op_fpow))
+                    continue;
+                b.cursor = nir_before_instr(instr);
+                nir_def *a = alu->src[0].src.ssa;
+                nir_def *d;
+                if (alu->op == nir_op_fpow)
+                    d = cuda_pow(&b, a, alu->src[1].src.ssa);
+                else
+                    d = cuda_trig(&b, a, alu->op == nir_op_fcos);
+                nir_def_replace(&alu->def, d);
+            }
+        }
+    }
+}
+
 static bool lower(nir_shader* nir) {
     /* shared variables: assign byte offsets (info.shared_size) and turn
      * derefs into load_shared/store_shared; private locals become SSA where
@@ -3090,6 +3285,7 @@ static bool lower(nir_shader* nir) {
     nir_lower_vars_to_ssa(nir);
     nir_lower_system_values(nir);
     nir_lower_compute_system_values(nir, NULL);
+    lower_cuda_math(nir);
     lower_half_unpack(nir);
     nir_lower_alu_to_scalar(nir, NULL, NULL);
     nir_lower_load_const_to_scalar(nir);
