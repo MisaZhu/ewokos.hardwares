@@ -428,6 +428,17 @@ static int i2c_xfer(int bus, uint8_t addr, const uint8_t *wbuf, int wlen,
     return 0;
 
 abort:
+    {
+        /* bounded visibility: first abort per bus, then every 256th.
+         * Read the abort source BEFORE recover() clears it. */
+        static uint32_t abrt_n[RP1_I2C_NUM];
+        uint32_t src = get32(base + IC_TX_ABRT_SOURCE);
+        uint32_t st = get32(base + IC_STATUS);
+        if (abrt_n[bus] == 0 || (abrt_n[bus] % 256) == 0)
+            slog("i2c-rp1: bus=%d addr=0x%02x abort src=0x%08x status=0x%08x n=%u\n",
+                    bus, addr, src, st, abrt_n[bus] + 1);
+        abrt_n[bus]++;
+    }
     i2c_recover(base);
     return -1;
 }

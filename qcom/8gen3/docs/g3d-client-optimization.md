@@ -77,7 +77,7 @@ Orin 上 teapot（每帧 19200 顶点，约 5.8 万次读）：
 
 | 项 | 位置 | Orin 上的数字 | 8gen3 |
 |---|---|---|---|
-| demo 主循环每帧 `usleep(1000)` | `projects/cube/cube.cpp`、`opengl/apps/teapot`、`opengl/apps/3ddemo` 的主循环回调 | 按 1024 Hz tick 推算每帧睡 1–2 ms（未直接测） | `kernel.conf` 同为 `timer_freq = 1024`，推算相同（未测） |
+| demo 主循环每帧 `usleep(1000)` | `projects/cube/cube.cpp`、`3dapps/opengl/teapot`、`3dapps/opengl/3ddemo` 的主循环回调 | 按 1024 Hz tick 推算每帧睡 1–2 ms（未直接测） | `kernel.conf` 同为 `timer_freq = 1024`，推算相同（未测） |
 | 进程只在创建时选核，不迁移 | `kernel/kernel/src/proc.c` 的 `core_fetch()` 按任务数选核；IPC worker 固定在客户端所在核 | 三个 GL 应用同开时出现过 3 个核只剩约 30% 空闲、另 3 个核 96–99% 空闲（已测） | 8 核，同一份内核代码；是否出现取决于启动时的落核（未测） |
 | swap 时把后备缓冲拷进窗口画布 | `opengl/libs/gles/src/egl/egl_api.c` 的 `egl_on_repaint()` | 每帧约 1.2 ms，CPU 读 uncached 的 640x480 帧（已测） | 源图带了 `shm_id`，`/dev/g2d` 在位时 `graph_blt` 会走 g2d 拷贝，可能已经是 GPU 在拷。看 `EGL_PROFILE` 的 `blit=`（未测） |
 | 引擎逐顶点整理 | `pgl_engine.c` 的 `gpu_tessellate*` | teapot 每帧约 0.9 ms（已测） | 同一份代码（未测） |

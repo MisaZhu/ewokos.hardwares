@@ -14,5 +14,6 @@ int bsp_init_has_bootfs(void);
 uint32_t bsp_init_boot_source(void);
 const char* bsp_init_driver_dir(void);
 int bsp_init_early_pcie_owner(void);
+const char* bsp_init_serial_driver(void);
 
 #endif

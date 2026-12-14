@@ -408,12 +408,21 @@ static int drv_launch_compute(ga10b_module_t* mm, int kid,
     (void)mm; (void)kid; (void)grid; (void)block;
     g_launchc.called++;
     g_launchc.launches_before = g_launch.called;
+    /* clamp the recording copies to the arrays above: a malformed count the
+     * daemon lets through must fail a launch-count EXPECT, not smash the
+     * harness and mask the regression it was meant to expose */
+    uint32_t nu = unif_dwords > 64u ? 64u : unif_dwords;
+    uint32_t ns = nssbo > 8u ? 8u : nssbo;
+    uint32_t nt = tex_dwords > 64u ? 64u : tex_dwords;
     g_launchc.nunif = unif_dwords;
-    memcpy(g_launchc.unif, unif, unif_dwords * 4);
+    if (nu != 0)
+        memcpy(g_launchc.unif, unif, nu * 4);
     g_launchc.nssbo = nssbo;
-    memcpy(g_launchc.ssbo, ssbo, nssbo * 8);
+    if (ns != 0)
+        memcpy(g_launchc.ssbo, ssbo, ns * 8);
     g_launchc.ntex = tex_dwords;
-    memcpy(g_launchc.tex, tex, tex_dwords * 4);
+    if (nt != 0)
+        memcpy(g_launchc.tex, tex, nt * 4);
     return 0;
 }
 /* g_launch.called as seen by the last copy / sync / unmap / map_at: proves
@@ -1264,6 +1273,71 @@ static void test_second_client_isolation(void) {
                        NULL, 0) == 0);
     EXPECT(g_launchc.called == launches_before + 1);
 
+    /* hardening: NULL VA, nssbo cap, 32-bit wrap, odd-dword SSBO alignment */
+    ssbo[0] = 0ULL;
+    EXPECT(daemon_call((int)getpid(), GA10B_RPC_LAUNCH_COMPUTE, &lc, sizeof(lc),
+                       NULL, 0) == GA10B_RPC_E_INVAL);
+    /* nssbo cap: hand the daemon every VA the loop would read, so a missing
+     * cap reaches the driver stub instead of tripping on an unowned garbage
+     * VA further out -- the launch count is what proves the cap exists */
+    lc.nssbo = GA10B_RPC_MAX_SSBO + 1u;
+    for (uint32_t i = 0; i < lc.nssbo; i++)
+        ssbo[i] = r.slot_base;
+    int cap_launches = g_launchc.called;
+    EXPECT(daemon_call((int)getpid(), GA10B_RPC_LAUNCH_COMPUTE, &lc, sizeof(lc),
+                       NULL, 0) == GA10B_RPC_E_INVAL);
+    EXPECT(g_launchc.called == cap_launches);
+    /* 32-bit wrap: unif_dwords * 4u wraps to 8, so a uint32 payload sum (16)
+     * fits the shm while the real span is over 4GB.  The SSBO VA at shm+8 is
+     * owned, so a daemon trusting the wrapped sum launches instead of
+     * refusing -- caught here without needing a sanitizer. */
+    lc.unif_dwords = 0x40000002u;
+    lc.nssbo = 1u;
+    lc.texdesc_dwords = 0u;
+    lc.off = 0;
+    uint64_t wrapped_va = r.slot_base;
+    memcpy((uint8_t*)r.req_va + 8, &wrapped_va, sizeof(wrapped_va));
+    int wrap_launches = g_launchc.called;
+    EXPECT(daemon_call((int)getpid(), GA10B_RPC_LAUNCH_COMPUTE, &lc, sizeof(lc),
+                       NULL, 0) == GA10B_RPC_E_INVAL);
+    EXPECT(g_launchc.called == wrap_launches);
+    /* all three counts wrapping to 0 with off == req_size: the uint32 sum is
+     * 0, so the old bound passed and ssbo[0] was read one past the shm end.
+     * Refused either way on a plain build; ASan reports the old read. */
+    lc.unif_dwords = 0x40000000u;
+    lc.nssbo = 0x20000000u;
+    lc.texdesc_dwords = 0x40000000u;
+    lc.off = r.req_size;
+    EXPECT(daemon_call((int)getpid(), GA10B_RPC_LAUNCH_COMPUTE, &lc, sizeof(lc),
+                       NULL, 0) == GA10B_RPC_E_INVAL);
+    lc.off = 0;
+    lc.unif_dwords = 1u;
+    lc.nssbo = 1u;
+    lc.texdesc_dwords = 0u;
+    uint32_t uval = 0x12345678u;
+    uint64_t own_va = r.slot_base;
+    memcpy((uint8_t*)r.req_va, &uval, sizeof(uval));
+    memcpy((uint8_t*)r.req_va + 4, &own_va, sizeof(own_va));
+    EXPECT(daemon_call((int)getpid(), GA10B_RPC_LAUNCH_COMPUTE, &lc, sizeof(lc),
+                       NULL, 0) == 0);
+    EXPECT(g_launchc.called == launches_before + 2);
+    EXPECT(g_launchc.ssbo[0] == own_va);
+
+    /* hardening: do_alloc size==0, wrap-to-zero, and unaligned phy */
+    ga10b_rpc_alloc_t bad_al = { .phy = 0x300000, .size = 0 };
+    EXPECT(daemon_call((int)pid2, GA10B_RPC_ALLOC, &bad_al, sizeof(bad_al),
+                       &ar, sizeof(ar)) == GA10B_RPC_E_INVAL);
+    bad_al.size = 0xfffff800u;
+    EXPECT(daemon_call((int)pid2, GA10B_RPC_ALLOC, &bad_al, sizeof(bad_al),
+                       &ar, sizeof(ar)) == GA10B_RPC_E_INVAL);
+    bad_al.size = 4096;
+    bad_al.phy = 0x300001;
+    EXPECT(daemon_call((int)pid2, GA10B_RPC_ALLOC, &bad_al, sizeof(bad_al),
+                       &ar, sizeof(ar)) == GA10B_RPC_E_INVAL);
+    void* bad_va = NULL;
+    uint64_t bad_gpu = 0;
+    EXPECT(ga10b_dev_alloc(0xfffff800u, &bad_va, &bad_gpu) != 0);
+
     ga10b_rpc_free_t f = { .gpu_va = ar.gpu_va, .size = 4096 };
     EXPECT(daemon_call((int)getpid(), GA10B_RPC_FREE, &f, sizeof(f), NULL, 0)
            == GA10B_RPC_E_INVAL);
@@ -1274,6 +1348,11 @@ static void test_second_client_isolation(void) {
     memset(&kf, 0, sizeof(kf));
     kf.handle = 999; strcpy(kf.name, "vecadd");
     EXPECT(daemon_call((int)pid2, GA10B_RPC_KERNEL_FIND, &kf, sizeof(kf),
+                       NULL, 0) == GA10B_RPC_E_INVAL);
+    /* non-NUL-terminated kernel name must be rejected */
+    memset(kf.name, 'a', sizeof(kf.name));
+    kf.handle = g_mod->handle;
+    EXPECT(daemon_call((int)getpid(), GA10B_RPC_KERNEL_FIND, &kf, sizeof(kf),
                        NULL, 0) == GA10B_RPC_E_INVAL);
     /* tidy client 2 */
     EXPECT(daemon_call((int)pid2, GA10B_RPC_CLOSE, NULL, 0, NULL, 0) == 0);

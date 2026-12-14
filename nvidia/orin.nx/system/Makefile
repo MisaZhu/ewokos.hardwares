@@ -39,12 +39,12 @@ basic: usb
 	@$(MAKE) final
 
 # Platform headers consumed by user-space: the shared boot hand-off layout
-# (qcom8gen3_platform.h, reused verbatim) and machine_conf.h, which points init's
-# rescue console at /drivers/orin.nano/.
+# (qcom8gen3_platform.h, reused verbatim).  init's per-machine boot answers
+# come from libbsp's bsp_init contract, not from machine_conf.h (which stays
+# kernel-only).
 platform_headers:
 	@mkdir -p $(BUILD_DIR)/include
 	@cp -p ../include/qcom8gen3_platform.h $(BUILD_DIR)/include/
-	@cp -p ../include/machine_conf.h $(BUILD_DIR)/include/
 	@cp -p ../include/orin_net.h $(BUILD_DIR)/include/
 
 basic_sys: kernel_heads ewok_heads platform_headers

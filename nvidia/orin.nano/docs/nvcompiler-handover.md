@@ -193,7 +193,7 @@ GPR 写后读 4 拍 (读者是 FSETP/MOV/LDG/STG 为 5, I2F 为 6); 谓词→gua
 ### 5.1 构建
 - GL 栈: `make -C projects/opengl/libs/gles HW=orin.nano PGL_G3D=yes PGL_G3D_FRONTEND=yes PGL_G3D_COMPILER_DIR=<nvcompiler绝对路径>`
   → `libGLESv2.a` (含前端 + 本后端 + portablegl)。
-- ocean: `make -C projects/opengl/apps/ocean HW=orin.nano PGL_G3D=yes`。**改编译器后须 `rm aarch64/ocean.orin.nano.o` 强制 relink**
+- ocean: `make -C projects/3dapps/opengl/ocean HW=orin.nano PGL_G3D=yes`。**改编译器后须 `rm aarch64/ocean.orin.nano.o` 强制 relink**
   (Makefile 不跟踪 libGLESv2.a mtime)。ocean `GPU_HWS` 已加 `orin.nano`。
 - 驱动: `make -C system/libs/ga10b` (libga10b.a); `make -C system/libs/bsp`; g2dd 经 `make -C system gui` (或 `make x`) relink。
   **默认 `make all` 只 basic+usb, 不含 g2dd; 桌面要 `make x`。**

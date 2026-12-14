@@ -1,5 +1,6 @@
 *.o
 *.d
+.hw-current
 *.swp
 *_data.c
 .DS_*

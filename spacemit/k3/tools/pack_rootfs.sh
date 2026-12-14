@@ -2,8 +2,8 @@
 set -eu
 
 machine_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-rootfs="$machine_dir/../../system/build_riscv/k3/rootfs"
-image="$machine_dir/../../system/build_riscv/k3/rootfs.ext3"
+rootfs="$machine_dir/../../../system/build_riscv/k3/rootfs"
+image="$machine_dir/../../../system/build_riscv/k3/rootfs.ext3"
 mke2fs=${MKE2FS:-/opt/homebrew/opt/e2fsprogs/sbin/mke2fs}
 e2fsck=${E2FSCK:-/opt/homebrew/opt/e2fsprogs/sbin/e2fsck}
 size=${ROOTFS_SIZE:-64M}

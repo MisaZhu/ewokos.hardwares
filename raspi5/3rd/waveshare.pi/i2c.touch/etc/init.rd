@@ -12,7 +12,7 @@
 
 @/bin/ipcserv /drivers/timerd          
 
-@/bin/ipcserv /drivers/waveshare/gt911_touchd  /dev/touch0
+@/bin/ipcserv /drivers/waveshare/gt911_touchd -t 0 /dev/touch0
 
 @/bin/ipcserv /drivers/piped           /dev/pipe0
 @/bin/ipcserv /drivers/ramfsd          /tmp

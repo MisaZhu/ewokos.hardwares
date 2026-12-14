@@ -995,7 +995,7 @@ static int push_scope(nv_ctx* c) {
     uint32_t w[4];
     nv_bclear(w, (uint8_t)bar, ct_sync(1));
     emit(c, w);
-    nv_asm_bssy(c->out, (uint8_t)d, c->scope[d].resume, nv_pt(), ct_sync(1));
+    nv_asm_bssy(c->out, (uint8_t)bar, c->scope[d].resume, nv_pt(), ct_sync(1));
     return d;
 }
 
