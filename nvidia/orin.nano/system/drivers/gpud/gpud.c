@@ -255,7 +255,7 @@ static int _pipeline = 1;
  * synchronous launches use CPU wait time; queued launches use adjacent GPU
  * release timestamps.  A queued delta includes the preceding WFI/dispatch
  * gap as well as the named kernel, not pure shader execution time. */
-#define GPUD_PROF_MAX 48u
+#define GPUD_PROF_MAX 96u
 #define GPUD_PROF_HIST 12u
 typedef struct {
     char name[GA10B_RPC_NAME_MAX];
@@ -408,6 +408,10 @@ static int do_launch(gpud_sess_t* s, const ga10b_rpc_launch_t* req, int queue,
             if (queued_prof != NULL)
                 *queued_prof = e;
         }
+    } else if (rc == 0 && queue && queued_prof != NULL) {
+        /* name-only entry: lets batch_drain report which launch stalled
+         * without the timing methods that stall the console */
+        *queued_prof = prof_add(ga10b_devd_kernel_name(m, req->kid), 0, 0);
     }
     return rc < 0 ? GA10B_RPC_E_FAILED : rc;
 }
@@ -452,6 +456,12 @@ static int batch_drain(ga10b_rpc_batch_rep_t* rep, const uint32_t* next,
     if (retired != 0)
         rep->next = next[retired - 1u];
     if (rc != 0 || retired != n) {
+        /* the QMD klog is a qn%64 sample and last_kernel names the last QMD
+         * *built*, so neither identifies the launch that failed to retire */
+        if (retired < n)
+            klog("ga10b: stall %u/%u kern=%s\n", retired, n,
+                 (qprof != NULL && qprof[retired] != NULL)
+                     ? qprof[retired]->name : "?");
         rep->status = GA10B_RPC_E_FAILED;
         return -1;
     }

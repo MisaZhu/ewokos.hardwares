@@ -23,7 +23,7 @@ INC := -I$(FE)/include -I$(FE)/mesa/include -I$(FE)/mesa/src \
  -I$(ROOT)/system/basic/libc/libewoksys/ewoksys/include
 FLAGS := $(INC) -include $(HERE)/host_config.h -O2 -g -DNDEBUG -D_GNU_SOURCE -w -MMD -MP
 
-.PHONY: all compiler ocean emu tex control-flow clean
+.PHONY: all compiler ocean emu tex control-flow imma clean
 all: ocean
 
 compiler:
@@ -81,6 +81,14 @@ control-flow: compiler
 	 $(OUT)/libbackend.a $(OUT)/libfrontend.a $(OUT)/libbackend.a \
 	 -pthread -lm -o $(OUT)/test_control_flow
 	cd $(OUT) && ./test_control_flow
+
+# IMMA encoder conformance: nv_imma must reproduce every IMMA word in nvcc's
+# q4k_gemv bit-for-bit (references captured from the oracle cubin).
+imma:
+	@mkdir -p $(OUT)
+	$(HOST_CC) $(FLAGS) -std=gnu11 -I$(BE) $(HERE)/test_imma.c $(BE)/nv_sass.c \
+	 -o $(OUT)/test_imma
+	$(OUT)/test_imma
 
 # Software texture-sampling semantics: emu vs an independent C sampler.
 tex: compiler

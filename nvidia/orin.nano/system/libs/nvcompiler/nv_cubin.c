@@ -29,6 +29,7 @@
 #define EIATTR_CBANK_PARAM_SIZE   0x19
 #define EIATTR_EXIT_INSTR_OFFSETS 0x1c
 #define EIATTR_REGCOUNT           0x2f
+#define EIATTR_SW_WAR             0x36
 
 typedef struct {
     uint8_t* p;
@@ -132,6 +133,9 @@ static int kernel_info(arena* kinfo, const struct nv_cubin_kernel* k) {
     const struct nv_kernel_meta* meta = &k->meta;
     if (meta->param_bytes > 0) {
         uint32_t pc[2] = { 0, ((uint32_t)meta->param_bytes << 16) | meta->param_base };
+        /* nvcc marks every IMMA-bearing kernel with SW_WAR=2; without it the
+         * GA10B tensor op reads back its accumulator unchanged (measured). */
+        { uint32_t war = 2; attr_u32v(kinfo, EIATTR_SW_WAR, &war, 1); }
         attr_u32v(kinfo, EIATTR_PARAM_CBANK, pc, 2);
         attr_u16(kinfo, EIATTR_CBANK_PARAM_SIZE, (uint16_t)meta->param_bytes);
         if (k->nparams > 0) {

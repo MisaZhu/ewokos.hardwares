@@ -148,6 +148,19 @@ lower_uniform_to_ubo0(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    return true;
 }
 
+static bool
+lower_expf(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   (void)data;
+   if (intr->intrinsic != nir_intrinsic_expf)
+      return false;
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *e = nir_fexp2(b, nir_fmul_imm(b, intr->src[0].ssa,
+                                          1.4426950408889634));
+   nir_def_replace(&intr->def, e);
+   return true;
+}
+
 /* ---------------------------------------------------------------------------
  * Variant snapshot
  * ------------------------------------------------------------------------- */
@@ -407,6 +420,8 @@ adreno_be_compile_compute(nir_shader *cs_in, struct adreno_be_result *res,
    (void)nir_lower_explicit_io(nir, nir_var_mem_shared,
                                nir_address_format_32bit_offset);
 
+   (void)nir_shader_intrinsics_pass(nir, lower_expf,
+                                    nir_metadata_control_flow, NULL);
    (void)nir_shader_intrinsics_pass(nir, lower_uniform_to_ubo0,
                                     nir_metadata_control_flow, NULL);
    /* UBO 0 is the (GL-style) default uniform block: ir3_nir_lower_ubo_loads

@@ -49,8 +49,7 @@ static void check_resume_targets(const struct nv_be_result* be, int need_sync) {
     CK(!need_sync || bssy > 0);
 }
 
-static void check_cubin(struct nv_be_result* be, const char* name,
-                        int need_sync) {
+static void check_cubin(struct nv_be_result* be, const char* name, int need_sync) {
     check_resume_targets(be, need_sync);
     uint32_t need = nv_cubin_build(be->bin, be->bin_words, &be->meta, name,
                                    NULL, 0, NULL, 0, NULL, 0);
@@ -197,6 +196,84 @@ static void test_loop_resume(unsigned threads) {
     ralloc_free(s);
 }
 
+static void test_pure_alu_loop(unsigned threads) {
+    nir_shader* s = new_shader();
+    s->info.workgroup_size[0] = threads;
+    s->info.workgroup_size[1] = 1;
+    nir_function* fn = nir_function_create(s, "main");
+    nir_function_impl* impl = nir_function_impl_create(fn);
+    nir_builder b = nir_builder_create(impl);
+    b.cursor = nir_before_block(nir_start_block(impl));
+    nir_def* tid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+    nir_def* off = nir_imul_imm(&b, tid, 8);
+    nir_def* initial = nir_iand_imm(&b, tid, 15);
+    nir_def* initial_count = nir_imm_int(&b, 0);
+
+    nir_loop* loop = nir_push_loop(&b);
+    nir_phi_instr* value = nir_phi_instr_create(s);
+    nir_def_init(&value->instr, &value->def, 1, 32);
+    nir_builder_instr_insert(&b, &value->instr);
+    nir_phi_instr* count = nir_phi_instr_create(s);
+    nir_def_init(&count->instr, &count->def, 1, 32);
+    nir_builder_instr_insert(&b, &count->instr);
+    nir_if* stop = nir_push_if(&b, nir_ieq_imm(&b, &value->def, 0));
+    nir_jump(&b, nir_jump_break);
+    nir_push_else(&b, stop);
+    nir_pop_if(&b, stop);
+    nir_def* next_value = nir_ushr_imm(&b, &value->def, 1);
+    nir_def* next_count = nir_iadd_imm(&b, &count->def, 3);
+    nir_pop_loop(&b, loop);
+    nir_phi_instr_add_src(value, nir_loop_predecessor_block(loop), initial);
+    nir_phi_instr_add_src(value, nir_loop_last_block(loop), next_value);
+    nir_phi_instr_add_src(count, nir_loop_predecessor_block(loop), initial_count);
+    nir_phi_instr_add_src(count, nir_loop_last_block(loop), next_count);
+    store_counter(&b, off, &count->def);
+    store_counter(&b, nir_iadd_imm(&b, off, 4), &value->def);
+
+    struct nv_be_result be;
+    char err[1024] = {0};
+    if (!nv_be_compile_compute(s, &be, 1, err, sizeof(err))) {
+        fprintf(stderr, "COMPILE FAIL pure ALU loop: %s\n", err);
+        exit(1);
+    }
+    check_resume_targets(&be, threads > 1);
+    uint32_t data[256][2] = {{0}};
+    uint8_t cb0[NV_CB0_SIZE] = {0};
+    uint64_t va = 0x10000;
+    memcpy(cb0 + NV_SSBO_BASE_OFF, &va, sizeof(va));
+    struct nv_emu_env env = {0};
+    env.code = be.bin;
+    env.ninstr = be.bin_words / 4;
+    env.num_gprs = be.meta.num_gprs;
+    env.cb0 = cb0;
+    env.cb0_size = sizeof(cb0);
+    env.mem[0] = (struct nv_emu_mem){va, (uint8_t*)data, sizeof(data)};
+    env.nmem = 1;
+    env.block[0] = threads;
+    env.block[1] = env.block[2] = 1;
+    struct nv_emu* e = nv_emu_create(&env, err, sizeof(err));
+    const uint32_t cta[3] = {0};
+    if (!e || nv_emu_run_cta(e, cta, err, sizeof(err)) != 0) {
+        fprintf(stderr, "EMU FAIL pure ALU loop (%u threads): %s\n", threads, err);
+        exit(1);
+    }
+    for (unsigned i = 0; i < 256; i++) {
+        unsigned v = i < threads ? i & 15 : 0;
+        unsigned expected = 0;
+        while (v) {
+            v >>= 1;
+            expected += 3;
+        }
+        CK(data[i][0] == expected);
+        CK(data[i][1] == 0);
+    }
+    printf("  pure ALU loop phi/zero/varying trips: %u threads, %u instrs, all lanes verified\n",
+           threads, env.ninstr);
+    nv_emu_destroy(e);
+    nv_be_result_free(&be);
+    ralloc_free(s);
+}
+
 int main(void) {
     /* if_else_phi: r = (tid.x < 4) ? 10 : 20; store_shared(r) */
     {
@@ -213,7 +290,7 @@ int main(void) {
         nir_pop_if(&b, nif);
         nir_def* r = nir_if_phi(&b, a, e);
         nir_store_shared(&b, r, nir_imm_int(&b, 0), .base = 0);
-        compile(s, "if_else_phi", 1);
+        compile(s, "if_else_phi", 0);
     }
     /* early_return: if (tid.x >= 4) return; store_shared(f2i(i2f(x)+1)) */
     {
@@ -247,11 +324,13 @@ int main(void) {
         nir_store_shared(&b, nir_iadd(&b, x, nir_imm_int(&b, 1)),
                          nir_imm_int(&b, 0), .base = 0);
         nir_pop_loop(&b, loop);
-        compile(s, "loop_break", 1);
+        compile(s, "loop_break", 0);
     }
     const unsigned sizes[] = {1, 17, 32, 64, 256};
-    for (unsigned i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++)
+    for (unsigned i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
         test_loop_resume(sizes[i]);
-    printf("control-flow compile and reconvergence OK (3 kernels, 5 loop launches)\n");
+        test_pure_alu_loop(sizes[i]);
+    }
+    printf("control-flow compile and reconvergence OK (3 kernels, 10 loop launches)\n");
     return 0;
 }

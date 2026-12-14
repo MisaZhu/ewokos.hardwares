@@ -175,6 +175,8 @@ void nv_lop3(uint32_t out[4], uint8_t dst, nv_src a, nv_src b, nv_src cc,
              uint8_t lut, nv_pred pdst, nv_ctrl c);
 /* dst_high selects the upper half of the (hi:lo) funnel result: NIR 32-bit
  * right shifts are SHF.R with lo=RZ, hi=x, dst_high=1 (NAK builder shr). */
+void nv_prmt(uint32_t out[4], uint8_t dst, nv_src a, nv_src b, nv_src sel,
+             nv_ctrl c);
 void nv_shf(uint32_t out[4], uint8_t dst, nv_src lo, nv_src hi, nv_src shift,
             int right, int wrap, int is_64, int is_signed, int dst_high,
             nv_ctrl c);
@@ -231,6 +233,22 @@ void nv_ldc(uint32_t out[4], uint8_t dst, nv_src offset, uint8_t cbuf,
 void nv_uldc(uint32_t out[4], uint8_t udst, uint8_t cbuf, uint32_t cb_off,
              enum nvmt mt, int dst64, nv_ctrl c);
 
+/* warp-level integer tensor-core MMA (IMMA).  rd/ra/rc are 4-register windows
+ * (128b/lane) and rb a 2-register window (64b/lane) for the 16864 sub-byte
+ * shape; ra must be 4-aligned and rb 2-aligned, rc = NV_RZ means D = A*B with
+ * no C add.  Coupled instruction: nvcc emits it with no scoreboard (wr=rd=7)
+ * and covers the result with delay.  Bitfields transcribed from
+ * ref/sass-spec/sm_87_instructions.txt and verified bit-exact against nvcc's
+ * q4k_gemv output by tests/host/test_imma.c. */
+enum nv_imma_size {
+    NV_IMMA_8816 = 0, NV_IMMA_8832 = 2, NV_IMMA_16816 = 4,
+    NV_IMMA_16832 = 5, NV_IMMA_16864 = 6
+};
+enum nv_imma_fmt { NV_IMMA_U8 = 0, NV_IMMA_S8 = 1, NV_IMMA_U4 = 4, NV_IMMA_S4 = 5 };
+void nv_imma(uint32_t out[4], uint8_t rd, uint8_t ra, uint8_t rb, uint8_t rc,
+             enum nv_imma_size size, enum nv_imma_fmt fmt_a,
+             enum nv_imma_fmt fmt_b, int row_a, int col_b, int sat, nv_ctrl c);
+
 /* control flow */
 void nv_bra(uint32_t out[4], int32_t rel_dwords, nv_pred cond, nv_ctrl c);
 void nv_exit(uint32_t out[4], nv_ctrl c);
@@ -241,6 +259,8 @@ void nv_bmov(uint32_t out[4], uint8_t bar, nv_src src, int to_bar, int clear,
              nv_ctrl c);
 /* BMOV.32.CLEAR RZ, Bn: zero a branch-sync barrier (NAK OpBClear) */
 void nv_bclear(uint32_t out[4], uint8_t bar, nv_ctrl c);
+void nv_bmov_imm(uint32_t out[4], uint8_t bar, uint32_t imm, nv_ctrl c);
+void nv_bmov_clear(uint32_t out[4], uint8_t dst, uint8_t src, nv_ctrl c);
 void nv_bsync(uint32_t out[4], uint8_t bar, nv_pred cond, nv_ctrl c);
 void nv_break(uint32_t out[4], uint8_t bar, int32_t rel_dwords, nv_pred cond,
               nv_ctrl c);
@@ -271,6 +291,8 @@ typedef struct {
     int label_at[NV_ASM_MAX_LABEL];   /* dword address of each label, -1 unset */
     unsigned nlabel;
     int overflow;                     /* a table filled up: finish() fails */
+    int bad_label;                    /* finish(): first unresolved label */
+    unsigned bad_instr;               /* finish(): instr holding that patch */
 } nv_asm;
 
 void nv_asm_init(nv_asm* a);
