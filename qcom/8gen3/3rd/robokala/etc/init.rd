@@ -48,6 +48,10 @@
 @/bin/splash -m "start sshd" -p 50
 @/bin/bgrun /sbin/sshd
 
+#@/bin/splash -m "start lighttpd" -p 55
+#@/bin/bgrun /sbin/lighttpd -D -f /etc/lighttpd.conf
+#@/bin/bgrun /sbin/webttyd
+
 #@/bin/ipcserv /drivers/8gen3/fand          /dev/fan
 
 @/bin/splash -m "start usb keyb" -p 60
