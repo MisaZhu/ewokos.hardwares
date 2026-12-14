@@ -69,9 +69,21 @@ void sys_info_init_arch(void) {
             k3_platform.enabled_harts = K3_HART_MAX;
         _sys_info.total_phy_mem_size = k3_platform.ram_size;
         _sys_info.mmio.phy_base = k3_platform.uart_paddr;
+#ifdef RISCV_FPU_RVV_CTX
+        /* HMP 16-core SMP: harts 0..7 (X100, VLEN=256) run general tasks;
+         * harts 8..15 (A100, VLEN=1024 + IME2 + Zvfh) join SMP reserved via
+         * core_ai_mask for explicit SYS_BIND_CORE AI worker threads. */
+        _sys_info.cores = k3_platform.enabled_harts;
+        if(_sys_info.cores > K3_X100_CORES) {
+            uint32_t all_mask = (_sys_info.cores >= 32) ? 0xffffffffU
+                                : ((1U << _sys_info.cores) - 1U);
+            _sys_info.core_ai_mask = all_mask & ~((1U << K3_X100_CORES) - 1U);
+        }
+#else
         /* 通用调度只跑 X100;A100(hart 8-15)是独立 AI 域,见 a100.c。 */
         _sys_info.cores = k3_platform.enabled_harts > K3_X100_CORES ?
                           K3_X100_CORES : k3_platform.enabled_harts;
+#endif
     } else {
         k3_platform.ram_base = K3_RAM_BASE;
         k3_platform.ram_size = K3_QEMU_RAM_SIZE;
