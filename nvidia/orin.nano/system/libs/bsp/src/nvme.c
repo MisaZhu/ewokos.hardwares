@@ -18,7 +18,6 @@
 #include <string.h>
 #include <unistd.h>
 #include <stdlib.h>
-#include <pthread.h>
 
 #include <ewoksys/mmio.h>
 #include <ewoksys/dma.h>
@@ -30,6 +29,8 @@
 
 int nvme_read_stream_ext(uint64_t lba, void* dst, uint64_t dst_phys,
 		uint64_t bytes, uint32_t chunk, uint32_t depth, bool copy_out);
+int nvme_write_stream(uint64_t lba, const void* src, uint64_t bytes,
+		uint32_t chunk, uint32_t depth);
 
 #include <bsp/bsp_pcie.h>
 #include <orin_net.h>
@@ -104,6 +105,7 @@ int nvme_read_stream_ext(uint64_t lba, void* dst, uint64_t dst_phys,
 #define NVME_FEAT_POWER_MGMT 0x02
 #define NVME_FEAT_NUM_QUEUES 0x07
 #define NVME_FEAT_APST       0x0c
+#define NVME_FEAT_HMB        0x0d
 
 typedef struct {
 	uint8_t  opcode;
@@ -139,12 +141,23 @@ typedef struct {
 /* Reads at least this large are pipelined; smaller ones keep the single
  * command path, where the extra submission work does not pay for itself. */
 #define NVME_STREAM_MIN_BYTES (1024u * 1024u)
-#define NVME_STREAM_DEPTH     4u
+/* BATCHES*depth commands are outstanding at once; an SQ of size N must keep
+ * one slot free (max N-1 in flight), or a stalled controller sees tail==head
+ * as an empty queue and never fetches the rest.  4*15=60 <= 63. */
+#define NVME_STREAM_DEPTH     15u
 /* Arena slots kept in flight.  Two leaves the drive idle for the copy-out of
  * the batch that was just reaped (measured: 2.5% below the raw rate); four
  * gives it a full batch of slack.  Each slot needs one PRP list page per
  * command, so depth is capped by NVME_PRP_SIZE. */
 #define NVME_STREAM_BATCHES   4u
+
+/* Write pipeline: same slot structure as reads, but a slot is filled by
+ * memcpy from the caller before its batch is submitted (the device reads
+ * the arena).  Four slots of depth*chunk keep the drive busy across the
+ * memcpy of the next batch. */
+#define NVME_WRITE_BATCHES    4u
+#define NVME_WRITE_DEPTH      4u
+#define NVME_WDATA_SIZE       (NVME_WRITE_BATCHES * NVME_WRITE_DEPTH * NVME_MAX_XFER)
 
 static struct {
 	bool     opened;
@@ -162,6 +175,10 @@ static struct {
 	bool     data_cached;
 	uint8_t* wdata;
 	uint64_t wdata_phys;
+
+	uint8_t* hmb;             /* host memory buffer for the drive's FTL */
+	uint64_t hmb_phys;
+	uint32_t hmb_pages;       /* size in CC.MPS (4K) pages, 0 = no HMB */
 
 	nvme_sqe_t* asq;
 	nvme_cqe_t* acq;
@@ -679,6 +696,99 @@ void nvme_power_report(char* buf, size_t n) {
 }
 
 /* ------------------------------------------------------------------ */
+/*  Host Memory Buffer                                                 */
+/* ------------------------------------------------------------------ */
+
+/* DRAM-less controllers (SM2508 on the GM9000) keep their FTL mapping table
+ * in host RAM when HMB is offered; without it every table miss hits NAND and
+ * sustained writes collapse into multi-second GC stalls.  Identify fields:
+ * HMPRE/HMMIN in 4K-page units, HMBDES = max descriptor entries. */
+#define NVME_ID_HMPRE   272
+#define NVME_ID_HMMIN   276
+#define NVME_ID_HMMIND  332
+#define NVME_ID_HMBDES  336
+#define NVME_HMB_CAP    (64u * 1024u * 1024u)
+/* Descriptor list lives in the ctrl region past the identify scratch. */
+#define NVME_HMB_DESC_OFF 0x5000u
+
+/* Set Features HMB: hand the descriptor list to the controller.  Called at
+ * open and again after every controller reset (CC.EN=0 drops the feature). */
+static int nvme_hmb_enable(void) {
+	if (_c.hmb_pages == 0)
+		return 0;
+	nvme_sqe_t sqe;
+	memset(&sqe, 0, sizeof(sqe));
+	sqe.opcode = NVME_ADMIN_SET_FEATURES;
+	sqe.cid = _c.cid++;
+	sqe.cdw10 = NVME_FEAT_HMB;
+	sqe.cdw11 = 1u;                     /* EHM: enable */
+	sqe.cdw12 = _c.hmb_pages;           /* HSIZE in memory pages */
+	uint64_t desc = _c.ctrl_phys + NVME_HMB_DESC_OFF;
+	sqe.cdw13 = (uint32_t)desc;         /* HMDLAL */
+	sqe.cdw14 = (uint32_t)(desc >> 32); /* HMDLAU */
+	sqe.cdw15 = 1u;                     /* HMDLEC: one descriptor */
+	return nvme_admin(&sqe);
+}
+
+static void nvme_hmb_init(const uint8_t* id) {
+	uint32_t hmpre = nvme_id_le32(id + NVME_ID_HMPRE);
+	uint32_t hmmin = nvme_id_le32(id + NVME_ID_HMMIN);
+	uint32_t hmmind = nvme_id_le32(id + NVME_ID_HMMIND);
+	uint16_t hmbdes = nvme_id_le16(id + NVME_ID_HMBDES);
+
+	klog("nvme: hmb hmpre=%u hmmin=%u hmmind=%u hmbdes=%u (4K pages)\n",
+			hmpre, hmmin, hmmind, hmbdes);
+	if (hmmin == 0 && hmpre == 0) {
+		klog("nvme: hmb not requested by controller\n");
+		return;
+	}
+	if (hmbdes == 0) {
+		klog("nvme: hmb requested but no descriptor entries\n");
+		return;
+	}
+	uint32_t pages = hmpre ? hmpre : hmmin;
+	if (pages > NVME_HMB_CAP / 4096u)
+		pages = NVME_HMB_CAP / 4096u;
+	if (pages < hmmin) {
+		klog("nvme: hmpre %u pages below hmmin %u, skipping hmb\n",
+				pages, hmmin);
+		return;
+	}
+	_c.hmb = (uint8_t*)dma_alloc(pages * 4096u);
+	if (_c.hmb == NULL) {
+		klog("nvme: hmb alloc %u pages failed\n", pages);
+		return;
+	}
+	_c.hmb_phys = dma_phy_addr((ewokos_addr_t)_c.hmb);
+	_c.hmb_pages = pages;
+	if ((_c.hmb_phys >> 32) != 0 || (_c.hmb_phys & 0xfffu) != 0) {
+		klog("nvme: hmb phys 0x%llx not 32-bit page aligned\n",
+				(unsigned long long)_c.hmb_phys);
+		_c.hmb_pages = 0;
+		return;
+	}
+
+	/* One descriptor covering the whole contiguous buffer. */
+	uint8_t* d = _c.ctrl + NVME_HMB_DESC_OFF;
+	memset(d, 0, 16);
+	uint64_t badd = _c.hmb_phys;
+	uint32_t bsize = pages;
+	for (int i = 0; i < 8; i++)
+		d[i] = (uint8_t)(badd >> (8 * i));
+	for (int i = 0; i < 4; i++)
+		d[8 + i] = (uint8_t)(bsize >> (8 * i));
+	nvme_dmb();
+
+	if (nvme_hmb_enable() != 0) {
+		klog("nvme: hmb enable failed (%u pages)\n", pages);
+		_c.hmb_pages = 0;
+		return;
+	}
+	klog("nvme: hmb enabled %u MiB (hmpre=%u hmmin=%u pages) at 0x%llx\n",
+			pages / 256u, hmpre, hmmin, (unsigned long long)_c.hmb_phys);
+}
+
+/* ------------------------------------------------------------------ */
 /*  Controller init                                                    */
 /* ------------------------------------------------------------------ */
 
@@ -843,9 +953,27 @@ static int nvme_reset(void) {
 		nvme_dmb();
 	}
 	if (nvme_wait_ready(false, 10000) != 0) {
-		klog("nvme: reset disable stuck CSTS=0x%08x\n",
-				nvme_rd32(NVME_REG_CSTS));
-		return -1;
+		uint32_t csts = nvme_rd32(NVME_REG_CSTS);
+		klog("nvme: reset disable stuck CSTS=0x%08x, trying NSSR\n", csts);
+		/* CFS (or a stuck RDY) ignores CC.EN=0.  NSSR is the only
+		 * in-band way back; verify the BAR survived it (the SN520 on
+		 * TW220 lost its MMIO window here, the GM9000 does not). */
+		uint64_t cap = nvme_rd64(NVME_REG_CAP);
+		if (!((cap >> 36) & 1u))
+			return -1;
+		nvme_wr32(0x20, 0x4e564d65u);
+		nvme_dmb();
+		usleep(100000);
+		uint64_t cap2 = nvme_rd64(NVME_REG_CAP);
+		if (cap2 == 0 || cap2 == ~0ull) {
+			klog("nvme: BAR lost after NSSR, board reset needed\n");
+			return -1;
+		}
+		if (nvme_wait_ready(false, 10000) != 0) {
+			klog("nvme: NSSR did not clear RDY CSTS=0x%08x\n",
+					nvme_rd32(NVME_REG_CSTS));
+			return -1;
+		}
 	}
 
 	memset(_c.asq, 0, 0x1000);
@@ -883,6 +1011,8 @@ static int nvme_reset(void) {
 		klog("nvme: reset io-queue rebuild failed\n");
 		return -1;
 	}
+	if (nvme_hmb_enable() != 0)
+		klog("nvme: reset hmb re-enable failed\n");
 	/* CC.EN=0 returned the disk to PS0; drop the sleep flag so the
 	 * next I/O does not stack a pointless wake admin command. */
 	_pm.asleep = false;
@@ -917,10 +1047,16 @@ static int nvme_dma_setup(void) {
 	_c.data_cached = _c.data != NULL;
 	if (_c.data == NULL)
 		_c.data = (uint8_t*)dma_alloc(NVME_DATA_SIZE);
-	/* Writes keep the uncached pool: they never needed the copy-out speed,
-	 * and an uncached source needs no cache maintenance before the device
-	 * reads it. */
-	_c.wdata = (uint8_t*)dma_alloc(NVME_MAX_XFER);
+	/* Write bounce arena.  Cacheable when available: the CPU memcpy into it
+	 * is the pipeline's first stage, and Normal-NC stores cap it below the
+	 * link rate.  Tegra234 PCIe DMA is IO-coherent in both directions (the
+	 * cacheable read arena already relies on device-write coherency), so the
+	 * device reads dirty CPU lines correctly; the dmb before each doorbell
+	 * pushes the stores to the point of coherency.  Falls back to the
+	 * uncached pool, which needs no maintenance either. */
+	_c.wdata = (uint8_t*)dma_alloc_cached(NVME_WDATA_SIZE);
+	if (_c.wdata == NULL)
+		_c.wdata = (uint8_t*)dma_alloc(NVME_WDATA_SIZE);
 	if (_c.ctrl == NULL || _c.prp == NULL || _c.data == NULL ||
 			_c.wdata == NULL) {
 		klog("nvme: dma alloc failed (ctrl=%p prp=%p data=%p wdata=%p)\n",
@@ -951,7 +1087,7 @@ static int nvme_dma_setup(void) {
 			nvme_dma_range_ok("prp", _c.prp, _c.prp_phys, NVME_PRP_SIZE) ||
 			nvme_dma_range_ok("data", _c.data, _c.data_phys, NVME_DATA_SIZE) ||
 			nvme_dma_range_ok("wdata", _c.wdata, _c.wdata_phys,
-				NVME_MAX_XFER))
+				NVME_WDATA_SIZE))
 		return -1;
 	memset(_c.ctrl, 0, NVME_CTRL_SIZE);
 
@@ -1061,6 +1197,7 @@ int nvme_open(nvme_info_t* info, const nvme_pci_dev_t* dev) {
 	/* idbuf still holds the controller identify here; the namespace
 	 * identify below reuses both it and the DMA scratch. */
 	nvme_power_init(idbuf);
+	nvme_hmb_init(idbuf);
 	if (nvme_admin_identify(1, NVME_IDENTIFY_NS, idbuf, sizeof(idbuf)) != 0) {
 		_last_init_stage = NVME_INIT_STAGE_IDENTIFY_NAMESPACE;
 		_last_cc = nvme_rd32(NVME_REG_CC);
@@ -1427,6 +1564,14 @@ int nvme_write(uint64_t lba, const void* src, uint32_t blocks) {
 		return -1;
 	(void)nvme_wake();
 
+	/* QD1 writes leave the link idle during the memcpy into the bounce
+	 * arena and the drive's program latency.  Pipeline large ranges. */
+	if (bytes >= NVME_STREAM_MIN_BYTES) {
+		int got = nvme_write_stream(lba, src, bytes, _info.max_xfer,
+				NVME_WRITE_DEPTH);
+		return got == (int)bytes ? (int)blocks : -1;
+	}
+
 	while (done < bytes) {
 		uint32_t chunk = _info.max_xfer;
 		if (chunk > bytes - done)
@@ -1449,16 +1594,14 @@ int nvme_write(uint64_t lba, const void* src, uint32_t blocks) {
 /*  Batched streaming read                                             */
 /* ------------------------------------------------------------------ */
 
-/* 128-bit copy: the DMA arena is Normal Non-Cacheable, so wider loads
- * (LDP pairs) cut the copy time roughly in half versus the byte/word libc
- * memcpy.  Both sides are always 16-byte aligned here. */
+/* 128-bit NEON copy: wide LDP/STP pairs beat the byte/word libc memcpy on
+ * the cacheable arena.  Both sides are always 16-byte aligned here. */
 static void nvme_copy_out_range(void* dst, const void* src, size_t n) {
 	uint64_t d = (uint64_t)dst;
 	uint64_t s = (uint64_t)src;
 
-	/* 128 bytes per iteration with 32-byte LDP/STP pairs (NEON).  The
-	 * source is Normal Non-Cacheable, so the wider the transaction the
-	 * fewer AXI round trips are needed; PRFM warms the next block. */
+	/* 128 bytes per iteration with 32-byte LDP/STP pairs (NEON); PRFM
+	 * warms the next block. */
 	while (n >= 128) {
 		__asm__ volatile(
 			"prfm pldl1keep, [%0, #256]\n"
@@ -1490,28 +1633,12 @@ static void nvme_copy_out_range(void* dst, const void* src, size_t n) {
 		*dp++ = *sp++;
 }
 
-struct nvme_copy_job { void* d; const void* s; size_t n; };
-
-static void* nvme_copy_thread(void* arg) {
-	struct nvme_copy_job* j = arg;
-	nvme_copy_out_range(j->d, j->s, j->n);
-	return NULL;
-}
-
-/* One core copies at ~4 GB/s; two halve it.  The copy-out is the last
- * non-overlapped cost between the device and the caller on a large read. */
+/* The read arena is cacheable, so one core's NEON copy (~4 GB/s) already
+ * outruns the Gen3 x4 link (~3.6 GB/s) and the three batches still in flight
+ * cover the copy time.  A second pthread only added scheduler jitter: with
+ * per-batch create/join the same call measured anywhere from 2.0 to 3.4 GB/s
+ * depending on when the worker got a core. */
 static void nvme_copy_out(void* dst, const void* src, size_t n) {
-	if(n >= 1048576) {
-		size_t half = (n / 2) & ~(size_t)127;
-		struct nvme_copy_job job = { (char*)dst + half,
-				(const char*)src + half, n - half };
-		pthread_t t;
-		if(pthread_create(&t, NULL, nvme_copy_thread, &job) == 0) {
-			nvme_copy_out_range(dst, src, half);
-			pthread_join(t, NULL);
-			return;
-		}
-	}
 	nvme_copy_out_range(dst, src, n);
 }
 
@@ -1580,7 +1707,7 @@ static int nvme_batch_reap(uint32_t slot, uint32_t count) {
 			_c.iocq_head = h;
 			_c.slot_seen[(cid >> 8) & (NVME_STREAM_BATCHES - 1u)]++;
 			if (status != 0) {
-				klog("nvme: read status=0x%04x cid=%u\n",
+				klog("nvme: io status=0x%04x cid=%u\n",
 						status, cid);
 				nvme_cq_doorbell(NVME_IO_SQID, h);
 				return -1;
@@ -1619,13 +1746,13 @@ static int nvme_batch_reap(uint32_t slot, uint32_t count) {
 }
 
 /* Largest per-batch depth nvme_read_stream() can actually honour.  Both
- * limits are structural: half the submission queue (the other half has to
- * stay free for the completions being reaped) and one PRP list page per
- * command divided across the in-flight batches.  Callers that ask for more
- * are silently clamped, so benchmarks should read this instead of trusting
- * the depth they passed in. */
+ * limits are structural: (QSIZE-1)/BATCHES keeps one SQ slot free so a
+ * stalled controller never sees tail==head as an empty queue, and one PRP
+ * list page per command divided across the in-flight batches.  Callers that
+ * ask for more are silently clamped, so benchmarks should read this instead
+ * of trusting the depth they passed in. */
 uint32_t nvme_stream_max_depth(void) {
-	uint32_t queue = (NVME_IO_QSIZE - 1u) / 2u;
+	uint32_t queue = (NVME_IO_QSIZE - 1u) / NVME_STREAM_BATCHES;
 	uint32_t prp = NVME_PRP_SIZE / 0x1000u / NVME_STREAM_BATCHES;
 	return queue < prp ? queue : prp;
 }
@@ -1771,4 +1898,177 @@ int nvme_read_stream_ext(uint64_t lba, void* dst, uint64_t dst_phys,
 	nvme_sg_seg_t seg = { lba, dst_phys, bytes };
 	return nvme_stream_core(&seg, 1, (uint8_t*)dst, bytes, chunk, depth,
 			copy_out);
+}
+
+/* ------------------------------------------------------------------ */
+/*  Batched streaming write                                            */
+/* ------------------------------------------------------------------ */
+
+/* Submit one batch of `count` writes.  src_phys == 0 sources from the bounce
+ * arena slot selected by tag (caller already memcpy'd + dmb); src_phys != 0
+ * sources directly from the caller's physically contiguous DMA buffer (no
+ * bounce, no copy).  Returns the number of SQEs queued. */
+static uint32_t nvme_batch_submit_write(uint64_t lba, uint64_t byte_off,
+		uint64_t total_bytes, uint32_t chunk, uint32_t count,
+		uint32_t slot_bytes, uint16_t tag, uint32_t prp_base,
+		uint64_t src_phys) {
+	uint32_t slot = tag & (NVME_WRITE_BATCHES - 1u);
+	const uint32_t bs = _info.block_size;
+	uint64_t arena = (uint64_t)slot * slot_bytes;
+	uint32_t submitted = 0;
+
+	for (uint32_t i = 0; i < count; i++) {
+		uint64_t off = byte_off + (uint64_t)i * chunk;
+		uint32_t nbytes = chunk;
+		if (off + nbytes > total_bytes)
+			nbytes = (uint32_t)(total_bytes - off);
+		if (nbytes == 0)
+			break;
+
+		nvme_sqe_t* sqe = &_c.iosq[_c.iosq_tail];
+		memset(sqe, 0, sizeof(*sqe));
+		sqe->opcode = NVME_NVM_WRITE;
+		sqe->cid = (uint16_t)((slot << 8) | (i & 0xffu));
+		sqe->nsid = 1;
+		uint64_t spa = src_phys != 0 ? src_phys + off :
+				_c.wdata_phys + arena + (uint64_t)i * chunk;
+		nvme_fill_prp(sqe, spa, nbytes,
+			_c.prp_phys + (uint64_t)(prp_base + i) * 4096u);
+		uint64_t l = lba + (off / bs);
+		sqe->cdw10 = (uint32_t)(l & 0xffffffffu);
+		sqe->cdw11 = (uint32_t)(l >> 32);
+		sqe->cdw12 = (nbytes / bs) - 1u;
+		uint16_t next = _c.iosq_tail + 1u;
+		if (next >= NVME_IO_QSIZE)
+			next = 0;
+		_c.iosq_tail = next;
+		submitted++;
+	}
+	if (submitted > 0) {
+		nvme_dmb();
+		nvme_sq_doorbell(NVME_IO_SQID, _c.iosq_tail);
+	}
+	return submitted;
+}
+
+static int nvme_write_stream_core(uint64_t lba, const uint8_t* src,
+		uint64_t src_phys, uint64_t bytes, uint32_t chunk, uint32_t depth) {
+	uint32_t slot_bytes = chunk * depth;
+	uint64_t done = 0;
+	uint16_t tag = 0;
+	uint32_t pending = 0;
+	uint32_t head = 0, tail = 0;
+
+	struct { uint64_t nbytes; uint16_t tag; uint32_t count; }
+		inflight[NVME_WRITE_BATCHES];
+
+	while (done < bytes || pending > 0) {
+		while (done < bytes && pending < NVME_WRITE_BATCHES) {
+			uint32_t count = (uint32_t)((bytes - done + chunk - 1) / chunk);
+			if (count > depth)
+				count = depth;
+			uint32_t slot = tag & (NVME_WRITE_BATCHES - 1u);
+			_c.slot_seen[slot] = 0;
+			uint64_t nbytes = (uint64_t)count * chunk;
+			if (nbytes > bytes - done)
+				nbytes = bytes - done;
+			if (src_phys == 0) {
+				memcpy(_c.wdata + (uint64_t)slot * slot_bytes,
+						src + done, (size_t)nbytes);
+				nvme_dmb();
+			}
+			uint32_t got = nvme_batch_submit_write(lba, done, bytes,
+					chunk, count, slot_bytes, tag, slot * depth,
+					src_phys);
+			if (got == 0)
+				return -1;
+			uint32_t idx = tail % NVME_WRITE_BATCHES;
+			inflight[idx].nbytes = nbytes;
+			inflight[idx].tag = tag;
+			inflight[idx].count = got;
+			tail++;
+			pending++;
+			done += nbytes;
+			tag++;
+		}
+
+		if (pending == 0)
+			break;
+		uint32_t idx = head % NVME_WRITE_BATCHES;
+		if (nvme_batch_reap(inflight[idx].tag & (NVME_WRITE_BATCHES - 1u),
+				inflight[idx].count) != 0)
+			return -1;
+		head++;
+		pending--;
+	}
+	return (int)done;
+}
+
+/* Shared chunk/depth clamp for the write pipeline (arena, PRP, SQ limits). */
+static int nvme_write_clamp(uint64_t bytes, uint32_t* chunk, uint32_t* depth,
+		bool bounce) {
+	const uint32_t bs = _info.block_size;
+	if (bytes == 0)
+		return -1;
+	if (*depth == 0 || *depth > NVME_IO_QSIZE - 1u)
+		*depth = NVME_WRITE_DEPTH;
+	if (*chunk < bs)
+		*chunk = bs;
+	if (*chunk > _info.max_xfer)
+		*chunk = _info.max_xfer;
+	*chunk = (*chunk / bs) * bs;
+	if (*chunk == 0)
+		return -1;
+	uint32_t by_prp = NVME_PRP_SIZE / 0x1000u / NVME_WRITE_BATCHES;
+	uint32_t by_sq = (NVME_IO_QSIZE - 1u) / NVME_WRITE_BATCHES;
+	if (bounce) {
+		uint32_t by_arena = NVME_WDATA_SIZE / (*chunk * NVME_WRITE_BATCHES);
+		if (*depth > by_arena)
+			*depth = by_arena;
+	}
+	if (*depth > by_prp)
+		*depth = by_prp;
+	if (*depth > by_sq)
+		*depth = by_sq;
+	if (*depth == 0)
+		return -1;
+	return 0;
+}
+
+int nvme_write_stream(uint64_t lba, const void* src, uint64_t bytes,
+		uint32_t chunk, uint32_t depth) {
+	const uint32_t bs = _info.block_size;
+	if (!_c.opened || bytes == 0 || src == NULL)
+		return -1;
+	if (nvme_write_clamp(bytes, &chunk, &depth, true) != 0)
+		return -1;
+	bytes = (bytes / bs) * bs;
+	if (bytes == 0 || lba + bytes / bs > _info.nsze)
+		return -1;
+	(void)nvme_wake();
+	return nvme_write_stream_core(lba, (const uint8_t*)src, 0, bytes,
+			chunk, depth);
+}
+
+/* Write straight from a caller buffer that is physically contiguous and
+ * DMA-reachable: the device reads it directly, no arena and no copy. */
+int nvme_write_phys(uint64_t lba, const void* src_va, uint64_t src_phys,
+		uint32_t blocks) {
+	const uint32_t bs = _info.block_size;
+	uint64_t bytes = (uint64_t)blocks * bs;
+	uint32_t chunk = _info.max_xfer, depth = NVME_WRITE_DEPTH;
+
+	if (!_c.opened || bytes == 0 || src_va == NULL)
+		return -1;
+	if (lba + blocks > _info.nsze)
+		return -1;
+	if ((src_phys & 0xfffu) != 0 || (src_phys >> 32) != 0 ||
+			src_phys + bytes > 0x100000000ULL)
+		return -1;
+	if (nvme_write_clamp(bytes, &chunk, &depth, false) != 0)
+		return -1;
+	(void)nvme_wake();
+	int got = nvme_write_stream_core(lba, (const uint8_t*)src_va, src_phys,
+			bytes, chunk, depth);
+	return got == (int)bytes ? (int)blocks : -1;
 }

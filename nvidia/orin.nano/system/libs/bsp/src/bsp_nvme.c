@@ -164,6 +164,19 @@ int32_t bsp_nvme_read_phys(uint64_t start_lba, void *buf, uint64_t buf_phys,
 	return rc;
 }
 
+int32_t bsp_nvme_write_phys(uint64_t start_lba, const void *buf,
+		uint64_t buf_phys, uint32_t count) {
+	int rc;
+
+	if (buf == NULL || count == 0)
+		return -1;
+	pthread_mutex_lock(&_nvme_lock);
+	rc = nvme_write_phys(start_lba, buf, buf_phys, count) == (int)count ?
+		(int32_t)count : -1;
+	pthread_mutex_unlock(&_nvme_lock);
+	return rc;
+}
+
 uint32_t bsp_nvme_caps(void) {
 	return BSP_NVME_CAP_PHYS | BSP_NVME_CAP_SG;
 }
@@ -182,7 +195,7 @@ int32_t bsp_nvme_read_sg(const bsp_nvme_sg_t *segs, uint32_t nseg) {
 		total += segs[i].bytes;
 	}
 	pthread_mutex_lock(&_nvme_lock);
-	rc = nvme_read_stream_sg(s, nseg, UINT32_MAX, 4);
+	rc = nvme_read_stream_sg(s, nseg, UINT32_MAX, 16);
 	pthread_mutex_unlock(&_nvme_lock);
 	return rc == (int)total ? (int32_t)total : -1;
 }
@@ -220,6 +233,13 @@ int32_t bsp_nvme_flush(void) {
 	rc = nvme_flush() == 0 ? 0 : -1;
 	pthread_mutex_unlock(&_nvme_lock);
 	return rc;
+}
+
+/* sdfsd write chunk cap: 4MB lets one ext3_write call fill the NVMe write
+ * pipeline (8x512K commands, ~1.2ms at the Gen3 x4 ceiling) so file writes
+ * reach the block-device rate; the fs lock stays fair to readers. */
+uint32_t bsp_sdfsd_write_chunk(void) {
+	return 4 * 1024 * 1024;
 }
 
 /* sdfsd dev.cmd hook (weak extern in the shared sdfsd).  `apst` reports

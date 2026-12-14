@@ -78,7 +78,8 @@ SYSTEM_FILES = \
 # process/memory/fs inspection.  All are shared basic outputs (~4MB total).
 DEBUG_TOOLS = mmio sysinfo svcinfo devcmd ps top dump elfinfo nvprobe \
 	cat ls echo grep find head more wc df mount \
-	uname pwd rm mkdir cp kill killall sleep date clear vi md5sum test reboot
+	uname pwd rm mkdir cp kill killall sleep date clear vi md5sum test reboot \
+	filebench
 SYSTEM_FILES += $(addprefix $(SYSTEM_ROOT)/bin/,$(DEBUG_TOOLS))
 
 # GUI=1 packs the framebuffer GUI: the display stack (displaymand/fbdisplayd/
