@@ -927,6 +927,123 @@ static void test_launch_batch(void) {
     EXPECT(g_sync_cpu_calls == sc + 1);   /* no sync without the flag */
 }
 
+/* graph batch: instantiate pre-validates every node, exec replays them
+ * through the launch_async queue (one RPC per batch, one flush), and the
+ * borrowed parameter windows stay live between execs (SetParams-style
+ * updates take effect without re-instantiation) */
+static void graph_window(uint8_t* w, uint64_t a, uint64_t b, uint32_t c) {
+    memset(w, 0, 0x54);
+    memcpy(w + 0x40, &a, 8);
+    memcpy(w + 0x48, &b, 8);
+    memcpy(w + 0x50, &c, 4);
+}
+
+static void test_graph_batch(void) {
+    int kadd = ga10b_module_kernel(g_mod, "vecadd");
+    int kscale = ga10b_module_kernel(g_mod, "scale");
+    uint8_t w[4][0x54];
+    ga10b_dev_graph_node_t nodes[4];
+    memset(nodes, 0, sizeof(nodes));
+    for (int i = 0; i < 4; i++) {
+        nodes[i].m = g_mod;
+        nodes[i].kernel = (i == 1) ? kscale : kadd;
+        nodes[i].grid[0] = 20 + i;
+        nodes[i].grid[1] = nodes[i].grid[2] = 1;
+        nodes[i].block[0] = 64;
+        nodes[i].block[1] = nodes[i].block[2] = 1;
+        nodes[i].dyn_smem = (uint32_t)i * 16;
+        nodes[i].params = w[i];
+        /* window size is per-kernel kmeta: vecadd 0x54, scale 0x44 */
+        nodes[i].params_size = (i == 1) ? 0x44 : 0x54;
+        if (i == 1) {
+            memset(w[i], 0, 0x44);
+            uint32_t s = (uint32_t)i;
+            memcpy(w[i] + 0x40, &s, 4);
+        } else {
+            graph_window(w[i], 0x1000 + i, 0x2000 + i, (uint32_t)i);
+        }
+    }
+    nodes[2].m = NULL;   /* empty join node: no GPU work */
+
+    /* a wrong window size is refused at instantiate */
+    nodes[0].params_size = 0x50;
+    EXPECT(ga10b_dev_graph_instantiate(nodes, 4) == NULL);
+    nodes[0].params_size = 0x54;
+
+    ga10b_graph_t* g = ga10b_dev_graph_instantiate(nodes, 4);
+    EXPECT(g != NULL);
+    memset(&g_launch, 0, sizeof(g_launch));
+    g_hist_n = 0;
+    int rpcs = g_rpc_calls;
+    EXPECT(ga10b_dev_graph_exec(g, nodes) == 0);
+    /* 3 kernel nodes, one batch RPC, submission order, params intact */
+    EXPECT(g_rpc_calls == rpcs + 1 && g_launch.called == 3 && r.q_count == 0);
+    EXPECT(g_hist_n == 3);
+    EXPECT(g_hist[0].kid == kadd && g_hist[0].grid0 == 20 &&
+           g_hist[0].dyn_smem == 0 && g_hist[0].arg0 == 0x1000);
+    EXPECT(g_hist[1].kid == kscale && g_hist[1].grid0 == 21);
+    EXPECT(g_hist[2].kid == kadd && g_hist[2].grid0 == 23 &&
+           g_hist[2].dyn_smem == 48 && g_hist[2].arg0 == 0x1003);
+    uint64_t la = 0x1003, lb = 0x2003;
+    uint32_t lc = 3;
+    EXPECT(g_launch.nargs == 3 && memcmp(g_launch.args[0], &la, 8) == 0 &&
+           memcmp(g_launch.args[1], &lb, 8) == 0 &&
+           memcmp(g_launch.args[2], &lc, 4) == 0);
+
+    /* parameter updates between execs: same graph, new window contents */
+    graph_window(w[0], 0x9000, 0x9100, 9);
+    memset(&g_launch, 0, sizeof(g_launch));
+    g_hist_n = 0;
+    rpcs = g_rpc_calls;
+    EXPECT(ga10b_dev_graph_exec(g, nodes) == 0);
+    EXPECT(g_rpc_calls == rpcs + 1 && g_hist_n == 3 &&
+           g_hist[0].arg0 == 0x9000);
+
+    /* a failing node surfaces through exec and poisons the session
+     * (fail_on counts daemon launches cumulatively: 3 above + 2nd here) */
+    g_launch_fail_on = 5;
+    EXPECT(ga10b_dev_graph_exec(g, nodes) != 0);
+    EXPECT(ga10b_dev_poisoned() != 0);
+    EXPECT(ga10b_dev_graph_exec(g, nodes) != 0);
+    g_launch_fail_on = 0;
+    r.q_err = 0;
+
+    /* more nodes than one batch: the cap splits, order survives */
+    enum { BIG = GA10B_RPC_BATCH_MAX + 2 };
+    static ga10b_dev_graph_node_t big[BIG];
+    static uint8_t bw[0x54];
+    graph_window(bw, 0x1000, 0x2000, 0);
+    for (int i = 0; i < BIG; i++) {
+        big[i].m = g_mod;
+        big[i].kernel = kadd;
+        big[i].grid[0] = (uint32_t)i;
+        big[i].grid[1] = big[i].grid[2] = 1;
+        big[i].block[0] = 64;
+        big[i].block[1] = big[i].block[2] = 1;
+        big[i].params = bw;
+        big[i].params_size = 0x54;
+    }
+    ga10b_graph_t* gb = ga10b_dev_graph_instantiate(big, BIG);
+    EXPECT(gb != NULL);
+    memset(&g_launch, 0, sizeof(g_launch));
+    g_hist_n = 0;
+    rpcs = g_rpc_calls;
+    EXPECT(ga10b_dev_graph_exec(gb, big) == 0);
+    EXPECT(g_rpc_calls == rpcs + 2 && g_launch.called == BIG &&
+           g_hist_n == BIG && r.q_count == 0);
+    for (int i = 0; i < BIG; i++)
+        EXPECT(g_hist[i].grid0 == (uint32_t)i);
+    ga10b_dev_graph_destroy(gb);
+
+    /* empty graph and dead handles */
+    ga10b_graph_t* ge = ga10b_dev_graph_instantiate(NULL, 0);
+    EXPECT(ge != NULL && ga10b_dev_graph_exec(ge, NULL) == 0);
+    ga10b_dev_graph_destroy(ge);
+    ga10b_dev_graph_destroy(g);
+    EXPECT(ga10b_dev_graph_exec(NULL, nodes) != 0);
+    ga10b_dev_graph_destroy(NULL);
+}
+
 /* the same batches with the daemon queueing on the channel: the stub queue
  * holds STUB_QUEUE_SLOTS launches, so every batch below crosses a drain */
 static void test_launch_pipeline(void) {
@@ -1419,6 +1536,7 @@ int main(void) {
     test_thread_client();
     test_module_launch();
     test_launch_batch();
+    test_graph_batch();
     test_launch_pipeline();
     test_prof();
     test_memclk();

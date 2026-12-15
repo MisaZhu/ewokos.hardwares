@@ -514,6 +514,40 @@ static void check_queue(ga10b_chan_t* ch) {
     EXPECT(ch->sem_val == sem0 + 3 + 1 + GA10B_QUEUE_SLOTS + 1);
 }
 
+/* graph batch primitive: with defer_doorbell set, queued launches publish
+ * their GPFIFO entries but ring NO doorbell; ga10b_compute_submit rings
+ * exactly once for the whole batch, and the drain retires all of them */
+static void check_graph_doorbell(ga10b_chan_t* ch) {
+    uint32_t qmd[64];
+    void* slot;
+    uint64_t slot_va;
+    uint32_t sem0 = ch->sem_val, gp0 = ch->gpfifo_put;
+    uint32_t db0 = shim_count_off(GA10B_DOORBELL);
+    ch->defer_doorbell = 1;
+    for (uint32_t i = 0; i < 3; i++) {
+        EXPECT(ga10b_compute_queue_slot(ch, 512, &slot, &slot_va) == 0);
+        memset(qmd, 0, sizeof(qmd));
+        ga10b_qmd_minimal(qmd, 0, ch->sem_gpu_va, ch->sem_val + 1u, 16);
+        EXPECT(ga10b_compute_queue(ch, qmd) == 0);
+        /* entries published, semaphore advanced, but no doorbell yet */
+        EXPECT(shim_count_off(GA10B_DOORBELL) == db0);
+    }
+    EXPECT(((ch->gpfifo_put - gp0) & (ch->gpfifo_entries - 1)) == 3u);
+    EXPECT(ch->sem_val == sem0 + 3);
+    EXPECT(ga10b_compute_submit(ch) == 0);
+    EXPECT(shim_count_off(GA10B_DOORBELL) == db0 + 1);  /* ONE kick */
+    uint32_t retired = 0;
+    EXPECT(ga10b_compute_drain(ch, &retired) == 0 && retired == 3);
+    ch->defer_doorbell = 0;
+    /* flag cleared: the plain queued path rings per launch again */
+    EXPECT(ga10b_compute_queue_slot(ch, 512, &slot, &slot_va) == 0);
+    memset(qmd, 0, sizeof(qmd));
+    ga10b_qmd_minimal(qmd, 0, ch->sem_gpu_va, ch->sem_val + 1u, 16);
+    EXPECT(ga10b_compute_queue(ch, qmd) == 0);
+    EXPECT(shim_count_off(GA10B_DOORBELL) == db0 + 2);
+    EXPECT(ga10b_compute_drain(ch, &retired) == 0 && retired == 1);
+}
+
 int main(int argc, char** argv) {
     const char* dir = argc > 1 ? argv[1] : "/Users/tony/work/gpu-fw/ga10b";
     uint32_t nsize;
@@ -554,6 +588,7 @@ int main(int argc, char** argv) {
     EXPECT(((uint32_t*)ch.userd_va)[GA10B_USERD_GP_PUT] == 2u);
 
     check_queue(&ch);
+    check_graph_doorbell(&ch);
 
     /* two channels live at once: the runlist carries both [TSG, CH]
      * pairs, in the buffer the last submit pointed at */

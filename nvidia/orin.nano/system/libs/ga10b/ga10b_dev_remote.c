@@ -585,3 +585,73 @@ out:
     pthread_mutex_unlock(&r.lock);
     return rc;
 }
+
+/* ---- graph batch ----
+ * The daemon owns the QMDs, so the client pre-validates every node at
+ * instantiate (kernel info RPC, cached) and exec replays the nodes through
+ * the existing launch_async batch queue: one shm fill, batch RPCs capped by
+ * r.batch_max, and a single flush that waits for completion. */
+
+struct ga10b_graph {
+    uint32_t n;
+    ga10b_dev_graph_node_t nodes[];
+};
+
+ga10b_graph_t* ga10b_dev_graph_instantiate(const ga10b_dev_graph_node_t* nodes,
+                                           uint32_t n) {
+    pthread_mutex_lock(&r.lock);
+    ga10b_graph_t* g = NULL;
+    if (r.state != 1 || (n != 0 && nodes == NULL))
+        goto out;
+    g = calloc(1, sizeof(*g) + (size_t)n * sizeof(g->nodes[0]));
+    if (g == NULL)
+        goto out;
+    g->n = n;
+    for (uint32_t i = 0; i < n; i++) {
+        g->nodes[i] = nodes[i];
+        const ga10b_dev_graph_node_t* nd = &g->nodes[i];
+        if (nd->m == NULL)      /* empty join node: no GPU work */
+            continue;
+        const ga10b_rpc_kinfo_rep_t* ki = launch_info(nd->m, nd->kernel);
+        if (ki == NULL || nd->params_size != ki->param_total ||
+            (ki->param_total != 0 && nd->params == NULL)) {
+            free(g);
+            g = NULL;
+            goto out;
+        }
+    }
+out:
+    pthread_mutex_unlock(&r.lock);
+    return g;
+}
+
+int ga10b_dev_graph_exec(ga10b_graph_t* g, const ga10b_dev_graph_node_t* nodes) {
+    if (g == NULL || (g->n != 0 && nodes == NULL))
+        return -1;
+    for (uint32_t i = 0; i < g->n; i++) {
+        const ga10b_dev_graph_node_t* nd = &nodes[i];
+        if (nd->m == NULL)
+            continue;
+        /* unpack the kmeta window back into per-ordinal pointers under the
+         * lock (kernel info cache), then queue outside it: launch_async
+         * takes r.lock itself */
+        void* args[GA10B_RPC_MAX_PARAMS];
+        pthread_mutex_lock(&r.lock);
+        const ga10b_rpc_kinfo_rep_t* ki = launch_info(nd->m, nd->kernel);
+        if (ki == NULL || nd->params_size != ki->param_total) {
+            pthread_mutex_unlock(&r.lock);
+            return -1;
+        }
+        for (uint32_t p = 0; p < ki->nparams; p++)
+            args[p] = (uint8_t*)nd->params + ki->off[p];
+        pthread_mutex_unlock(&r.lock);
+        if (ga10b_dev_launch_async(nd->m, nd->kernel, nd->grid, nd->block,
+                                   args, nd->dyn_smem) != 0)
+            return -1;
+    }
+    return ga10b_dev_flush();
+}
+
+void ga10b_dev_graph_destroy(ga10b_graph_t* g) {
+    free(g);
+}
