@@ -450,6 +450,149 @@ static int optional_fn(CUmodule mod, const char *name, CUfunction *fn)
 	return 0;
 }
 
+/* 212-byte padded Q6_K layout (engine q6k_repack_pad): the word-load gemv/row
+ * twins read aligned uint32 quads.  Same CPU reference as the 210-stride
+ * kernels, so a mismatch here isolates the pad path on the real backend. */
+static void q6k_pad_repack(uint8_t *dst, const uint8_t *src, size_t nblk)
+{
+	for (size_t b = 0; b < nblk; b++) {
+		memcpy(dst + b * 212, src + b * 210, 210);
+		dst[b * 212 + 210] = 0;
+		dst[b * 212 + 211] = 0;
+	}
+}
+
+static int run_q6k_gemvw(CUmodule mod)
+{
+	static const int cases[][2] = {
+		{ 1, 256 }, { 2, 256 }, { 3, 2048 }, { 17, 2048 },
+		{ 33, 256 }, { 257, 2048 }, { 130, 2048 },
+		{ 3, 768 }, { 130, 5632 }, { 3, 8192 }, { 3, 8448 }
+	};
+	CUfunction fn;
+	if (!optional_fn(mod, "q6k_gemvw", &fn))
+		return 0;
+	for (unsigned c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
+		int n = cases[c][0], k = cases[c][1], nb = k / 256;
+		size_t wn = (size_t)n * nb * 210, pn = (size_t)n * nb * 212;
+		uint8_t *w = malloc(wn), *wp = malloc(pn);
+		float *x = malloc((size_t)k * sizeof(*x));
+		float *out = malloc((size_t)n * sizeof(*out));
+		float *ref = malloc((size_t)n * sizeof(*ref));
+		float *tols = malloc((size_t)n * sizeof(*tols));
+		if (!w || !wp || !x || !out || !ref || !tols)
+			return 1;
+		for (size_t i = 0; i < wn; i++)
+			w[i] = (uint8_t)(i * 37u + 11u);
+		for (size_t i = 0; i < wn; i += 210) {
+			w[i + 208] = 0x00; w[i + 209] = 0x3c;
+		}
+		for (int i = 0; i < k; i++)
+			x[i] = (float)(i % 251 - 125) * 0.005f;
+		q6k_reference(w, x, ref, tols, n, k);
+		q6k_pad_repack(wp, w, (size_t)n * nb);
+		CUdeviceptr dw, dx, dy;
+		CHECK(kuMemAlloc(&dw, pn));
+		CHECK(kuMemAlloc(&dx, (size_t)k * sizeof(float)));
+		CHECK(kuMemAlloc(&dy, (size_t)n * sizeof(float)));
+		CHECK(kuMemcpyHtoD(dw, wp, pn));
+		CHECK(kuMemcpyHtoD(dx, x, (size_t)k * sizeof(float)));
+		void *args[] = { &dw, &dx, &dy, &n, &k };
+		CHECK(kuLaunchKernel(fn, (n + 127) / 128, 1, 1,
+		                     128, 1, 1, 0, NULL, args, NULL));
+		CHECK(kuCtxSynchronize());
+		CHECK(kuMemcpyDtoH(out, dy, (size_t)n * sizeof(float)));
+		int bad = 0;
+		for (int i = 0; i < n; i++) {
+			if (!isfinite(out[i]) || fabs(out[i] - ref[i]) > tols[i]) {
+				if (bad < 4)
+					klog("q6k_gemvw mismatch N=%d K=%d row=%d: got=%f expected=%f tol=%f\n",
+					     n, k, i, out[i], ref[i], tols[i]);
+				bad++;
+			}
+		}
+		kuMemFree(dw); kuMemFree(dx); kuMemFree(dy);
+		free(w); free(wp); free(x); free(out); free(ref); free(tols);
+		if (bad) {
+			klog("q6k_gemvw N=%d K=%d: %d/%d rows wrong\n", n, k, bad, n);
+			return 1;
+		}
+		klog("q6k_gemvw N=%d K=%d: OK\n", n, k);
+	}
+	return 0;
+}
+
+static int run_q6k_roww(CUmodule mod)
+{
+	static const int cases[][3] = { { 5, 2048, 3 }, { 3, 256, 2 }, { 4, 4096, 0 }, { 2, 2048, 1 } };
+	static const uint16_t halves[] = { 0x3c00, 0x3800, 0x4000, 0xbc00, 0x2e66 };
+	static const float scales[] = { 1.0f, 0.5f, 2.0f, -1.0f, 0.099975586f };
+	CUfunction fn;
+	if (!optional_fn(mod, "q6k_roww", &fn))
+		return 0;
+	for (unsigned c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
+		int n = cases[c][0], k = cases[c][1], tok = cases[c][2], nb = k / 256;
+		size_t wn = (size_t)n * nb * 210, pn = (size_t)n * nb * 212;
+		uint8_t *w = malloc(wn), *wp = malloc(pn);
+		float *out = malloc((size_t)(k + 1) * sizeof(*out));
+		if (!w || !wp || !out)
+			return 1;
+		for (size_t i = 0; i < wn; i++)
+			w[i] = (uint8_t)(i * 37u + 11u + (i >> 8) * 5u);
+		for (size_t i = 0, blk = 0; i < wn; i += 210, blk++) {
+			w[i + 208] = (uint8_t)halves[blk % 5];
+			w[i + 209] = (uint8_t)(halves[blk % 5] >> 8);
+		}
+		q6k_pad_repack(wp, w, (size_t)n * nb);
+		CUdeviceptr dw, dy;
+		CHECK(kuMemAlloc(&dw, pn));
+		CHECK(kuMemAlloc(&dy, (size_t)(k + 1) * sizeof(float)));
+		CHECK(kuMemcpyHtoD(dw, wp, pn));
+		CHECK(kuMemsetD32(dy, 0x7fc00123u, (size_t)k + 1));
+		void *args[] = { &dw, &dy, &tok, &k };
+		CHECK(kuLaunchKernel(fn, (nb + 63) / 64, 1, 1, 64, 1, 1, 0, NULL, args, NULL));
+		CHECK(kuMemcpyDtoH(out, dy, (size_t)(k + 1) * sizeof(float)));
+		uint32_t guard;
+		memcpy(&guard, &out[k], 4);
+		if (guard != 0x7fc00123u) {
+			klog("q6k_roww K=%d: wrote past the row\n", k);
+			return 1;
+		}
+		int bad = 0;
+		for (int b = 0; b < nb; b++) {
+			size_t bi = (size_t)tok * nb + b;
+			const uint8_t *blk = w + bi * 210;
+			for (int kk = 0; kk < 256; kk++) {
+				int nn = (kk / 128) * 128;
+				int r = kk - nn;
+				int slot = r / 32;
+				int l = r - slot * 32;
+				uint8_t qb = blk[nn / 2 + l + (slot & 1) * 32];
+				uint8_t hb = blk[128 + nn / 4 + l];
+				int v = slot >= 2 ? (qb >> 4) : (qb & 15);
+				v |= ((hb >> (2 * slot)) & 3) << 4;
+				int sc = (int8_t)blk[192 + nn / 16 + 2 * slot + l / 16];
+				float ref = scales[bi % 5] * (float)sc * (float)(v - 32);
+				float got = out[b * 256 + kk];
+				if (!(fabsf(got - ref) <= 1e-5f * (1.0f + fabsf(ref)))) {
+					if (bad < 4)
+						klog("q6k_roww mismatch K=%d tok=%d i=%d: got=%f expected=%f\n",
+						     k, tok, b * 256 + kk, got, ref);
+					bad++;
+				}
+			}
+		}
+		kuMemFree(dw); kuMemFree(dy);
+		free(w); free(wp); free(out);
+		if (bad) {
+			klog("q6k_roww K=%d tok=%d: %d/%d values wrong\n", k, tok, bad, k);
+			return 1;
+		}
+		klog("q6k_roww K=%d tok=%d: OK\n", k, tok);
+	}
+	return 0;
+}
+
 static int run_silu_mul(CUmodule mod)
 {
 	CUfunction fn;
@@ -964,6 +1107,7 @@ int main(int argc, char **argv)
 	if (run_vec_add(mod, 0) || run_vec_add(mod, 4) ||
 	    run_eltwise_chain(mod) || run_rope(mod) || run_gelu(mod) ||
 	    run_q4k_gemv(mod) || run_q6k_gemv(mod) || run_q6k_row(mod) ||
+	    run_q6k_roww(mod) || run_q6k_gemvw(mod) ||
 	    run_q8_0(mod) || run_q4_0(mod) ||
 	    run_silu_mul(mod) ||
 	    run_rope_qk(mod, 0, 1) || run_rope_qk(mod, 0, 0) ||
