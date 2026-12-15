@@ -152,7 +152,7 @@ static int fdt_node_enabled(const void *fdt, const char *path) {
     size_t len;
     if(fdt_get_property(fdt, path, "status", &value, &len) != 0)
         return 1;
-    return len >= 4 && memcmp(value, "okay", 4) == 0;
+    return len >= 4 && memcmp((void *)value, "okay", 4) == 0;
 }
 
 static int fdt_parse_net(const void *fdt, struct k3_platform_info *info) {
@@ -349,6 +349,155 @@ static uint32_t fdt_count_cpus(const void *fdt) {
     return count;
 }
 
+static int fdt_compat_has_tcm(const char *val, size_t len) {
+    size_t i = 0;
+    while(i < len) {
+        const char *s = val + i;
+        size_t slen = 0;
+        while(i + slen < len && val[i + slen] != 0)
+            slen++;
+        if(strstr(s, "spacemit,tcm") != NULL ||
+           strstr(s, "spacemit,k3-tcm") != NULL ||
+           strstr(s, "spacemit,k1-tcm") != NULL)
+            return 1;
+        i += slen + 1;
+    }
+    return 0;
+}
+
+static int fdt_node_is_tcm_name(const char *path) {
+    const char *base = path;
+    for(const char *p = path; *p != 0; p++) {
+        if(*p == '/')
+            base = p + 1;
+    }
+    return strncmp(base, "tcm@", 4) == 0 ||
+           strncmp(base, "ai-tcm@", 7) == 0 ||
+           strncmp(base, "a100-tcm@", 9) == 0;
+}
+
+static void fdt_parse_tcm(const void *fdt, struct k3_platform_info *info) {
+    const struct fdt_header *h = fdt;
+    const uint8_t *p = (const uint8_t *)fdt + be32(&h->off_dt_struct);
+    const uint8_t *end = p + be32(&h->size_dt_struct);
+    const char *strings = (const char *)((const uint8_t *)fdt + be32(&h->off_dt_strings));
+    char path[256] = "";
+    unsigned depth = 0;
+    char cur_match_path[256] = "";
+    int cur_is_tcm = 0;
+    int cur_disabled = 0;
+    uint64_t cur_base = 0;
+    uint64_t cur_size = 0;
+    uint64_t cur_blk = 0;
+
+    while(p + 4 <= end) {
+        uint32_t token = be32(p);
+        p += 4;
+        if(token == FDT_BEGIN_NODE) {
+            const char *name = (const char *)p;
+            size_t len = strlen(name) + 1;
+            if(p + len > end)
+                break;
+            if(depth == 0)
+                strcpy(path, "/");
+            else if(path_join(path, sizeof(path), name) == NULL)
+                break;
+            p += (len + 3) & ~3U;
+            depth++;
+            cur_is_tcm = fdt_node_is_tcm_name(path);
+            cur_disabled = 0;
+            cur_base = 0;
+            cur_size = 0;
+            cur_blk = 0;
+            if(cur_is_tcm)
+                strcpy(cur_match_path, path);
+            else
+                cur_match_path[0] = 0;
+        } else if(token == FDT_END_NODE) {
+            if(depth == 0)
+                break;
+            if(cur_is_tcm && !cur_disabled && cur_base != 0 &&
+               cur_size >= (128ULL * 1024ULL) &&
+               cur_size <= (64ULL * 1024ULL * 1024ULL)) {
+                info->tcm_paddr = cur_base;
+                info->tcm_size = cur_size;
+                if(cur_blk != 0 && cur_blk <= cur_size) {
+                    info->tcm_block_size = (uint32_t)cur_blk;
+                } else if(cur_size >= (8ULL * 384ULL * 1024ULL) &&
+                          (cur_size % (384ULL * 1024ULL)) == 0) {
+                    info->tcm_block_size = 384U * 1024U;
+                } else if((cur_size % 8ULL) == 0) {
+                    info->tcm_block_size = (uint32_t)(cur_size / 8ULL);
+                } else {
+                    info->tcm_block_size = (uint32_t)cur_size;
+                }
+                break;
+            }
+            cur_is_tcm = 0;
+            depth--;
+            path_parent(path);
+        } else if(token == FDT_PROP) {
+            uint32_t len = be32(p);
+            uint32_t nameoff = be32(p + 4);
+            const char *name;
+            const uint8_t *data;
+            if(p + 8 > end)
+                break;
+            p += 8;
+            if(p + len > end || nameoff >= be32(&h->size_dt_strings))
+                break;
+            name = strings + nameoff;
+            data = p;
+            if(depth != 0) {
+                if(strcmp(name, "compatible") == 0 &&
+                   fdt_compat_has_tcm((const char *)data, len)) {
+                    cur_is_tcm = 1;
+                    strcpy(cur_match_path, path);
+                } else if(strcmp(name, "status") == 0) {
+                    if(len < 4 || memcmp((void *)data, (void *)"okay", 4) != 0)
+                        cur_disabled = 1;
+                } else if(strcmp(name, "reg") == 0) {
+                    const uint32_t *cells = (const uint32_t *)data;
+                    if(len >= 16) {
+                        uint64_t b0 = cells_u64(cells);
+                        uint64_t s0 = cells_u64(cells + 2);
+                        uint64_t tot = s0;
+                        uint32_t nent = len / 16;
+                        for(uint32_t ei = 1; ei < nent; ei++) {
+                            uint64_t bi = cells_u64(cells + ei * 4);
+                            uint64_t si = cells_u64(cells + ei * 4 + 2);
+                            if(bi == b0 + tot)
+                                tot += si;
+                            else
+                                break;
+                        }
+                        cur_base = b0;
+                        cur_size = tot;
+                        if(nent > 1 && s0 > 0 && cur_blk == 0)
+                            cur_blk = s0;
+                    } else if(len >= 8) {
+                        cur_base = be32(cells);
+                        cur_size = be32(cells + 1);
+                    }
+                } else if(strcmp(name, "block-size") == 0 ||
+                          strcmp(name, "tcm,block-size") == 0 ||
+                          strcmp(name, "spacemit,block-size") == 0) {
+                    if(len == 4)
+                        cur_blk = be32(data);
+                    else if(len == 8)
+                        cur_blk = cells_u64((const uint32_t *)data);
+                }
+            }
+            p += (len + 3) & ~3U;
+        } else if(token == FDT_NOP) {
+            continue;
+        } else {
+            break;
+        }
+    }
+    (void)cur_match_path;
+}
+
 int k3_fdt_parse(const void *fdt, struct k3_platform_info *info) {
     const struct fdt_header *h = fdt;
     const void *value = NULL;
@@ -391,5 +540,15 @@ int k3_fdt_parse(const void *fdt, struct k3_platform_info *info) {
     fdt_get_reg(fdt, "/soc/mmc@d4280000", &info->sdhci_paddr, &info->sdhci_size);
     fdt_get_u64(fdt, "/chosen", "k3,rootfs-sd", &info->rootfs_from_sd);
     fdt_parse_net(fdt, info);
+    fdt_parse_tcm(fdt, info);
+    if(info->tcm_paddr != 0 && info->tcm_size != 0) {
+        if(info->net.magic != K3_PLATFORM_DATA_MAGIC) {
+            info->net.magic = K3_PLATFORM_DATA_MAGIC;
+            info->net.version = K3_PLATFORM_DATA_VERSION;
+        }
+        info->net.tcm_paddr = info->tcm_paddr;
+        info->net.tcm_size = (uint32_t)info->tcm_size;
+        info->net.tcm_block_size = info->tcm_block_size;
+    }
     return 0;
 }
