@@ -647,11 +647,11 @@ static void emit_alu(nv_ctx* c, nir_alu_instr* alu) {
     unsigned sbits = nin >= 1 ? alu->src[0].src.ssa->bit_size : 0;
     if (def->bit_size == 64 || sbits == 64) {
         nv_src a = s_any(A), b = s_any(B), cc = s_any(C);
-        /* FP64 results are not ready at the ALU's 6 cycles: with 6 a second
-         * consumer of a converted value reads stale bits (accprobe p_dbl_two
-         * gave NaN then the correct value, NONDET).  15 is the field max and
-         * is verified correct; the true minimum is not yet measured. */
-        if (ct.delay < 15) ct.delay = 15;
+        /* FP64 is variable-latency (1/64 rate), not fixed like the ALU: nvcc
+         * puts a write scoreboard on DADD/DMUL/DFMA/F2F, and a fixed stall --
+         * even the field max -- lets a consumer read stale bits.  Use the same
+         * MIO scoreboard path as MUFU/F2I/I2F/FRND. */
+        ct = ct_mio();
         switch (alu->op) {
         case nir_op_f2f32: case nir_op_f2f64:
             nv_f2f(w, d8, a, (int)def->bit_size, (int)sbits,
