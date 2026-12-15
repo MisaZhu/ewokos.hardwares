@@ -842,6 +842,9 @@ static int s2class(unsigned op) {
     case 0x024: case 0x025: case 0x010: case 0x017: case 0x012:
     case 0x019: case 0x007:
         return 0;
+    /* F2I/I2F/FRND: nvcc's own producer->consumer mode is 17, not the ALU 6 */
+    case 0x105: case 0x106: case 0x107:
+        return 4;
     case 0x00c: case 0x00b:
         return 1;
     case 0x181: case 0x184:
@@ -951,7 +954,7 @@ static unsigned s2retime(uint32_t w[96][4], const int cls[96], unsigned n,
         nv_set_field(w[q], 113, 116, rdb);
         nv_set_field(w[q], 116, 122, wt);
         T = issue;
-        int lat = cls[q] == 1 ? 13 : cls[q] == 2 ? 0 : 6;
+        int lat = cls[q] == 1 ? 13 : cls[q] == 2 ? 0 : cls[q] == 4 ? 17 : 6;
         unsigned op = s2f(w[q], 0, 9);
         unsigned dst = s2f(w[q], 16, 24);
         for (int t = 0; t < 4; t++) {
@@ -1079,6 +1082,7 @@ void nv_retime_straight(nv_asm* a) {
             int lat;
             if (op == 0x037) lat = 82;
             else if (cls == 1) lat = 13;
+            else if (cls == 4) lat = 17;
             else if (cls == 0) lat = 6;
             else lat = 0;
             if (cls >= 0) {
@@ -1150,9 +1154,17 @@ void nv_schedule_runs(nv_asm* a) {
                 }
                 if (!ok) continue;
                 long score = 0;
-                for (unsigned q = no; q-- > 0 && q + 6 >= no; ) {
+                /* A load's latency is ~400 cycles, not the 6 of an ALU op, so
+                 * its consumer must be pushed much further away: within 6 slots
+                 * the penalty window never spans the load shadow, and the
+                 * scheduler fills the gap with nothing useful.  Widen the
+                 * window for load producers only. */
+                for (unsigned q = no; q-- > 0; ) {
                     unsigned p = order[q];
-                    long pen = 1000 * (long)(7 - (no - q));
+                    unsigned dist = no - q;
+                    unsigned win = cls[p] == 2 ? 64 : 6;
+                    if (dist > win) break;
+                    long pen = 1000 * (long)(win + 1 - dist);
                     for (int t = 0; t < 4; t++)
                         if (rd[k][t] & wr[p][t]) score -= pen;
                     if (rdp[k] & wrp[p]) score -= pen;
