@@ -517,9 +517,10 @@ void nv_lds(uint32_t out[4], uint8_t dst, nv_src addr, int32_t offset,
     uint8_t ar = (addr.kind == NV_SRC_ZERO) ? NV_RZ : addr.reg;
     nv_set_field(out, 24, 32, ar);
     nv_set_field(out, 73, 76, mt);
-    /* bit78 scales the address register by 4; it must be clear in the
-     * absolute (RZ + byte immediate) form, else the offset is misread. */
-    nv_set_field(out, 78, 79, addr.kind == NV_SRC_ZERO ? 0 : 1);
+    /* bit78 set scales the address register by 4 (element index); clear it
+     * and the register is a byte address, which is what NIR gives us -- so no
+     * byte->element shift is needed anywhere. */
+    nv_set_field(out, 78, 79, 0);
     nv_set_field(out, 87, 88, 0);
     nv_set_field(out, 40, 64, (uint32_t)offset);
     /* shared offset form (nvcc LDS [R+imm]): no uniform base, bit91=0.
@@ -540,7 +541,7 @@ void nv_sts(uint32_t out[4], nv_src addr, nv_src data, int32_t offset,
     uint8_t dr = (data.kind == NV_SRC_ZERO) ? NV_RZ : data.reg;
     nv_set_field(out, 32, 40, dr);
     nv_set_field(out, 73, 76, mt);
-    nv_set_field(out, 78, 79, addr.kind == NV_SRC_ZERO ? 0 : 1);
+    nv_set_field(out, 78, 79, 0);
     nv_set_field(out, 40, 64, (uint32_t)offset);
     nv_set_field(out, 91, 92, 0);
     finish(out, c);

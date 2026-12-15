@@ -1062,13 +1062,8 @@ static nv_src shared_addr(nv_ctx* c, nir_def* a, int32_t* base) {
             }
         }
     }
-    nv_src addr = s_reg(c, get_opnd(c, a, 0));
-    int ae = tmp_reg(c);
-    uint32_t ws[4];
-    nv_shf(ws, (uint8_t)ae, nv_zero(), addr, nv_imm(2), 1, 1, 0, 0, 1,
-           ct_alu());
-    emit(c, ws);
-    return nv_gpr((uint8_t)ae);
+    /* bit78 clear: the register is a byte address, no element conversion */
+    return s_reg(c, get_opnd(c, a, 0));
 }
 
 static int ssbo_addr_pair_at(nv_ctx* c, int block, opnd off, int r) {
