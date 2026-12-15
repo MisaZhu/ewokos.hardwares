@@ -9,7 +9,7 @@ KUDA_LIB = $(BUILD_DIR)/lib/libkuda.a
 BSP_LIB = $(BUILD_DIR)/lib/libkudabsp.a
 IMAGE = $(BUILD_DIR)/rootfs/lib/kuda/ops.q8b
 TEST = $(BUILD_DIR)/rootfs/bin/kuda_vec_add
-GRAPH_TEST = $(BUILD_DIR)/rootfs/bin/kuda_graph_notsup
+GRAPH_TEST = $(BUILD_DIR)/rootfs/bin/kuda_graph
 
 CFLAGS += -I$(CORE_DIR)/include -I$(CORE_DIR)/src -Iinclude \
 	-I$(OPS_DIR) -I../adreno/include \
@@ -61,7 +61,7 @@ $(TEST): $(ARCH)/test/vec_add.o $(KUDA_LIB) $(BSP_LIB)
 		--start-group $(BSP_LIB) $(KUDA_LIB) --end-group \
 		-L$(BUILD_DIR)/lib -lg2dclient -lopenlibm $(EWOK_LIBC) -o $@
 
-$(GRAPH_TEST): $(ARCH)/test/graph_notsup.o $(KUDA_LIB) $(BSP_LIB)
+$(GRAPH_TEST): $(ARCH)/test/graph.o $(KUDA_LIB) $(BSP_LIB)
 	@mkdir -p $(dir $@)
 	$(LD) -Ttext=100 $< -u kuda_backend_bsp -u kuda_sim_module_ops \
 		--start-group $(BSP_LIB) $(KUDA_LIB) --end-group \

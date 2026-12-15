@@ -7,6 +7,7 @@ CORE_DIR = $(ewokos)/projects/kuda/libs/kuda
 OPS_DIR = $(CORE_DIR)/ops
 BSP_LIB = $(BUILD_DIR)/lib/libkudabsp.a
 TEST = $(BUILD_DIR)/rootfs/bin/k3_kuda_check
+GRAPH_TEST = $(BUILD_DIR)/rootfs/bin/k3_kuda_graph
 A100_TEST = $(BUILD_DIR)/rootfs/bin/k3_a100_job
 A100_KUDA_TEST = $(BUILD_DIR)/rootfs/bin/k3_a100_kuda
 FILECRC = $(BUILD_DIR)/rootfs/bin/filecrc
@@ -60,7 +61,7 @@ $(BSP_LIB): k3ai $(BSP_OBJS) $(OPS_OBJS)
 	$(AR) rcs $@ $(BSP_OBJS) $(OPS_OBJS)
 
 # On-board smoke test; built after the system libs phase staged ewok libc.
-test: $(TEST) $(K3AI_BENCH) $(OPS_IMAGE) $(A100_TEST) $(A100_IMAGE) $(A100_KUDA_TEST) $(FILECRC) $(MATHTEST) $(BLOBMATH) $(A100_QUANT) $(A100_GQA) $(A100_ROPE) $(A100_LARGE) $(MALLOCTEST)
+test: $(TEST) $(GRAPH_TEST) $(K3AI_BENCH) $(OPS_IMAGE) $(A100_TEST) $(A100_IMAGE) $(A100_KUDA_TEST) $(FILECRC) $(MATHTEST) $(BLOBMATH) $(A100_QUANT) $(A100_GQA) $(A100_ROPE) $(A100_LARGE) $(MALLOCTEST)
 
 # A100 RVV ops blob + K3A1 module image (header + blob).
 $(A100_BLOB): $(wildcard a100/*.c a100/*.h a100/*.lds) tools/build_blob.sh
@@ -73,6 +74,12 @@ $(A100_IMAGE): $(A100_BLOB)
 		open('$(A100_IMAGE)','wb').write(struct.pack('<IIII',0x3141334b,13,len(blob),0)+blob)"
 
 $(TEST): $(ARCH)/test/vec_add.o $(BSP_LIB)
+	@mkdir -p $(dir $@)
+	$(LD) -Ttext=100 $< -u kuda_backend_bsp -u kuda_sim_module_ops \
+		--start-group $(BSP_LIB) $(BUILD_DIR)/lib/libkuda.a $(KUDA_EXTRA_LIBS) --end-group \
+		-L$(BUILD_DIR)/lib -lopenlibm $(EWOK_LIBC) -o $@
+
+$(GRAPH_TEST): $(ARCH)/test/graph.o $(BSP_LIB)
 	@mkdir -p $(dir $@)
 	$(LD) -Ttext=100 $< -u kuda_backend_bsp -u kuda_sim_module_ops \
 		--start-group $(BSP_LIB) $(BUILD_DIR)/lib/libkuda.a $(KUDA_EXTRA_LIBS) --end-group \

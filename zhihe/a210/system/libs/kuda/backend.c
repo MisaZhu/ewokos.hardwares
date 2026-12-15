@@ -426,6 +426,23 @@ static int no_device(void)
     return 0;
 }
 
+/* Graph replay must go through the TORQ launch override above, not the sim
+ * launch the inherited host-services graph_exec would call.  Instantiate and
+ * exec destroy stay the host-services no-ops: nothing to pre-build here. */
+static CUresult graph_exec(CUcontext ctx, struct CUgraphExec_st *exec,
+                           const struct kuda_launch_cfg *launches, size_t n)
+{
+    (void)exec;
+    for (size_t i = 0; i < n; i++) {
+        if (!launches[i].func)
+            continue; /* empty join node */
+        CUresult r = launch(ctx, launches[i].func, &launches[i]);
+        if (r)
+            return r;
+    }
+    return KUDA_SUCCESS;
+}
+
 const struct kuda_backend *kuda_backend_sim(void)
 {
     /* KUDA's automatic fallback reports no device on this board. */
@@ -448,5 +465,6 @@ const struct kuda_backend *kuda_backend_bsp(void)
     ops.mem_free = free_span;
     ops.ctx_destroy = destroy_ctx;
     ops.launch = launch;
+    ops.graph_exec = graph_exec;
     return &ops;
 }

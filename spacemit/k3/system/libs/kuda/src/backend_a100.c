@@ -676,6 +676,22 @@ static CUresult memset_d32(CUcontext ctx, CUdeviceptr dst, unsigned int v,
     return KUDA_SUCCESS;
 }
 
+/* Graph replay must go through the A100 launch override above, not the
+ * sim launch the inherited sim graph_exec would call.  Instantiate and
+ * exec destroy stay the sim no-ops: nothing to pre-build on this path. */
+static CUresult graph_exec(CUcontext ctx, struct CUgraphExec_st *exec,
+                           const struct kuda_launch_cfg *launches, size_t n) {
+    (void)exec;
+    for (size_t i = 0; i < n; i++) {
+        if (!launches[i].func)
+            continue; /* empty join node */
+        CUresult r = launch(ctx, launches[i].func, &launches[i]);
+        if (r)
+            return r;
+    }
+    return KUDA_SUCCESS;
+}
+
 const struct kuda_backend *kuda_backend_bsp(void) {
     static struct kuda_backend ops;
     ops = *kuda_backend_sim();
@@ -696,5 +712,6 @@ const struct kuda_backend *kuda_backend_bsp(void) {
     ops.memset_d8 = memset_d8;
     ops.memset_d32 = memset_d32;
     ops.launch = launch;
+    ops.graph_exec = graph_exec;
     return &ops;
 }

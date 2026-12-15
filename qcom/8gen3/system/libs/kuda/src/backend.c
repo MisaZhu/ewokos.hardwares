@@ -621,6 +621,37 @@ static CUresult q8b_event_elapsed(CUevent start, CUevent end, float *ms)
     return KUDA_SUCCESS;
 }
 
+/* Graph batch: replay the topologically ordered launches through the same
+ * q8b_launch dispatch an ordinary kuLaunchKernel uses, so the driver-side
+ * batching/deferred paths apply unchanged and the regular sync points drain
+ * the batch.  Nothing to pre-build at instantiate; empty nodes carry no
+ * function.  No NOT_SUPPORTED degradation on this backend. */
+static CUresult q8b_graph_instantiate(CUcontext ctx, struct CUgraphExec_st *exec,
+                                      const struct kuda_launch_cfg *launches, size_t n)
+{
+    (void)ctx; (void)exec; (void)launches; (void)n;
+    return KUDA_SUCCESS;
+}
+
+static CUresult q8b_graph_exec(CUcontext ctx, struct CUgraphExec_st *exec,
+                               const struct kuda_launch_cfg *launches, size_t n)
+{
+    (void)exec;
+    for (size_t i = 0; i < n; i++) {
+        if (!launches[i].func)
+            continue; /* empty join node */
+        CUresult r = q8b_launch(ctx, launches[i].func, &launches[i]);
+        if (r)
+            return r;
+    }
+    return KUDA_SUCCESS;
+}
+
+static void q8b_graph_exec_destroy(CUcontext ctx, struct CUgraphExec_st *exec)
+{
+    (void)ctx; (void)exec;
+}
+
 static const struct kuda_backend q8b_backend = {
     .name = "qcom8gen3-adreno",
     .image_arch = Q8B_KUDA_ARCH,
@@ -654,6 +685,9 @@ static const struct kuda_backend q8b_backend = {
     .event_sync = q8b_event_sync,
     .event_query = q8b_event_nop,
     .event_elapsed = q8b_event_elapsed,
+    .graph_instantiate = q8b_graph_instantiate,
+    .graph_exec = q8b_graph_exec,
+    .graph_exec_destroy = q8b_graph_exec_destroy,
 };
 
 const struct kuda_backend *kuda_backend_bsp(void)
