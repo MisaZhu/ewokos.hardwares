@@ -5,6 +5,7 @@
  */
 #include "nv_sass.h"
 #include <string.h>
+#include <limits.h>
 
 /* ---- bit field helpers -------------------------------------------------- */
 void nv_set_field(uint32_t w[4], unsigned lo, unsigned hi, uint64_t val) {
@@ -823,6 +824,173 @@ void nv_r2ur(uint32_t out[4], uint8_t udst, nv_src src, nv_ctrl c) {
     nv_set_field(out, 24, 32, r);
     set_pred_dst(out, 81, NV_PT);
     finish(out, c);
+}
+
+/* ---- within-run scheduling with control reassignment -------------------- */
+static unsigned __int128 s2w(const uint32_t w[4]) {
+    unsigned __int128 v = 0;
+    for (int i = 3; i >= 0; i--) v = (v << 32) | w[i];
+    return v;
+}
+static unsigned s2f(const uint32_t w[4], int lo, int hi) {
+    return (unsigned)((s2w(w) >> lo) & (((unsigned __int128)1 << (hi - lo)) - 1));
+}
+static int s2class(unsigned op) {
+    switch (op) {
+    case 0x002: case 0x021: case 0x020: case 0x023: case 0x009:
+    case 0x024: case 0x025: case 0x010: case 0x017: case 0x012:
+    case 0x019: case 0x007:
+        return 0;
+    case 0x00c: case 0x00b:
+        return 1;
+    case 0x181: case 0x184:
+        return 2;
+    default:
+        return -1;
+    }
+}
+static void s2sets(const uint32_t w[4], uint64_t rd[4], uint64_t wr[4],
+                   unsigned* rdp, unsigned* wrp) {
+    unsigned op = s2f(w, 0, 9);
+    for (int t = 0; t < 4; t++) rd[t] = wr[t] = 0;
+    *rdp = *wrp = 0;
+    unsigned dst = s2f(w, 16, 24);
+    if (dst != 255) {
+        unsigned n = 1;
+        if (op == 0x025) n = 2;
+        if (op == 0x181 || op == 0x184) {
+            unsigned mt = s2f(w, 73, 76);
+            n = mt == 6 ? 4 : mt == 5 ? 2 : 1;
+        }
+        for (unsigned e = 0; e < n && dst + e < 255; e++)
+            wr[(dst + e) >> 6] |= 1ull << ((dst + e) & 63);
+    }
+    if (op == 0x00c || op == 0x00b) {
+        for (int b = 81; b <= 84; b += 3) {
+            unsigned p = s2f(w, b, b + 3);
+            if (p != 7) *wrp |= 1u << p;
+        }
+    }
+    unsigned g = s2f(w, 12, 15);
+    if (g != 7) *rdp |= 1u << g;
+    unsigned ps = s2f(w, 87, 90);
+    if (ps != 7) *rdp |= 1u << ps;
+    unsigned form = s2f(w, 9, 12);
+    int slots[3]; int ns = 0;
+    slots[ns++] = 24;
+    if (form == 1) slots[ns++] = 32;
+    slots[ns++] = 64;
+    int wide = (op == 0x181) ? 2 : 1;
+    for (int t = 0; t < ns; t++) {
+        unsigned r = s2f(w, slots[t], slots[t] + 8);
+        for (int e = 0; e < wide && r != 255; e++)
+            rd[(r + e) >> 6] |= 1ull << ((r + e) & 63);
+    }
+}
+static void s2ctrl(uint32_t w[4], int cls, int* pending) {
+    unsigned wr = 7, rd = 7, delay = 6, wt = 0;
+    if (cls == 1) delay = 13;
+    if (cls == 2) { wr = 5; rd = 0; wt = 0; }
+    else wt = *pending ? 0x20u : 0u;
+    unsigned old = s2f(w, 116, 122);
+    wt |= (old & ~0x20u);
+    nv_set_field(w, 110, 113, wr);
+    nv_set_field(w, 113, 116, rd);
+    nv_set_field(w, 116, 122, wt);
+    nv_set_field(w, 105, 109, delay);
+    *pending = (cls == 2);
+}
+void nv_schedule_runs(nv_asm* a) {
+    unsigned char pinned[NV_ASM_MAX_INSTR];
+    memset(pinned, 0, a->n);
+    for (unsigned i = 0; i < a->npatch; i++)
+        if (a->patch[i].instr < a->n) pinned[a->patch[i].instr] = 1;
+    for (unsigned i = 0; i < a->nlabel; i++)
+        if (a->label_at[i] >= 0 && (unsigned)(a->label_at[i] / 4) < a->n)
+            pinned[a->label_at[i] / 4] = 1;
+    unsigned i = 0;
+    while (i < a->n) {
+        if (pinned[i] || s2class(s2f(a->w[i], 0, 9)) < 0) { i++; continue; }
+        unsigned j = i;
+        while (j < a->n && !pinned[j] && s2class(s2f(a->w[j], 0, 9)) >= 0) j++;
+        unsigned n = j - i;
+        if (n < 3 || n > 96) { i = j; continue; }
+        uint64_t rd[96][4], wr[96][4];
+        unsigned rdp[96], wrp[96];
+        int cls[96];
+        for (unsigned k = 0; k < n; k++) {
+            s2sets(a->w[i + k], rd[k], wr[k], &rdp[k], &wrp[k]);
+            cls[k] = s2class(s2f(a->w[i + k], 0, 9));
+        }
+        unsigned char done[96]; memset(done, 0, n);
+        unsigned order[96], no = 0;
+        while (no < n) {
+            int best = -1; long bestscore = LONG_MIN;
+            for (unsigned k = 0; k < n; k++) {
+                if (done[k]) continue;
+                int ok = 1;
+                for (unsigned m = 0; m < k && ok; m++) {
+                    if (done[m]) continue;
+                    for (int t = 0; t < 4; t++)
+                        if ((wr[m][t] & rd[k][t]) || (rd[m][t] & wr[k][t]))
+                            ok = 0;
+                    if ((wrp[m] & rdp[k]) || (rdp[m] & wrp[k])) ok = 0;
+                }
+                if (ok) {
+                    for (unsigned q = 0; q < no && ok; q++) {
+                        unsigned p = order[q];
+                        if (cls[p] == 2 && no - q < 8) {
+                            for (int t = 0; t < 4; t++)
+                                if (wr[k][t] & rd[p][t]) ok = 0;
+                        }
+                        /* predicate reach exceeds its 13-cycle stall */
+                        if (cls[p] == 1 && no - q < 4 && (rdp[k] & wrp[p]))
+                            ok = 0;
+                    }
+                }
+                if (!ok) continue;
+                long score = 0;
+                for (unsigned q = no; q-- > 0 && q + 6 >= no; ) {
+                    unsigned p = order[q];
+                    long pen = 1000 * (long)(7 - (no - q));
+                    for (int t = 0; t < 4; t++)
+                        if (rd[k][t] & wr[p][t]) score -= pen;
+                    if (rdp[k] & wrp[p]) score -= pen;
+                }
+                score -= (long)k;
+                if (score > bestscore) { bestscore = score; best = (int)k; }
+            }
+            if (best < 0) break;
+            done[best] = 1;
+            order[no++] = (unsigned)best;
+        }
+        if (no == n) {
+            uint32_t tmp[96][4];
+            for (unsigned k = 0; k < n; k++)
+                memcpy(tmp[k], a->w[i + order[k]], 16);
+            for (unsigned k = 0; k < n; k++)
+                memcpy(a->w[i + k], tmp[k], 16);
+            int pending = 0;
+            if (i > 0) {
+                unsigned pw = s2f(a->w[i - 1], 110, 113);
+                unsigned pr = s2f(a->w[i - 1], 113, 116);
+                pending = (pw == 5 || pr == 5);
+            }
+            for (unsigned k = 0; k < n; k++)
+                s2ctrl(a->w[i + k], cls[order[k]], &pending);
+            if (j < a->n) {
+                unsigned wt = s2f(a->w[j], 116, 122);
+                if (pending) nv_set_field(a->w[j], 116, 122, wt | 0x20u);
+                else {
+                    unsigned ow = s2f(a->w[j], 110, 113);
+                    unsigned orr = s2f(a->w[j], 113, 116);
+                    if (ow == 7 && orr == 7)
+                        nv_set_field(a->w[j], 116, 122, wt & ~0x20u);
+                }
+            }
+        }
+        i = j;
+    }
 }
 
 /* ---- assembler ---------------------------------------------------------- */

@@ -310,6 +310,7 @@ void nv_asm_break(nv_asm* a, uint8_t bar, int label, nv_pred cond, nv_ctrl c);
 void nv_asm_bssy(nv_asm* a, uint8_t bar, int label, nv_pred cond, nv_ctrl c);
 /* resolve patches; returns 0 on success, -1 on unbound label / overflow */
 int nv_asm_finish(nv_asm* a);
+void nv_schedule_runs(nv_asm* a);
 /* total bytes of assembled code */
 static inline unsigned nv_asm_bytes(const nv_asm* a) { return a->n * 16; }
 
