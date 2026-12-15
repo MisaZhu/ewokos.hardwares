@@ -197,6 +197,7 @@ void nv_mufu(uint32_t out[4], uint8_t dst, nv_src src, uint8_t op, nv_ctrl c);
 #define NV_MUFU_LG2 3
 #define NV_MUFU_RCP 4
 #define NV_MUFU_RSQ 5
+#define NV_MUFU_RCP64 6   /* fp64 reciprocal: writes the HIGH half, dst is odd */
 #define NV_MUFU_SQRT 8
 
 /* conversions.  *_bits are 16/32/64; size fields encode ilog2(bits/8). */
