@@ -277,6 +277,11 @@ static void e_mov(nv_ctx* c, int dst, nv_src s) {
     emit(c, w);
 }
 
+/* GPRs a def occupies: an fp64 scalar is a pair, not one component */
+static unsigned nreg_of(const nir_def* d) {
+    return d->bit_size == 64 ? 2u : d->num_components;
+}
+
 static bool def_const(nir_def* d, unsigned comp, uint32_t* v) {
     nir_instr* in = nir_def_instr(d);
     /* a 64-bit value cannot ride a 32-bit immediate: it must be materialised
@@ -608,6 +613,12 @@ static void emit_alu(nv_ctx* c, nir_alu_instr* alu) {
     g_mem_pending = entry_pending;
 
     if (alu->op == nir_op_mov) {
+        if (def->bit_size == 64) {
+            opnd s = get_opnd(c, alu->src[0].src.ssa, 0);
+            e_mov(c, dr, s_any(s));
+            e_mov(c, dr + 1, nv_gpr((uint8_t)(s.reg + 1)));
+            return;
+        }
         for (unsigned i = 0; i < def->num_components; i++)
             e_mov(c, dr + (int)i,
                   s_any(get_opnd(c, alu->src[0].src.ssa, alu->src[0].swizzle[i])));
@@ -637,13 +648,24 @@ static void emit_alu(nv_ctx* c, nir_alu_instr* alu) {
     if (def->bit_size == 64 || sbits == 64) {
         nv_src a = s_any(A), b = s_any(B), cc = s_any(C);
         switch (alu->op) {
-        case nir_op_mov:
-            e_mov(c, dr, a);
-            if (def->bit_size == 64)
-                e_mov(c, dr + 1, nv_gpr((uint8_t)(A.reg + 1)));
-            return;
         case nir_op_f2f32: case nir_op_f2f64:
             nv_f2f(w, d8, a, (int)def->bit_size, (int)sbits,
+                   NV_RND_NEAREST, 0, ct);
+            break;
+        case nir_op_i2f64: case nir_op_i2f32:
+            nv_i2f(w, d8, a, 1, (int)def->bit_size, (int)sbits,
+                   NV_RND_NEAREST, ct);
+            break;
+        case nir_op_u2f64: case nir_op_u2f32:
+            nv_i2f(w, d8, a, 0, (int)def->bit_size, (int)sbits,
+                   NV_RND_NEAREST, ct);
+            break;
+        case nir_op_f2i32: case nir_op_f2i64:
+            nv_f2i(w, d8, a, 1, (int)def->bit_size, (int)sbits,
+                   NV_RND_NEAREST, 0, ct);
+            break;
+        case nir_op_f2u32: case nir_op_f2u64:
+            nv_f2i(w, d8, a, 0, (int)def->bit_size, (int)sbits,
                    NV_RND_NEAREST, 0, ct);
             break;
         case nir_op_fadd:
@@ -1749,7 +1771,7 @@ static void emit_phi_moves(nv_ctx* c, nir_block* block) {
                 if (ps->pred != block)
                     continue;
                 int dr = dst_reg(c, &phi->def);
-                for (unsigned i = 0; i < phi->def.num_components; i++) {
+                for (unsigned i = 0; i < nreg_of(&phi->def); i++) {
                     opnd src = get_opnd(c, ps->src.ssa, i);
                     if (!src.is_const && src.reg == dr + (int)i)
                         continue;
@@ -2169,13 +2191,13 @@ static bool arms_regs_disjoint(nv_ctx* c, nir_block* tb, nir_block* eb) {
                 continue;
             int r = dst_reg(c, d);
             if (r >= 0 && r < 256)
-                for (unsigned k = 0; k < d->num_components; k++)
+                for (unsigned k = 0; k < nreg_of(d); k++)
                     seen[r + k] = 1;
         } else if (instr->type == nir_instr_type_intrinsic) {
             nir_def* d = &nir_instr_as_intrinsic(instr)->def;
             int r = dst_reg(c, d);
             if (r >= 0 && r < 256)
-                for (unsigned k = 0; k < d->num_components; k++)
+                for (unsigned k = 0; k < nreg_of(d); k++)
                     seen[r + k] = 1;
         }
     }
@@ -2190,7 +2212,7 @@ static bool arms_regs_disjoint(nv_ctx* c, nir_block* tb, nir_block* eb) {
         int r = dst_reg(c, d);
         if (r < 0 || r >= 256)
             continue;
-        for (unsigned k = 0; k < d->num_components; k++)
+        for (unsigned k = 0; k < nreg_of(d); k++)
             if (seen[r + k])
                 return false;
     }
