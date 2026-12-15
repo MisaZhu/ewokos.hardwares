@@ -1,5 +1,6 @@
 CFLAGS += -I./lib/bcm2712/include
 CFLAGS += -I./bsp
+CFLAGS += -I../include
 
 ARCH_OBJS += $(BSP_DIR)/hw_info_arch.o \
 	$(BSP_DIR)/start.o \

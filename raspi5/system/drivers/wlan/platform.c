@@ -10,7 +10,9 @@
 #include <ewoksys/syscall.h>
 #include <sysinfo.h>
 #include <unistd.h>
+#include <string.h>
 #include <arch/bcm2712/mmio.h>
+#include <bcm2712_platform.h>
 #include <utils/log.h>
 
 #include <types.h>
@@ -157,6 +159,27 @@ int pi5_platform_map(void)
     sys_info_t sysinfo;
     syscall1(SYS_GET_SYS_INFO, (ewokos_addr_t)&sysinfo);
     _mmio_base = sysinfo.mmio.v_base;
+    /* kernel-published SoC stepping (sys_info.platform_data); absent on an
+       old kernel (magic mismatch) -> keep the default layout and let
+       brcm_init()'s retry handle it */
+    {
+        bcm2712_platform_data_t pd;
+        memcpy(&pd, sysinfo.platform_data, sizeof(pd));
+        if(pd.magic == BCM2712_PLATFORM_DATA_MAGIC &&
+                pd.version >= BCM2712_PLATFORM_DATA_VERSION) {
+            if(pd.stepping == BCM2712_STEP_D0) {
+                _d0 = true;
+                brcm_log("wlan: kernel stepping=D0\n");
+            } else if(pd.stepping == BCM2712_STEP_C) {
+                _d0 = false;
+                brcm_log("wlan: kernel stepping=C\n");
+            } else {
+                brcm_log("wlan: kernel stepping=unknown, using default C with retry\n");
+            }
+        } else {
+            brcm_log("wlan: no stepping from kernel, using default C with retry\n");
+        }
+    }
 
     ewokos_addr_t want = (ewokos_addr_t)_mmio_base + PI5_EMMC_WIN_OFF;
     ewokos_addr_t mapped = syscall3(SYS_MEM_MAP, want,
