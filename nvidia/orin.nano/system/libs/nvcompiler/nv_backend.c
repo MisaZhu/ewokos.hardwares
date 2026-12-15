@@ -3252,6 +3252,127 @@ static bool fold_byte_load(nir_builder* b, nir_alu_instr* alu) {
     return true;
 }
 
+/* Pack shared allocations whose access ranges are disjoint.  The three
+ * gqa3_run<G> instantiations sit in mutually exclusive branches, but each got
+ * its own promoted per-thread slice and together they pushed the kernel past
+ * the 48KB cap, so the whole kernel was declined. */
+struct spk { unsigned loc, size, nu; long first, last; };
+static void pack_shared(nir_shader* nir) {
+    struct spk v[256];
+    unsigned nv = 0;
+    nir_foreach_variable_with_modes(sv, nir, nir_var_mem_shared) {
+        if (nv >= 256)
+            return;
+        unsigned sz = 0, al = 0;
+        glsl_get_natural_size_align_bytes(sv->type, &sz, &al);
+        v[nv].loc = (unsigned)sv->data.location;
+        v[nv].size = sz;
+        v[nv].nu = 0;
+        v[nv].first = 0;
+        v[nv].last = -1;
+        nv++;
+    }
+    if (!nv)
+        return;
+    long pos = 0;
+    nir_foreach_function_impl(impl, nir) {
+        nir_foreach_block(blk, impl) {
+            nir_foreach_instr(in, blk) {
+                pos++;
+                if (in->type != nir_instr_type_intrinsic)
+                    continue;
+                nir_intrinsic_instr* ii = nir_instr_as_intrinsic(in);
+                if (ii->intrinsic != nir_intrinsic_load_shared &&
+                    ii->intrinsic != nir_intrinsic_store_shared)
+                    continue;
+                unsigned b = nir_intrinsic_base(ii);
+                for (unsigned k = 0; k < nv; k++) {
+                    if (v[k].loc != b)
+                        continue;
+                    if (!v[k].nu)
+                        v[k].first = pos;
+                    v[k].nu++;
+                    v[k].last = pos;
+                    break;
+                }
+            }
+        }
+    }
+    /* vars with no accesses keep their place; order the rest by first use */
+    unsigned ord[256], no = 0;
+    for (unsigned k = 0; k < nv; k++)
+        if (v[k].nu)
+            ord[no++] = k;
+    for (unsigned a = 0; a < no; a++)
+        for (unsigned b = a + 1; b < no; b++)
+            if (v[ord[b]].first < v[ord[a]].first) {
+                unsigned t = ord[a]; ord[a] = ord[b]; ord[b] = t;
+            }
+    unsigned po[256], pi = 0;
+    unsigned top = 0;
+    for (unsigned a = 0; a < no; a++) {
+        unsigned k = ord[a];
+        unsigned cand = 0;
+        for (;;) {
+            bool ok = true;
+            for (unsigned q = 0; q < pi && ok; q++) {
+                unsigned j = po[q];
+                if (v[j].last < v[k].first || v[k].last < v[j].first)
+                    continue;           /* disjoint lifetimes: may overlap */
+                if (cand < v[j].loc + v[j].size && v[j].loc < cand + v[k].size)
+                    ok = false;
+            }
+            if (ok)
+                break;
+            cand += 16;
+            if (cand > 49152)
+                return;                 /* cannot pack safely, leave as is */
+        }
+        v[k].loc = cand;                /* provisional, applied below */
+        po[pi++] = k;
+        if (cand + v[k].size > top)
+            top = cand + v[k].size;
+    }
+    /* rewrite: old locations are needed to match accesses, so map first */
+    unsigned oldloc[256];
+    for (unsigned k = 0; k < nv; k++)
+        oldloc[k] = 0;
+    /* recover originals from the variables (v[].loc was overwritten) */
+    unsigned idx = 0;
+    nir_foreach_variable_with_modes(sv, nir, nir_var_mem_shared) {
+        if (idx >= nv)
+            break;
+        oldloc[idx++] = (unsigned)sv->data.location;
+    }
+    nir_foreach_function_impl(impl, nir) {
+        nir_foreach_block(blk, impl) {
+            nir_foreach_instr(in, blk) {
+                if (in->type != nir_instr_type_intrinsic)
+                    continue;
+                nir_intrinsic_instr* ii = nir_instr_as_intrinsic(in);
+                if (ii->intrinsic != nir_intrinsic_load_shared &&
+                    ii->intrinsic != nir_intrinsic_store_shared)
+                    continue;
+                unsigned b = nir_intrinsic_base(ii);
+                for (unsigned k = 0; k < nv; k++)
+                    if (oldloc[k] == b) {
+                        nir_intrinsic_set_base(ii, v[k].loc);
+                        break;
+                    }
+            }
+        }
+    }
+    idx = 0;
+    nir_foreach_variable_with_modes(sv, nir, nir_var_mem_shared) {
+        if (idx >= nv)
+            break;
+        sv->data.location = (int)v[idx].loc;
+        idx++;
+    }
+    if (top < nir->info.shared_size)
+        nir->info.shared_size = top;
+}
+
 /* Guaranteed trailing-zero bits of a byte offset relative to the SSBO base
  * (device allocations are page-aligned).  4 means 16-byte aligned. */
 static unsigned off_align_bits(nir_def* d, int depth) {
@@ -3990,6 +4111,7 @@ static bool lower(nir_shader* nir) {
                                      glsl_get_natural_size_align_bytes);
     nir_lower_explicit_io(nir, nir_var_mem_shared,
                           nir_address_format_32bit_offset);
+    pack_shared(nir);
     /* sm_87 caps static shared at 48KB; a private array promoted to a
      * per-thread shared slice can silently push a kernel past it, and the
      * resulting cubin traps at launch instead of failing to build. */
