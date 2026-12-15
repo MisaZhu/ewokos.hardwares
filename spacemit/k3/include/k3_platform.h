@@ -34,8 +34,14 @@ typedef struct {
        必须由内核发布,用户态不得硬编码(否则映射错址回退 sim) */
     uint64_t a100_mbox_paddr;
     uint64_t a100_code_paddr;
+    /* SpacemiT K3 A100 TCM (Tightly Coupled Memory) 物理区 (FDT 发现,
+       向后兼容 v4:旧内核此 16 字节为 0,用户态自动回退 DRAM).
+       K3 A100 标配 8 x 384 KiB = 3 MiB (harts 8..15 每核一块). */
+    uint64_t tcm_paddr;
+    uint32_t tcm_size;
+    uint32_t tcm_block_size;
 } k3_platform_data_t;
 
-typedef char k3_platform_data_size_check[(sizeof(k3_platform_data_t) == 112) ? 1 : -1];
+typedef char k3_platform_data_size_check[(sizeof(k3_platform_data_t) == 128) ? 1 : -1];
 
 #endif

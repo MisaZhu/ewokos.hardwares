@@ -177,6 +177,10 @@ int32_t check_mem_map_arch(ewokos_addr_t phy_base, uint32_t size) {
        phy_base >= k3_platform.initrd_start &&
        phy_base + size <= k3_platform.initrd_end)
         return 0;
+    if(k3_platform.tcm_size != 0 &&
+       phy_base >= k3_platform.tcm_paddr &&
+       phy_base + size <= k3_platform.tcm_paddr + k3_platform.tcm_size)
+        return 0;
     return -1;
 }
 
@@ -204,4 +208,9 @@ void arch_show_config(void) {
            (unsigned long long)k3_platform.initrd_start,
            (unsigned long long)k3_platform.initrd_end,
            k3_platform.enabled_harts);
+    if(k3_platform.tcm_size != 0)
+        printf("[K3] tcm=0x%llx size=0x%llx blk=0x%x\n",
+               (unsigned long long)k3_platform.tcm_paddr,
+               (unsigned long long)k3_platform.tcm_size,
+               k3_platform.tcm_block_size);
 }
