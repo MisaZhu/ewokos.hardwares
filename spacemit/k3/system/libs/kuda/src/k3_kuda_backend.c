@@ -9,21 +9,39 @@
  * main/control thread stays safely on X100 (VLEN=256).
  *
  * Environment controls:
- *   K3_AI_CORES=0|1    0 forces X100 cores; 1 (default) uses A100 AI cores when present
- *   K3_KUDA_THREADS=N  override worker thread count (default: AI core count or X100 cores, 1..8)
- *   K3_KUDA_Q8K=1      use Q8_K integer-dot RVV asm for Q4_K/Q6_K GEMV (max speed;
- *                      default 0 uses exact RVV FP32 dequant to pass --selftest 1e-5)
+ *   K3_AI_CORES=0|1          0 forces X100 cores; 1 (default) uses A100 AI cores when present
+ *   K3_KUDA_THREADS=N        override worker thread count (default: AI core count or X100-1, 1..8)
+ *   K3_KUDA_Q8K=1            use Q8_K integer-dot RVV asm for Q4_K/Q6_K GEMV (max speed;
+ *                            default 0 uses exact RVV FP32 dequant to pass --selftest 1e-5)
+ *   K3_KUDA_FORCE_COMPILED=0|1|2
+ *                            0 (default): libk3ai for known LLM ops + compiled RVK for custom ops
+ *                            1: pure compiled RVK for every kernel in loaded .rvk/.kfatbin
+ *                            2: hybrid mode — compiled RVK for elementwise/norm/rope/attn/custom,
+ *                               K3 IME2/int-dot libk3ai microkernels for heavy GEMM/quant-GEMV
+ *   K3_HMP_ROUTE=0|1         1 enables operator-level A100/X100 heterogeneous routing for RVK
+ *   K3_HMP_X100_THREADS=N    X100 pool thread count when K3_HMP_ROUTE=1 (default: n_x100 - 1)
+ *   K3_RVK_TCM=0|1           0 forces DRAM __shared__/_soa; 1/auto maps per-core A100 TCM
+ *   K3_TCM_PHYS=0x...        optional TCM physical base override (when FDT lacks TCM node)
+ *   K3_TCM_SIZE=N            optional TCM total size override in bytes (default: 8 * 384 KiB)
+ *   K3_TCM_BLK_BYTES=N       optional per-core TCM block size in bytes (default: 384 KiB)
  */
 
 #include "internal.h"
+#include "kfatbin.h"
+#include "rvk_image.h"
 #include <kuda_sim.h>
 #include "kuda_sim_shim.h"
 #include <k3ai.h>
+#include <k3_platform.h>
 #include <ewoksys/kernel_tic.h>
+#include <ewoksys/sys.h>
 #include <ewoksys/syscall.h>
+#include <sys/mman.h>
 #include <sysinfo.h>
+#include <math.h>
 #include <pthread.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -37,6 +55,15 @@
  */
 
 #define K3_POOL_MAX_THREADS 8
+
+typedef void (*k3_tid_task_fn)(void *ctx, int s, int e, int tid);
+
+typedef struct {
+	volatile uint64_t go_gen;
+	char              pad0[56];
+	volatile uint64_t done_gen;
+	char              pad1[56];
+} __attribute__((aligned(64))) k3_worker_slot_t;
 
 typedef struct k3_pool k3_pool_t;
 
@@ -53,29 +80,25 @@ struct k3_pool {
 	pthread_t       workers[K3_POOL_MAX_THREADS];
 	k3_pool_arg_t   worker_args[K3_POOL_MAX_THREADS];
 	k3ai_task_fn    fn;
+	k3_tid_task_fn  fn_tid;
 	void           *ctx;
 	int             total;
 	int             grain;
 	int             work_threads;
+	uint64_t        dispatch_gen;
 	volatile int32_t ready_count;
 	volatile int32_t worker_vlenb;
 	char            pad0[64];
-	volatile uint64_t gen;
-	char            pad1[64];
-	volatile int32_t  remaining;
-	char            pad2[64];
-	volatile uint64_t single_gen;
-	char            pad3[64];
-	volatile int32_t  single_done;
-	char            pad4[64];
+	k3_worker_slot_t slots[K3_POOL_MAX_THREADS];
 	volatile int32_t  shutdown_tid;
 };
 
 static int k3_read_vlenb(void)
 {
-#ifdef __riscv_vector
+#ifdef __riscv
 	unsigned long v = 0;
-	__asm__ volatile("csrr %0, vlenb" : "=r"(v));
+	/* CSR 0xc22 = vlenb (works even when this TU is compiled without -march=...v) */
+	__asm__ volatile("csrr %0, 0xc22" : "=r"(v));
 	return (int)v;
 #else
 	return 0;
@@ -94,8 +117,12 @@ static void k3_pool_run_chunk(const k3_pool_t *p, int tid)
 	int e = c1 * p->grain;
 	if (e > p->total)
 		e = p->total;
-	if (s < e)
-		p->fn(p->ctx, s, e);
+	if (s < e) {
+		if (p->fn_tid)
+			p->fn_tid(p->ctx, s, e, tid);
+		else
+			p->fn(p->ctx, s, e);
+	}
 }
 
 static void *k3_pool_worker(void *arg)
@@ -112,48 +139,53 @@ static void *k3_pool_worker(void *arg)
 		__atomic_store_n(&p->worker_vlenb, k3_read_vlenb(), __ATOMIC_RELEASE);
 	__atomic_fetch_add(&p->ready_count, 1, __ATOMIC_ACQ_REL);
 
+	k3_worker_slot_t *slot = &p->slots[tid];
 	uint64_t my_gen = 0;
-	uint64_t my_sgen = 0;
 	for (;;) {
 		uint64_t g;
 		int spins = 0;
 		for (;;) {
-			if (tid == 0) {
-				uint64_t sg = __atomic_load_n(&p->single_gen, __ATOMIC_ACQUIRE);
-				if (sg != my_sgen) {
-					p->fn(p->ctx, 0, p->total);
-					my_sgen = sg;
-					__atomic_store_n(&p->single_done, 1, __ATOMIC_RELEASE);
-					spins = 0;
-					continue;
-				}
-			}
-			g = __atomic_load_n(&p->gen, __ATOMIC_ACQUIRE);
+			g = __atomic_load_n(&slot->go_gen, __ATOMIC_ACQUIRE);
 			if (g != my_gen)
 				break;
 			if (__atomic_load_n(&p->shutdown_tid, __ATOMIC_ACQUIRE) == tid)
 				return NULL;
-			if (++spins < 20000000) {
+			int max_spins = p->offload_all ? 20000000 : 2000000;
+			int max_yields = p->offload_all ? 64 : 32;
+			if (++spins < max_spins) {
 				__asm__ volatile("" ::: "memory");
-			} else if (spins < 20010000) {
+			} else if (spins < max_spins + max_yields) {
 				syscall0(SYS_YIELD);
 			} else {
 				usleep(1000);
 			}
 		}
 
-		k3_pool_run_chunk(p, tid);
+		if (p->work_threads == 1) {
+			if (p->fn_tid)
+				p->fn_tid(p->ctx, 0, p->total, 0);
+			else
+				p->fn(p->ctx, 0, p->total);
+		} else {
+			k3_pool_run_chunk(p, tid);
+		}
 
 		my_gen = g;
-		__atomic_fetch_sub(&p->remaining, 1, __ATOMIC_ACQ_REL);
+		__atomic_store_n(&slot->done_gen, g, __ATOMIC_RELEASE);
 	}
 }
 
-static int k3_collect_ai_cores(int out_cores[K3_POOL_MAX_THREADS], int *total_x100_out)
+static int k3_collect_cores(int ai_out[K3_POOL_MAX_THREADS],
+			    int x100_out[K3_POOL_MAX_THREADS],
+			    int *total_x100_out)
 {
 	sys_info_t info;
 	memset(&info, 0, sizeof(info));
 	if (syscall1(SYS_GET_SYS_INFO, (ewokos_addr_t)&info) != 0 || info.cores == 0) {
+		if (x100_out) {
+			for (int i = 0; i < 4; i++)
+				x100_out[i] = i;
+		}
 		if (total_x100_out)
 			*total_x100_out = 4;
 		return 0;
@@ -169,15 +201,25 @@ static int k3_collect_ai_cores(int out_cores[K3_POOL_MAX_THREADS], int *total_x1
 	int n_reg = 0;
 	for (uint32_t i = 0; i < nc; i++) {
 		if ((ai_mask & (1U << i)) != 0U) {
-			if (n_ai < K3_POOL_MAX_THREADS)
-				out_cores[n_ai++] = (int)i;
+			if (ai_out && n_ai < K3_POOL_MAX_THREADS)
+				ai_out[n_ai] = (int)i;
+			n_ai++;
 		} else {
+			if (x100_out && n_reg < K3_POOL_MAX_THREADS)
+				x100_out[n_reg] = (int)i;
 			n_reg++;
 		}
 	}
+	if (n_ai > K3_POOL_MAX_THREADS)
+		n_ai = K3_POOL_MAX_THREADS;
 	if (total_x100_out)
 		*total_x100_out = (n_reg > 0) ? n_reg : 1;
 	return n_ai;
+}
+
+static int k3_collect_ai_cores(int out_cores[K3_POOL_MAX_THREADS], int *total_x100_out)
+{
+	return k3_collect_cores(out_cores, NULL, total_x100_out);
 }
 
 static int k3_want_ai_cores(void)
@@ -207,15 +249,34 @@ static void k3_pool_init(k3_pool_t *p, int nthreads, int use_ai)
 	if (n_ai > 0) {
 		if (nthreads < 1 || nthreads > n_ai)
 			nthreads = n_ai;
+		/* Cluster-contiguous selection across K3's two 4-core A100 clusters:
+		 *   T=1: [8], T=2: [8,12], T=4: [8,9, 12,13], T=8: [8,9,10,11, 12,13,14,15].
+		 * Gives T=2/T=4 both 2MB L2 caches (4MB) while keeping tid=0..k0-1 on Cluster 2
+		 * ([0..N/2)) and tid=k0..nt-1 on Cluster 3 ([N/2..N)) with zero cross-cluster snoop! */
+		int sel_cores[K3_POOL_MAX_THREADS];
+		if (n_ai > 4 && nthreads > 1) {
+			int half = n_ai / 2;
+			int k0 = (nthreads + 1) / 2;
+			if (k0 > half) k0 = half;
+			int k1 = nthreads - k0;
+			int idx = 0;
+			for (int i = 0; i < k0; i++)
+				sel_cores[idx++] = ai_cores[i];
+			for (int i = 0; i < k1; i++)
+				sel_cores[idx++] = ai_cores[half + i];
+		} else {
+			for (int i = 0; i < nthreads; i++)
+				sel_cores[i] = ai_cores[i];
+		}
 		p->offload_all = 1;
 		p->nthreads = nthreads;
 		int spawned = 0;
 		for (int i = 0; i < nthreads; i++) {
-			p->target_cores[i] = ai_cores[i];
+			p->target_cores[i] = sel_cores[i];
 			k3_pool_arg_t *a = &p->worker_args[i];
 			a->pool = p;
 			a->tid = i;
-			a->bind_core = ai_cores[i];
+			a->bind_core = sel_cores[i];
 			if (pthread_create(&p->workers[i], NULL, k3_pool_worker, a) != 0)
 				break;
 			spawned++;
@@ -252,7 +313,7 @@ static void k3_pool_init(k3_pool_t *p, int nthreads, int use_ai)
 		k3_pool_arg_t *a = &p->worker_args[i];
 		a->pool = p;
 		a->tid = i;
-		a->bind_core = -1; /* keep on X100 via core_fetch() */
+		a->bind_core = -1; /* let EwokOS core_fetch() spread across X100 without colliding with main */
 		if (pthread_create(&p->workers[i], NULL, k3_pool_worker, a) != 0) {
 			p->nthreads = i;
 			break;
@@ -285,16 +346,17 @@ static void k3_pool_destroy(k3_pool_t *p)
 	p->offload_all = 0;
 }
 
-static void k3_pool_parallel_for(int total, int grain, k3ai_task_fn fn,
-				 void *ctx, void *pool_ctx)
+static void k3_pool_dispatch(int total, int grain, k3ai_task_fn fn,
+			     k3_tid_task_fn fn_tid, void *ctx, k3_pool_t *p)
 {
-	k3_pool_t *p = (k3_pool_t *)pool_ctx;
 	if (!p || p->nthreads <= 0) {
-		fn(ctx, 0, total);
+		if (fn_tid) fn_tid(ctx, 0, total, 0);
+		else fn(ctx, 0, total);
 		return;
 	}
 	if (!p->offload_all && (p->nthreads <= 1 || total <= grain)) {
-		fn(ctx, 0, total);
+		if (fn_tid) fn_tid(ctx, 0, total, 0);
+		else fn(ctx, 0, total);
 		return;
 	}
 	if (grain < 1)
@@ -304,40 +366,45 @@ static void k3_pool_parallel_for(int total, int grain, k3ai_task_fn fn,
 	if (wt < 1)
 		wt = 1;
 	p->fn = fn;
+	p->fn_tid = fn_tid;
 	p->ctx = ctx;
 	p->total = total;
 	p->grain = grain;
 	p->work_threads = wt;
-	if (p->offload_all && wt == 1) {
-		__atomic_store_n(&p->single_done, 0, __ATOMIC_RELAXED);
-		uint64_t next_sg = __atomic_load_n(&p->single_gen, __ATOMIC_RELAXED) + 1;
-		__atomic_store_n(&p->single_gen, next_sg, __ATOMIC_RELEASE);
+	uint64_t g = ++p->dispatch_gen;
+	int start = p->offload_all ? 0 : 1;
+
+	/* Wake ONLY the [start .. wt-1] workers needed for this launch;
+	 * idle workers never touch shared job state or any cache line. */
+	for (int i = start; i < wt; i++)
+		__atomic_store_n(&p->slots[i].go_gen, g, __ATOMIC_RELEASE);
+
+	if (!p->offload_all)
+		k3_pool_run_chunk(p, 0);
+
+	/* Poll each active worker's private cache-line done_gen (zero atomic RMW contention). */
+	for (int i = start; i < wt; i++) {
 		int spins = 0;
-		while (!__atomic_load_n(&p->single_done, __ATOMIC_ACQUIRE)) {
+		while (__atomic_load_n(&p->slots[i].done_gen, __ATOMIC_ACQUIRE) != g) {
 			if (++spins < 200000) {
 				__asm__ volatile("" ::: "memory");
 			} else {
 				syscall0(SYS_YIELD);
 			}
 		}
-		return;
 	}
-	int remote = p->offload_all ? p->nthreads : (p->nthreads - 1);
-	__atomic_store_n(&p->remaining, remote, __ATOMIC_RELAXED);
-	uint64_t next_gen = __atomic_load_n(&p->gen, __ATOMIC_RELAXED) + 1;
-	__atomic_store_n(&p->gen, next_gen, __ATOMIC_RELEASE);
+}
 
-	if (!p->offload_all)
-		k3_pool_run_chunk(p, 0);
+static void k3_pool_parallel_for(int total, int grain, k3ai_task_fn fn,
+				 void *ctx, void *pool_ctx)
+{
+	k3_pool_dispatch(total, grain, fn, NULL, ctx, (k3_pool_t *)pool_ctx);
+}
 
-	int spins = 0;
-	while (__atomic_load_n(&p->remaining, __ATOMIC_ACQUIRE) > 0) {
-		if (++spins < 200000) {
-			__asm__ volatile("" ::: "memory");
-		} else {
-			syscall0(SYS_YIELD);
-		}
-	}
+static void k3_pool_parallel_for_tid(int total, int grain, k3_tid_task_fn fn_tid,
+				     void *ctx, k3_pool_t *p)
+{
+	k3_pool_dispatch(total, grain, NULL, fn_tid, ctx, p);
 }
 
 /* ---------------- Device State & Unified Host Allocator ---------------- */
@@ -371,6 +438,34 @@ struct k3_repack_entry {
 	void                   *repacked;
 };
 
+/* Unified format-agnostic 32-row tile cache (kuda_rv_rt_t::get_tile_fn):
+ *   - Multi-pointer keys (1..KUDA_RV_MAX_TILE_KEYS) for split weight/scale buffers
+ *   - Compiler-emitted extract_strip_fn callback (zero format knowledge in runtime)
+ *   - Automatic write-invalidation coherence on writable kernel args + memcpy/memset/free
+ *   - Race-free synchronous LRU eviction bounded by K3_RVK_TILE_MAX_MB */
+struct k3_tile_entry {
+	struct k3_tile_entry *next;
+	const void           *keys[KUDA_RV_MAX_TILE_KEYS];
+	size_t                key_spans[KUDA_RV_MAX_TILE_KEYS];
+	uint32_t              nkeys;
+	int32_t               n_rows;
+	int32_t               n_tiles;
+	uint32_t              tile_bytes;
+	uint64_t              tag;
+	int32_t               n_strips;
+	size_t                alloc_bytes;
+	volatile uint64_t     last_use;
+	void                 *raw;
+	uint8_t              *tiles;  /* 64B-aligned: n_strips * n_tiles * tile_bytes */
+	uint8_t              *ready;  /* per-strip state: 0=empty, 1=packing, 2=ready */
+};
+
+#define K3_TILE_ALLOC_TRACK 32
+struct k3_tile_alloc_span {
+	uintptr_t base;
+	uintptr_t end;
+};
+
 #define K3_KV16_MAX 64
 
 struct k3_kv16_entry {
@@ -399,6 +494,16 @@ struct k3_ctx {
 	int                     use_q8k;     /* -1: auto (real models >= 1024), 0: F32, 1: Q8K/IME2 */
 	int                     use_repack;  /* 1: lazy offline Q4_K/Q4_0/Q4_1 IME2 i4 repack cache */
 	int                     use_f16_kv;  /* 1: transparent FP16 KV shadow cache (2x less KV BW!) */
+	int                     force_compiled; /* 0: libk3ai, 1: pure RVK, 2: hybrid RVK + IME2 */
+	int                     rvk_fast_quant; /* 1: allow A100 IME2 quantized-act fast path (K3_RVK_FAST_QUANT) */
+	kuda_rv_rt_t            rv_rt;
+	uint8_t                *rv_smem_raw; /* DRAM per-worker _smem fallback pool (lazy) */
+	uint8_t                *rv_smem_base;
+	uint8_t                *rv_tcm_base;      /* user VA of mapped A100 TCM (NULL = DRAM) */
+	uint64_t                rv_tcm_paddr;     /* physical base of K3 A100 TCM */
+	uint32_t                rv_tcm_map_bytes; /* mapped TCM size in bytes */
+	uint32_t                rv_tcm_blk_bytes; /* per-core TCM block size (384 KiB on K3) */
+	uint32_t                rv_tcm_blk_num;   /* number of TCM blocks (8 on K3) */
 	k3ai_block_q8_k_t      *q8k_scratch;
 	int                     q8k_cap_blocks;
 	k3ai_block_q8_0_t      *q8_0_scratch;
@@ -416,6 +521,16 @@ struct k3_ctx {
 	int                     a_hp_cache_kind;  /* slot 0: 0:none, 1:q4_0, 2:q4k/q4_1 */
 	int                     a_hp2_cache_kind; /* slot 1: 0:none, 3:q8_0, 4:q5k, 5:q6k */
 	struct k3_repack_entry *repack_ht[K3_REPACK_BUCKETS];
+	struct k3_tile_entry   *tile_ht[K3_REPACK_BUCKETS];
+	volatile int32_t        tile_lock;
+	int32_t                 tile_count;
+	size_t                  tile_mem_bytes;
+	size_t                  tile_mem_cap;
+	uint64_t                tile_lru_clock;
+	struct k3_tile_alloc_span *tile_allocs;
+	int                     n_tile_allocs;
+	int                     cap_tile_allocs;
+	uintptr_t               tile_clean_wptr[32];
 	struct k3_kv16_entry    kv16[K3_KV16_MAX];
 	int                     n_kv16;
 };
@@ -431,7 +546,9 @@ static int k3_query_cores(void)
 	int ai_cores[K3_POOL_MAX_THREADS];
 	int n_x100 = 4;
 	int n_ai = k3_want_ai_cores() ? k3_collect_ai_cores(ai_cores, &n_x100) : 0;
-	int c = (n_ai > 0) ? n_ai : n_x100;
+	/* Reserve 1 X100 core for EwokOS kernel/eth0/sshd when running on X100 to prevent
+	 * OS preemption tail latency; dedicated A100 AI cores (8..15) can all be used. */
+	int c = (n_ai > 0) ? n_ai : (n_x100 > 1 ? n_x100 - 1 : 1);
 	return (c > K3_POOL_MAX_THREADS) ? K3_POOL_MAX_THREADS : c;
 }
 
@@ -597,6 +714,341 @@ static void k3_repack_clear_all(struct k3_ctx *kc)
 			e = nx;
 		}
 	}
+}
+
+static void k3_tile_track_span(struct k3_ctx *kc, uintptr_t ab, uintptr_t ae)
+{
+	if (!kc || ab >= ae)
+		return;
+	/* Clear clean-wptr cache whenever tracked cached spans change */
+	memset(kc->tile_clean_wptr, 0, sizeof(kc->tile_clean_wptr));
+	/* Binary search insertion point in sorted, merged [base, end) array */
+	int lo = 0, hi = kc->n_tile_allocs;
+	while (lo < hi) {
+		int mid = lo + ((hi - lo) >> 1);
+		if (kc->tile_allocs[mid].base < ab)
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+	/* Check if already covered by previous or current span */
+	if (lo > 0 && kc->tile_allocs[lo - 1].end >= ab) {
+		if (ae <= kc->tile_allocs[lo - 1].end)
+			return;
+		kc->tile_allocs[lo - 1].end = ae;
+		lo--;
+	} else {
+		if (kc->n_tile_allocs == kc->cap_tile_allocs) {
+			int ncap = (kc->cap_tile_allocs > 0) ? (kc->cap_tile_allocs * 2) : 64;
+			struct k3_tile_alloc_span *na = (struct k3_tile_alloc_span *)realloc(
+				kc->tile_allocs, (size_t)ncap * sizeof(*na));
+			if (!na)
+				return;
+			kc->tile_allocs = na;
+			kc->cap_tile_allocs = ncap;
+		}
+		if (lo < kc->n_tile_allocs)
+			memmove(&kc->tile_allocs[lo + 1], &kc->tile_allocs[lo],
+				(size_t)(kc->n_tile_allocs - lo) * sizeof(*kc->tile_allocs));
+		kc->tile_allocs[lo].base = ab;
+		kc->tile_allocs[lo].end  = ae;
+		kc->n_tile_allocs++;
+	}
+	/* Merge any subsequent overlapping or adjacent spans */
+	while (lo + 1 < kc->n_tile_allocs && kc->tile_allocs[lo].end >= kc->tile_allocs[lo + 1].base) {
+		if (kc->tile_allocs[lo + 1].end > kc->tile_allocs[lo].end)
+			kc->tile_allocs[lo].end = kc->tile_allocs[lo + 1].end;
+		if (lo + 2 < kc->n_tile_allocs)
+			memmove(&kc->tile_allocs[lo + 1], &kc->tile_allocs[lo + 2],
+				(size_t)(kc->n_tile_allocs - lo - 2) * sizeof(*kc->tile_allocs));
+		kc->n_tile_allocs--;
+	}
+}
+
+static void k3_tile_rebuild_allocs(struct k3_ctx *kc)
+{
+	kc->n_tile_allocs = 0;
+	memset(kc->tile_clean_wptr, 0, sizeof(kc->tile_clean_wptr));
+	for (unsigned b = 0; b < K3_REPACK_BUCKETS; b++) {
+		for (struct k3_tile_entry *e = kc->tile_ht[b]; e; e = e->next) {
+			for (uint32_t k = 0; k < e->nkeys; k++) {
+				uintptr_t kp = (uintptr_t)e->keys[k];
+				uintptr_t ab = kp, ae = kp + e->key_spans[k];
+				for (const struct k3_alloc *a = kc->allocs; a; a = a->next) {
+					uintptr_t base = k3_alloc_base(a);
+					if (kp >= base && kp - base < a->size) {
+						ab = base;
+						ae = base + a->size;
+						break;
+					}
+				}
+				k3_tile_track_span(kc, ab, ae);
+			}
+		}
+	}
+}
+
+static void k3_tile_invalidate_range(struct k3_ctx *kc, uintptr_t start, size_t len)
+{
+	if (!kc || len == 0 || kc->tile_count == 0)
+		return;
+	uintptr_t end = start + len;
+	int removed = 0;
+	for (unsigned b = 0; b < K3_REPACK_BUCKETS; b++) {
+		struct k3_tile_entry **pp = &kc->tile_ht[b];
+		while (*pp) {
+			struct k3_tile_entry *e = *pp;
+			int hit = 0;
+			for (uint32_t k = 0; k < e->nkeys; k++) {
+				uintptr_t p = (uintptr_t)e->keys[k];
+				uintptr_t pe = p + e->key_spans[k];
+				if ((p >= start && p < end) || (e->key_spans[k] > 0 && start >= p && start < pe)) {
+					hit = 1;
+					break;
+				}
+			}
+			if (hit) {
+				*pp = e->next;
+				kc->tile_count--;
+				kc->tile_mem_bytes -= e->alloc_bytes;
+				free(e->raw);
+				free(e->ready);
+				free(e);
+				removed = 1;
+			} else {
+				pp = &e->next;
+			}
+		}
+	}
+	if (removed)
+		k3_tile_rebuild_allocs(kc);
+}
+
+static void k3_tile_invalidate_ptr(struct k3_ctx *kc, uintptr_t ptr)
+{
+	if (!kc || ptr == 0 || kc->tile_count == 0)
+		return;
+	/* O(1) fast path: recently checked non-aliasing writable pointer */
+	unsigned cslot = (unsigned)((ptr >> 6) & 31u);
+	if (kc->tile_clean_wptr[cslot] == ptr)
+		return;
+	/* O(log N) binary search over sorted merged cached allocation spans */
+	int lo = 0, hi = kc->n_tile_allocs;
+	while (lo < hi) {
+		int mid = lo + ((hi - lo) >> 1);
+		if (kc->tile_allocs[mid].end <= ptr)
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+	if (lo >= kc->n_tile_allocs || ptr < kc->tile_allocs[lo].base) {
+		kc->tile_clean_wptr[cslot] = ptr;
+		return;
+	}
+	/* Resolve full containing allocation extent from ptr to alloc_end */
+	size_t span = 0;
+	for (const struct k3_alloc *a = kc->allocs; a; a = a->next) {
+		uintptr_t base = k3_alloc_base(a);
+		if (ptr >= base && ptr - base < a->size) {
+			span = a->size - (size_t)(ptr - base);
+			break;
+		}
+	}
+	if (span == 0)
+		span = 1;
+	k3_tile_invalidate_range(kc, ptr, span);
+}
+
+static void k3_tile_evict_lru_if_needed(struct k3_ctx *kc)
+{
+	if (!kc || kc->tile_mem_cap == 0 || kc->tile_mem_bytes <= kc->tile_mem_cap)
+		return;
+	size_t target = (kc->tile_mem_cap * 3u) / 4u;
+	int removed = 0;
+	while (kc->tile_mem_bytes > target && kc->tile_count > 0) {
+		struct k3_tile_entry **victim_pp = NULL;
+		uint64_t oldest = UINT64_MAX;
+		for (unsigned b = 0; b < K3_REPACK_BUCKETS; b++) {
+			for (struct k3_tile_entry **pp = &kc->tile_ht[b]; *pp; pp = &(*pp)->next) {
+				uint64_t lu = __atomic_load_n(&(*pp)->last_use, __ATOMIC_RELAXED);
+				if (lu < oldest) {
+					oldest = lu;
+					victim_pp = pp;
+				}
+			}
+		}
+		if (!victim_pp)
+			break;
+		struct k3_tile_entry *v = *victim_pp;
+		*victim_pp = v->next;
+		kc->tile_count--;
+		kc->tile_mem_bytes -= v->alloc_bytes;
+		free(v->raw);
+		free(v->ready);
+		free(v);
+		removed = 1;
+	}
+	if (removed)
+		k3_tile_rebuild_allocs(kc);
+}
+
+static void k3_tile_clear_all(struct k3_ctx *kc)
+{
+	if (!kc)
+		return;
+	for (unsigned b = 0; b < K3_REPACK_BUCKETS; b++) {
+		struct k3_tile_entry *e = kc->tile_ht[b];
+		kc->tile_ht[b] = NULL;
+		while (e) {
+			struct k3_tile_entry *nx = e->next;
+			free(e->raw);
+			free(e->ready);
+			free(e);
+			e = nx;
+		}
+	}
+	kc->tile_count = 0;
+	kc->tile_mem_bytes = 0;
+	free(kc->tile_allocs);
+	kc->tile_allocs = NULL;
+	kc->n_tile_allocs = 0;
+	kc->cap_tile_allocs = 0;
+	memset(kc->tile_clean_wptr, 0, sizeof(kc->tile_clean_wptr));
+}
+
+static inline int k3_tile_entry_match(const struct k3_tile_entry *cur,
+				      const void *const *keys, uint32_t nkeys,
+				      int32_t n_rows, int32_t n_tiles,
+				      uint32_t tile_bytes, uint64_t tag)
+{
+	if (cur->nkeys != nkeys || cur->n_rows != n_rows ||
+	    cur->n_tiles != n_tiles || cur->tile_bytes != tile_bytes ||
+	    cur->tag != tag)
+		return 0;
+	for (uint32_t k = 0; k < nkeys; k++) {
+		if (cur->keys[k] != keys[k])
+			return 0;
+	}
+	return 1;
+}
+
+static const void *k3_rv_get_tile(void *rt_ctx,
+				  const void *const *keys, const size_t *key_spans,
+				  uint32_t nkeys,
+				  int32_t n_rows, int32_t n_tiles, uint32_t tile_bytes,
+				  uint64_t tag,
+				  void (*extract_strip_fn)(const void *params, int32_t row0,
+							   uint8_t *strip_dst),
+				  const void *params,
+				  int32_t r0, int32_t r1)
+{
+	struct k3_ctx *kc = (struct k3_ctx *)rt_ctx;
+	if (!kc || !kc->use_repack || !keys || nkeys == 0 || nkeys > KUDA_RV_MAX_TILE_KEYS ||
+	    !keys[0] || !extract_strip_fn || n_rows < 32 || n_tiles <= 0 || tile_bytes == 0)
+		return NULL;
+
+	int32_t n_strips = n_rows / 32;
+	int32_t s0 = (r0 > 0) ? (r0 / 32) : 0;
+	int32_t s1 = (r1 / 32);
+	if (s1 > n_strips)
+		s1 = n_strips;
+	if (s0 >= s1)
+		return NULL;
+
+	unsigned h = k3_repack_hash(keys[0]);
+	struct k3_tile_entry *e = NULL;
+	for (struct k3_tile_entry *cur = __atomic_load_n(&kc->tile_ht[h], __ATOMIC_ACQUIRE);
+	     cur; cur = cur->next) {
+		if (k3_tile_entry_match(cur, keys, nkeys, n_rows, n_tiles, tile_bytes, tag)) {
+			e = cur;
+			break;
+		}
+	}
+
+	if (!e) {
+		while (__atomic_exchange_n(&kc->tile_lock, 1, __ATOMIC_ACQUIRE) != 0)
+			__asm__ volatile("" ::: "memory");
+		for (struct k3_tile_entry *cur = kc->tile_ht[h]; cur; cur = cur->next) {
+			if (k3_tile_entry_match(cur, keys, nkeys, n_rows, n_tiles, tile_bytes, tag)) {
+				e = cur;
+				break;
+			}
+		}
+		if (!e) {
+			size_t total_bytes = (size_t)n_strips * (size_t)n_tiles * (size_t)tile_bytes;
+			if (kc->tile_mem_cap > 0 && total_bytes > kc->tile_mem_cap) {
+				__atomic_store_n(&kc->tile_lock, 0, __ATOMIC_RELEASE);
+				return NULL;
+			}
+			struct k3_tile_entry *ne = (struct k3_tile_entry *)calloc(1, sizeof(*ne));
+			void *raw = ne ? malloc(total_bytes + 64u) : NULL;
+			uint8_t *ready = raw ? (uint8_t *)calloc((size_t)n_strips, 1u) : NULL;
+			if (ne && raw && ready) {
+				ne->nkeys       = nkeys;
+				ne->n_rows      = n_rows;
+				ne->n_tiles     = n_tiles;
+				ne->tile_bytes  = tile_bytes;
+				ne->tag         = tag;
+				ne->n_strips    = n_strips;
+				ne->alloc_bytes = total_bytes;
+				ne->last_use    = kc->tile_lru_clock;
+				ne->raw         = raw;
+				ne->tiles       = (uint8_t *)(((uintptr_t)raw + 63u) & ~(uintptr_t)63u);
+				ne->ready       = ready;
+				for (uint32_t k = 0; k < nkeys; k++) {
+					uintptr_t kp = (uintptr_t)keys[k];
+					size_t sp = (key_spans && key_spans[k] > 0) ? key_spans[k] : 0;
+					uintptr_t ab = kp, ae = kp + sp;
+					for (const struct k3_alloc *a = kc->allocs; a; a = a->next) {
+						uintptr_t base = k3_alloc_base(a);
+						if (kp >= base && kp - base < a->size) {
+							ab = base;
+							ae = base + a->size;
+							if (sp == 0)
+								sp = (size_t)(ae - kp);
+							break;
+						}
+					}
+					if (sp == 0)
+						sp = 1;
+					ne->keys[k] = keys[k];
+					ne->key_spans[k] = sp;
+					k3_tile_track_span(kc, ab, ae);
+				}
+				ne->next = kc->tile_ht[h];
+				kc->tile_count++;
+				kc->tile_mem_bytes += total_bytes;
+				__atomic_store_n(&kc->tile_ht[h], ne, __ATOMIC_RELEASE);
+				e = ne;
+			} else {
+				free(ready);
+				free(raw);
+				free(ne);
+			}
+		}
+		__atomic_store_n(&kc->tile_lock, 0, __ATOMIC_RELEASE);
+		if (!e)
+			return NULL;
+	} else {
+		__atomic_store_n(&e->last_use, kc->tile_lru_clock, __ATOMIC_RELAXED);
+	}
+
+	size_t strip_bytes = (size_t)n_tiles * (size_t)tile_bytes;
+	for (int32_t s = s0; s < s1; s++) {
+		uint8_t st = __atomic_load_n(&e->ready[s], __ATOMIC_ACQUIRE);
+		if (st == 2u)
+			continue;
+		uint8_t expected = 0u;
+		if (__atomic_compare_exchange_n(&e->ready[s], &expected, 1u, 0,
+						__ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+			extract_strip_fn(params, s * 32, e->tiles + (size_t)s * strip_bytes);
+			__atomic_store_n(&e->ready[s], 2u, __ATOMIC_RELEASE);
+		} else {
+			while (__atomic_load_n(&e->ready[s], __ATOMIC_ACQUIRE) != 2u)
+				__asm__ volatile("" ::: "memory");
+		}
+	}
+	return e->tiles;
 }
 
 static void k3_kv16_clear_all(struct k3_ctx *kc)
@@ -1398,6 +1850,97 @@ static CUresult k3_device_total_mem(CUdevice dev, size_t *bytes)
 	return KUDA_SUCCESS;
 }
 
+#define K3_TCM_DEFAULT_BLK_BYTES (384u * 1024u)
+#define K3_TCM_DEFAULT_NUM_BLKS  8u
+
+static void k3_tcm_init(struct k3_ctx *kc)
+{
+	const char *env_tcm = getenv("K3_RVK_TCM");
+	if (env_tcm && *env_tcm && atoi(env_tcm) == 0)
+		return;
+	if (!kc->pool.offload_all)
+		return;
+
+	sys_info_t info;
+	memset(&info, 0, sizeof(info));
+	if (syscall1(SYS_GET_SYS_INFO, (ewokos_addr_t)&info) != 0)
+		return;
+
+	uint64_t pa = 0;
+	uint32_t sz = 0;
+	uint32_t blk = 0;
+	k3_platform_data_t pd;
+	memcpy(&pd, info.platform_data, sizeof(pd));
+	if (pd.magic == K3_PLATFORM_DATA_MAGIC && pd.tcm_paddr != 0 && pd.tcm_size != 0) {
+		pa = pd.tcm_paddr;
+		sz = pd.tcm_size;
+		blk = pd.tcm_block_size;
+	}
+
+	const char *env_pa = getenv("K3_TCM_PHYS");
+	if (env_pa && *env_pa) {
+		pa = strtoull(env_pa, NULL, 0);
+		if (sz == 0)
+			sz = K3_TCM_DEFAULT_BLK_BYTES * K3_TCM_DEFAULT_NUM_BLKS;
+		if (blk == 0)
+			blk = K3_TCM_DEFAULT_BLK_BYTES;
+	}
+	const char *env_sz = getenv("K3_TCM_SIZE");
+	if (env_sz && *env_sz)
+		sz = (uint32_t)strtoul(env_sz, NULL, 0);
+	const char *env_blk = getenv("K3_TCM_BLK_BYTES");
+	if (env_blk && *env_blk)
+		blk = (uint32_t)strtoul(env_blk, NULL, 0);
+
+	if (pa == 0 || sz < 4096u)
+		return;
+	if (blk == 0 || blk > sz)
+		blk = (sz >= K3_TCM_DEFAULT_BLK_BYTES * K3_TCM_DEFAULT_NUM_BLKS)
+		      ? K3_TCM_DEFAULT_BLK_BYTES : sz;
+	uint32_t nblk = sz / blk;
+	if (nblk == 0)
+		return;
+
+	/* Place TCM 32 MB below DL_WINDOW_BASE (kernel_base - 1440 MB) so it never
+	 * overlaps heap (even multi-GB LLM weights), DL_WINDOW, SHM, or stack. */
+	uint64_t tcm_va = 0x58000000ULL;
+	if (info.kernel_base > (1536ULL << 20))
+		tcm_va = (info.kernel_base - (1440ULL << 20)) & ~0xFFFFFULL;
+
+	ewokos_addr_t mapped = syscall3(SYS_MEM_MAP_NOCACHE,
+					(ewokos_addr_t)tcm_va,
+					(ewokos_addr_t)pa,
+					(ewokos_addr_t)sz);
+	if (mapped != (ewokos_addr_t)tcm_va) {
+		if (env_tcm && atoi(env_tcm) != 0)
+			fprintf(stderr, "k3_kuda: TCM map failed (pa=0x%llx sz=0x%x), using DRAM fallback\n",
+				(unsigned long long)pa, sz);
+		return;
+	}
+	kc->rv_tcm_base      = (uint8_t *)(uintptr_t)tcm_va;
+	kc->rv_tcm_paddr     = pa;
+	kc->rv_tcm_map_bytes = sz;
+	kc->rv_tcm_blk_bytes = blk;
+	kc->rv_tcm_blk_num   = nblk;
+	if (env_tcm && atoi(env_tcm) != 0)
+		fprintf(stderr, "k3_kuda: A100 TCM enabled: va=%p pa=0x%llx %u x %u KiB\n",
+			(void *)kc->rv_tcm_base, (unsigned long long)pa, nblk, blk / 1024u);
+}
+
+static void k3_tcm_fini(struct k3_ctx *kc)
+{
+	if (kc->rv_tcm_base && kc->rv_tcm_map_bytes) {
+		(void)syscall3(SYS_MEM_UNMAP,
+			       (ewokos_addr_t)(uintptr_t)kc->rv_tcm_base,
+			       (ewokos_addr_t)kc->rv_tcm_map_bytes, 0);
+	}
+	kc->rv_tcm_base = NULL;
+	kc->rv_tcm_paddr = 0;
+	kc->rv_tcm_map_bytes = 0;
+	kc->rv_tcm_blk_bytes = 0;
+	kc->rv_tcm_blk_num = 0;
+}
+
 static CUresult k3_ctx_create(CUcontext ctx)
 {
 	struct k3_ctx *kc = (struct k3_ctx *)calloc(1, sizeof(*kc));
@@ -1414,6 +1957,47 @@ static CUresult k3_ctx_create(CUcontext ctx)
 	kc->use_repack = (rep_env && *rep_env) ? (atoi(rep_env) != 0 ? 1 : 0) : 1;
 	const char *f16kv_env = getenv("K3_F16_KV");
 	kc->use_f16_kv = (f16kv_env && *f16kv_env) ? (atoi(f16kv_env) != 0 ? 1 : 0) : -1;
+	const char *fc_env = getenv("K3_KUDA_FORCE_COMPILED");
+	kc->force_compiled = (fc_env && *fc_env) ? atoi(fc_env) : 0;
+	const char *fq_env = getenv("K3_RVK_FAST_QUANT");
+	kc->rvk_fast_quant = (fq_env && *fq_env) ? (atoi(fq_env) != 0 ? 1 : 0) : 1;
+	size_t tmem = k3_total_mem();
+	size_t def_cap = tmem / 4u;
+	if (def_cap > (size_t)1536u << 20)
+		def_cap = (size_t)1536u << 20;
+	const char *tm_env = getenv("K3_RVK_TILE_MAX_MB");
+	kc->tile_mem_cap = (tm_env && *tm_env) ? ((size_t)strtoull(tm_env, NULL, 0) << 20) : def_cap;
+	kc->rv_rt.version      = KUDA_RV_RT_VERSION;
+	kc->rv_rt.expf_fn      = expf;
+	kc->rv_rt.exp2f_fn     = exp2f;
+	kc->rv_rt.logf_fn      = logf;
+	kc->rv_rt.log2f_fn     = log2f;
+	kc->rv_rt.log10f_fn    = log10f;
+	kc->rv_rt.sinf_fn      = sinf;
+	kc->rv_rt.cosf_fn      = cosf;
+	kc->rv_rt.tanf_fn      = tanf;
+	kc->rv_rt.asinf_fn     = asinf;
+	kc->rv_rt.acosf_fn     = acosf;
+	kc->rv_rt.atanf_fn     = atanf;
+	kc->rv_rt.atan2f_fn    = atan2f;
+	kc->rv_rt.sinhf_fn     = sinhf;
+	kc->rv_rt.coshf_fn     = coshf;
+	kc->rv_rt.tanhf_fn     = tanhf;
+	kc->rv_rt.powf_fn      = powf;
+	kc->rv_rt.erff_fn      = erff;
+	kc->rv_rt.cbrtf_fn     = cbrtf;
+	kc->rv_rt.hypotf_fn    = hypotf;
+	kc->rv_rt.floorf_fn    = floorf;
+	kc->rv_rt.ceilf_fn     = ceilf;
+	kc->rv_rt.roundf_fn    = roundf;
+	kc->rv_rt.truncf_fn    = truncf;
+	kc->rv_rt.rintf_fn     = rintf;
+	kc->rv_rt.fmodf_fn     = fmodf;
+	kc->rv_rt.copysignf_fn = copysignf;
+	kc->rv_rt.rt_ctx       = kc;
+	kc->rv_rt.get_tile_fn  = k3_rv_get_tile;
+	kc->rv_rt.hw_caps      = RVK_CAP_RVV10 | RVK_CAP_ZVFH | RVK_CAP_ZICBOP;
+	k3_tcm_init(kc);
 	k3ai_set_executor(&kc->exec);
 	ctx->be_priv = kc;
 	return KUDA_SUCCESS;
@@ -1427,7 +2011,10 @@ static CUresult k3_ctx_destroy(CUcontext ctx)
 	k3ai_set_executor(NULL);
 	k3_pool_destroy(&kc->pool);
 	k3_repack_clear_all(kc);
+	k3_tile_clear_all(kc);
 	k3_kv16_clear_all(kc);
+	k3_tcm_fini(kc);
+	free(kc->rv_smem_raw);
 	free(kc->q8k_scratch);
 	free(kc->q8_0_scratch);
 	free(kc->q4_0_a_hp_raw);
@@ -1453,10 +2040,367 @@ static unsigned k3_align(unsigned off, unsigned sz)
 	return (off + sz - 1) & ~(sz - 1);
 }
 
+/* ---------------- Dynamic RVK (RV64+RVV PIC) Loader & Launcher ---------------- */
+
+#define K3_RVK_MOD_MAGIC 0x52564B4Du /* "MKVR" */
+#define K3_RVK_SMEM_SLOT_BYTES (1024u * 1024u)
+
+struct k3_rvk_mod {
+	uint32_t         magic;
+	void            *exec_base;
+	unsigned int     exec_size;
+	int              used_mmap;
+	uint32_t         isa_flags;
+	uint32_t         nkernels;
+	uint32_t         flags[KUDA_MAX_KERNELS];
+	uint32_t         writable_ptr_mask[KUDA_MAX_KERNELS];
+	kuda_rv_block_fn entry_fns[KUDA_MAX_KERNELS];
+};
+
+static CUresult k3_rvk_load_image(CUmodule mod, const void *image, size_t size_hint)
+{
+	const uint8_t *img = (const uint8_t *)image;
+	struct rvk_header h;
+	if (size_hint < sizeof(h))
+		return KUDA_ERROR_INVALID_IMAGE;
+	memcpy(&h, img, sizeof(h));
+	if (h.magic != RVK_MAGIC || h.version != RVK_VERSION ||
+	    h.header_bytes != sizeof(h) || h.kernel_count == 0 ||
+	    h.kernel_count > KUDA_MAX_KERNELS || h.code_size == 0 ||
+	    h.code_size > (32u << 20))
+		return KUDA_ERROR_INVALID_IMAGE;
+	if (size_hint != (size_t)-1 && h.total_bytes > size_hint)
+		return KUDA_ERROR_INVALID_IMAGE;
+	size_t recs_end = sizeof(h) + (size_t)h.kernel_count * sizeof(struct rvk_kernel_record);
+	if (h.code_offset < recs_end ||
+	    (uint64_t)h.code_offset + h.code_size > h.total_bytes)
+		return KUDA_ERROR_INVALID_IMAGE;
+
+	struct k3_rvk_mod *rm = (struct k3_rvk_mod *)calloc(1, sizeof(*rm));
+	if (!rm)
+		return KUDA_ERROR_OUT_OF_MEMORY;
+
+	void *exec = sys_mmap_anon((unsigned int)h.code_size, PROT_READ | PROT_WRITE);
+	int used_mmap = 1;
+	if (!exec) {
+		/* Older kernel without DL_WINDOW: fall back to RWX heap */
+		exec = malloc(h.code_size);
+		used_mmap = 0;
+	}
+	if (!exec) {
+		free(rm);
+		return KUDA_ERROR_OUT_OF_MEMORY;
+	}
+	memcpy(exec, img + h.code_offset, h.code_size);
+	if (used_mmap) {
+		if (sys_mprotect(exec, (unsigned int)h.code_size, PROT_READ | PROT_EXEC) != 0) {
+			sys_munmap(exec, (unsigned int)h.code_size);
+			free(rm);
+			return KUDA_ERROR_INVALID_IMAGE;
+		}
+	}
+	/* Publish newly written machine code across all 16 harts (X100 + A100) */
+	sys_cache_sync(exec, (unsigned int)h.code_size);
+
+	rm->magic     = K3_RVK_MOD_MAGIC;
+	rm->exec_base = exec;
+	rm->exec_size = (unsigned int)h.code_size;
+	rm->used_mmap = used_mmap;
+	rm->isa_flags = h.isa_flags;
+	rm->nkernels  = h.kernel_count;
+
+	for (uint32_t i = 0; i < h.kernel_count; i++) {
+		struct rvk_kernel_record rec;
+		struct kuda_kernel_info *k = &mod->kernels[i];
+		memcpy(&rec, img + sizeof(h) + (size_t)i * sizeof(rec), sizeof(rec));
+		if (rec.entry_offset >= h.code_size || (rec.entry_offset & 1u) ||
+		    rec.nparams > KUDA_MAX_PARAMS) {
+			if (used_mmap) sys_munmap(exec, (unsigned int)h.code_size);
+			else free(exec);
+			free(rm);
+			return KUDA_ERROR_INVALID_IMAGE;
+		}
+		memcpy(k->name, rec.name, KUDA_NAME_MAX - 1);
+		k->name[KUDA_NAME_MAX - 1] = '\0';
+		k->nparams     = rec.nparams;
+		k->param_base  = 0x160;
+		k->param_total = rec.param_total;
+		k->shared_size = rec.shared_size;
+		uint32_t wmask = 0u;
+		for (uint16_t p = 0; p < rec.nparams; p++) {
+			k->params[p].ordinal = rec.params[p].ordinal;
+			k->params[p].offset  = rec.params[p].offset;
+			k->params[p].size    = rec.params[p].size;
+			if ((rec.params[p].kind & 0xFFu) == RVK_ARG_POINTER &&
+			    (rec.params[p].kind & RVK_ARG_WRITABLE) && p < 32u)
+				wmask |= (1u << p);
+		}
+		rm->flags[i]             = rec.flags;
+		rm->writable_ptr_mask[i] = wmask;
+		rm->entry_fns[i]         = (kuda_rv_block_fn)((uintptr_t)exec + rec.entry_offset);
+	}
+
+	mod->nkernels   = (int)h.kernel_count;
+	mod->arch       = (int)KUDA_ARCH_RV64;
+	mod->image_copy = malloc(1);
+	if (!mod->image_copy) {
+		if (used_mmap) sys_munmap(exec, (unsigned int)h.code_size);
+		else free(exec);
+		free(rm);
+		return KUDA_ERROR_OUT_OF_MEMORY;
+	}
+	mod->be_priv = rm;
+	return KUDA_SUCCESS;
+}
+
+typedef struct {
+	kuda_rv_block_fn     fn;
+	const void          *params;
+	kuda_rv_dim_t        dim;
+	const kuda_rv_rt_t  *rt;
+	struct k3_ctx       *kc;
+	const k3_pool_t     *target;
+	void                *shared_smem; /* non-NULL for RVK_FLAG_SPLIT_RED 2-phase reductions */
+	uint32_t             gx;
+	uint32_t             gxy;
+	int                  need_smem;
+	int                  use_tcm;
+} k3_rvk_launch_ctx_t;
+
+static void k3_rvk_worker_range(void *arg, int b0, int b1, int tid)
+{
+	const k3_rvk_launch_ctx_t *lc = (const k3_rvk_launch_ctx_t *)arg;
+	void *smem = lc->shared_smem;
+	if (!smem && lc->need_smem && tid >= 0 && tid < K3_POOL_MAX_THREADS) {
+		if (lc->use_tcm && lc->kc->rv_tcm_base) {
+			int core = lc->target->target_cores[tid];
+			/* K3 A100 harts 8..15 map 1-to-1 to TCM blocks 0..7 */
+			uint32_t blk_id = (core >= 8) ? (uint32_t)(core - 8) : (uint32_t)tid;
+			if (blk_id < lc->kc->rv_tcm_blk_num)
+				smem = lc->kc->rv_tcm_base + (size_t)blk_id * lc->kc->rv_tcm_blk_bytes;
+		}
+		if (!smem && lc->kc->rv_smem_base)
+			smem = lc->kc->rv_smem_base + (size_t)tid * K3_RVK_SMEM_SLOT_BYTES;
+	}
+	for (int b = b0; b < b1; b++) {
+		uint32_t bz = (uint32_t)b / lc->gxy;
+		uint32_t rem = (uint32_t)b - bz * lc->gxy;
+		uint32_t by = rem / lc->gx;
+		uint32_t bx = rem - by * lc->gx;
+		lc->fn(lc->params, &lc->dim, bx, by, bz, smem, lc->rt);
+	}
+}
+
+static int k3_is_ime2_matrix_op(int be_id)
+{
+	switch (be_id) {
+	case K3_OP_GEMM:
+	case K3_OP_Q4K_GEMV:
+	case K3_OP_Q4K_GEMV2:
+	case K3_OP_Q4K_GEMVC3:
+	case K3_OP_Q4K_GEMV3:
+	case K3_OP_Q4K_GEMV3X2:
+	case K3_OP_Q6K_GEMV:
+	case K3_OP_Q6K_GEMV2:
+	case K3_OP_Q6K_GEMVC3:
+	case K3_OP_Q6K_GEMV3:
+	case K3_OP_Q5K_GEMV:
+	case K3_OP_Q8_0_GEMV:
+	case K3_OP_Q4_0_GEMV:
+	case K3_OP_Q4_0_GEMV2:
+	case K3_OP_Q4_0_GEMVC3:
+	case K3_OP_Q4_0_GEMV3:
+	case K3_OP_Q4_0_GEMV3X2:
+	case K3_OP_Q4_1_GEMV:
+	case K3_OP_Q4_1_GEMV2:
+	case K3_OP_Q4_1_GEMVC3:
+	case K3_OP_Q4_0_GEMM:
+	case K3_OP_Q4_1_GEMM:
+	case K3_OP_Q4K_GEMM:
+	case K3_OP_Q5K_GEMM:
+	case K3_OP_Q6K_GEMM:
+	case K3_OP_Q8_0_GEMM:
+	case K3_OP_PREPACK:
+		return 1;
+	default:
+		return 0;
+	}
+}
+
+static CUresult k3_launch_rvk(struct k3_ctx *kc, kuda_rv_block_fn fn,
+			      uint32_t kflags, uint32_t writable_ptr_mask,
+			      const struct kuda_kernel_info *k,
+			      const struct kuda_launch_cfg *cfg)
+{
+	uint64_t gxy = (uint64_t)cfg->grid[0] * (uint64_t)cfg->grid[1];
+	uint64_t total = gxy * (uint64_t)cfg->grid[2];
+	if (total == 0)
+		return KUDA_SUCCESS;
+	if (total > 0x7fffffffULL)
+		return KUDA_ERROR_INVALID_VALUE;
+
+	/* Synchronous cache maintenance before dispatching workers:
+	 *   1. Invalidate any tile cache entry aliased by a writable kernel pointer arg
+	 *   2. Advance LRU clock and evict oldest entries if over K3_RVK_TILE_MAX_MB */
+	kc->tile_lru_clock++;
+	if (kc->tile_count > 0 && writable_ptr_mask != 0u) {
+		for (uint16_t p = 0; p < k->nparams && p < 32u; p++) {
+			if ((writable_ptr_mask & (1u << p)) && k->params[p].size == 8u) {
+				uintptr_t dptr = 0;
+				memcpy(&dptr, (const uint8_t *)cfg->params + k->params[p].offset, sizeof(dptr));
+				if (dptr)
+					k3_tile_invalidate_ptr(kc, dptr);
+			}
+		}
+	}
+	k3_tile_evict_lru_if_needed(kc);
+
+	k3_pool_t *target = &kc->pool;
+
+	/* v5 explicit runtime hardware capability bitmap (vlenb stays pure byte count) */
+	kuda_rv_rt_t launch_rt = kc->rv_rt;
+	launch_rt.hw_caps = (target->worker_vlenb > 0 ? RVK_CAP_RVV10 : 0ULL) |
+			    RVK_CAP_ZVFH | RVK_CAP_ZICBOP |
+			    ((target->offload_all && target->worker_vlenb >= 128 &&
+			      k3ai_get_ime2() && kc->rvk_fast_quant)
+			     ? RVK_CAP_IME2 : 0ULL);
+
+	/* Two-phase multi-core split-reduction for grid=1 associative reductions
+	 * (e.g. argmax_f32): Phase 1 reduces N/wt slices across all wt A100 cores into
+	 * cacheline-padded slots; Phase 2 merges the wt partial results on core 0. */
+	if ((kflags & RVK_FLAG_SPLIT_RED) &&
+	    cfg->grid[0] == 1 && cfg->grid[1] == 1 && cfg->grid[2] == 1 &&
+	    target->nthreads > 1) {
+		uint8_t split_buf[K3_POOL_MAX_THREADS * 64] __attribute__((aligned(64)));
+		uint32_t wt = (uint32_t)target->nthreads;
+		k3_rvk_launch_ctx_t lc;
+		lc.fn                 = fn;
+		lc.params             = cfg->params;
+		lc.dim.grid[0]        = wt;
+		lc.dim.grid[1]        = 1u;
+		lc.dim.grid[2]        = RVK_SPLIT_RED_PHASE1;
+		lc.dim.block[0]       = cfg->block[0];
+		lc.dim.block[1]       = cfg->block[1];
+		lc.dim.block[2]       = cfg->block[2];
+		lc.dim.dyn_smem_bytes = cfg->smem;
+		lc.dim.vlenb          = (uint32_t)target->worker_vlenb;
+		lc.rt                 = &launch_rt;
+		lc.kc                 = kc;
+		lc.target             = target;
+		lc.shared_smem        = split_buf;
+		lc.gx                 = wt;
+		lc.gxy                = wt;
+		lc.need_smem          = 0;
+		lc.use_tcm            = 0;
+		k3_pool_parallel_for_tid((int)wt, 1, k3_rvk_worker_range, &lc, target);
+
+		lc.dim.grid[2]        = RVK_SPLIT_RED_PHASE2;
+		lc.gx                 = 1u;
+		lc.gxy                = 1u;
+		k3_pool_parallel_for_tid(1, 1, k3_rvk_worker_range, &lc, target);
+		return KUDA_SUCCESS;
+	}
+
+	/* Coalesce 1D contiguous grid-stride kernels (RVK_FLAG_GRID_STRIDE) to exact
+	 * worker count (e.g. 8 on 8x A100): eliminates idle A100 cores on small N
+	 * (e.g. grid=4) and eliminates redundant per-block overhead on large N (lm_head). */
+	uint32_t eff_gx = cfg->grid[0];
+	uint32_t eff_bx = cfg->block[0];
+	if ((kflags & RVK_FLAG_GRID_STRIDE) && cfg->grid[1] == 1 && cfg->grid[2] == 1 &&
+	    target->nthreads > 1) {
+		eff_gx = (uint32_t)target->nthreads;
+		gxy    = eff_gx;
+		total  = eff_gx;
+	} else if ((kflags & RVK_FLAG_LINEAR_1D) &&
+		   cfg->grid[1] == 1 && cfg->grid[2] == 1 &&
+		   cfg->block[1] == 1 && cfg->block[2] == 1) {
+		uint64_t total_thr = (uint64_t)cfg->grid[0] * (uint64_t)cfg->block[0];
+		uint32_t wt = (uint32_t)((total_thr + 63ULL) / 64ULL);
+		if (wt < 1u)
+			wt = 1u;
+		if ((int)wt > target->nthreads)
+			wt = (uint32_t)target->nthreads;
+		/* Pick largest divisor <= wt so eff_gx * eff_bx == total_thr exactly */
+		while (wt > 1u && (total_thr % wt) != 0ULL)
+			wt--;
+		if (total_thr / wt <= 0x7fffffffULL) {
+			eff_gx = wt;
+			eff_bx = (uint32_t)(total_thr / wt);
+			gxy    = eff_gx;
+			total  = eff_gx;
+		}
+	}
+
+	int need_smem = (cfg->smem > 0 || k->shared_size > 0 ||
+			 (kflags & (RVK_FLAG_HAS_BARRIER | RVK_FLAG_HAS_SHUFFLE | RVK_FLAG_USES_SMEM)) != 0);
+	int use_tcm = 0;
+	if (need_smem && target->offload_all && kc->rv_tcm_base && kc->rv_tcm_blk_bytes > 0) {
+		size_t req_smem = K3_RVK_SMEM_SLOT_BYTES;
+		if (kflags & RVK_FLAG_COMPACT_SOA) {
+			uint32_t nt = eff_bx * cfg->block[1] * cfg->block[2];
+			uint32_t nt_pad = (nt + 63u) & ~63u;
+			uint32_t bpt = (kflags >> RVK_FLAGS_SOA_SHIFT) & RVK_FLAGS_SOA_MASK;
+			size_t sh_sz = ((size_t)k->shared_size + 63u) & ~(size_t)63u;
+			size_t dyn_sz = ((size_t)cfg->smem + 63u) & ~(size_t)63u;
+			/* 8 KiB headroom covers 64B alignment padding across SoA arrays */
+			req_smem = sh_sz + dyn_sz + (size_t)nt_pad * (size_t)bpt + 8192u;
+		}
+		if (req_smem <= (size_t)kc->rv_tcm_blk_bytes) {
+			use_tcm = 1;
+			for (int i = 0; i < target->nthreads; i++) {
+				int core = target->target_cores[i];
+				uint32_t blk_id = (core >= 8) ? (uint32_t)(core - 8) : (uint32_t)i;
+				if (blk_id >= kc->rv_tcm_blk_num) {
+					use_tcm = 0;
+					break;
+				}
+			}
+		}
+	}
+	if (need_smem && !use_tcm && !kc->rv_smem_base) {
+		size_t pool_sz = (size_t)K3_POOL_MAX_THREADS * K3_RVK_SMEM_SLOT_BYTES;
+		kc->rv_smem_raw = (uint8_t *)malloc(pool_sz + 64);
+		if (!kc->rv_smem_raw)
+			return KUDA_ERROR_OUT_OF_MEMORY;
+		kc->rv_smem_base = (uint8_t *)(((uintptr_t)kc->rv_smem_raw + 63u) & ~(uintptr_t)63u);
+	}
+
+	k3_rvk_launch_ctx_t lc;
+	lc.fn                 = fn;
+	lc.params             = cfg->params;
+	lc.dim.grid[0]        = eff_gx;
+	lc.dim.grid[1]        = cfg->grid[1];
+	lc.dim.grid[2]        = cfg->grid[2];
+	lc.dim.block[0]       = eff_bx;
+	lc.dim.block[1]       = cfg->block[1];
+	lc.dim.block[2]       = cfg->block[2];
+	lc.dim.dyn_smem_bytes = cfg->smem;
+	lc.dim.vlenb          = (uint32_t)target->worker_vlenb;
+	lc.rt                 = &launch_rt;
+	lc.kc                 = kc;
+	lc.target             = target;
+	lc.shared_smem        = NULL;
+	lc.gx                 = eff_gx;
+	lc.gxy                = (uint32_t)gxy;
+	lc.need_smem          = need_smem;
+	lc.use_tcm            = use_tcm;
+
+	k3_pool_parallel_for_tid((int)total, 1, k3_rvk_worker_range, &lc, target);
+	return KUDA_SUCCESS;
+}
+
 CUresult kuda_sim_module_load_image(CUmodule mod, const void *image, size_t size_hint)
 {
 	if (!image || size_hint == 0)
 		return KUDA_ERROR_INVALID_IMAGE;
+
+	/* Compiled RISC-V RV64+RVV PIC image (.rvk, or selected from .kfatbin) */
+	if (size_hint >= sizeof(uint32_t)) {
+		uint32_t magic = 0;
+		memcpy(&magic, image, sizeof(magic));
+		if (magic == RVK_MAGIC)
+			return k3_rvk_load_image(mod, image, size_hint);
+	}
 
 	const struct kuda_sim_module *sm = &kuda_sim_module_ops;
 	int out = 0;
@@ -1539,6 +2483,18 @@ static CUresult k3_module_load(CUmodule mod)
 
 static CUresult k3_module_unload(CUmodule mod)
 {
+	if (mod->be_priv) {
+		struct k3_rvk_mod *rm = (struct k3_rvk_mod *)mod->be_priv;
+		if (rm->magic == K3_RVK_MOD_MAGIC) {
+			if (rm->exec_base) {
+				if (rm->used_mmap)
+					sys_munmap(rm->exec_base, rm->exec_size);
+				else
+					free(rm->exec_base);
+			}
+			free(rm);
+		}
+	}
 	mod->be_priv = NULL;
 	return KUDA_SUCCESS;
 }
@@ -1571,6 +2527,7 @@ static CUresult k3_mem_free(CUcontext ctx, CUdeviceptr dptr)
 		struct k3_alloc *a = *pp;
 		if (k3_alloc_base(a) == dptr) {
 			k3_repack_invalidate_range(kc, (uintptr_t)dptr, a->size);
+			k3_tile_invalidate_range(kc, (uintptr_t)dptr, a->size);
 			k3_kv16_invalidate_range(kc, (uintptr_t)dptr, a->size, 1);
 			k3_invalidate_a_cache(kc);
 			*pp = a->next;
@@ -1596,6 +2553,7 @@ static CUresult k3_memcpy_h2d(CUcontext ctx, CUdeviceptr dst, const void *src, s
 	if (!d)
 		return KUDA_ERROR_INVALID_VALUE;
 	k3_repack_invalidate_range((struct k3_ctx *)ctx->be_priv, (uintptr_t)d, n);
+	k3_tile_invalidate_range((struct k3_ctx *)ctx->be_priv, (uintptr_t)d, n);
 	k3_kv16_invalidate_range((struct k3_ctx *)ctx->be_priv, (uintptr_t)d, n, 0);
 	k3_invalidate_a_cache((struct k3_ctx *)ctx->be_priv);
 	memcpy(d, src, n);
@@ -1617,6 +2575,7 @@ static CUresult k3_memcpy_d2d(CUcontext ctx, CUdeviceptr dst, CUdeviceptr src, s
 	const void *s = k3_range(ctx, src, n);
 	if (!d || !s)
 		return KUDA_ERROR_INVALID_VALUE;
+	k3_tile_invalidate_range((struct k3_ctx *)ctx->be_priv, (uintptr_t)d, n);
 	k3_invalidate_a_cache((struct k3_ctx *)ctx->be_priv);
 	memmove(d, s, n);
 	return KUDA_SUCCESS;
@@ -1627,6 +2586,7 @@ static CUresult k3_memset_d8(CUcontext ctx, CUdeviceptr dst, unsigned char v, si
 	void *d = k3_range(ctx, dst, n);
 	if (!d)
 		return KUDA_ERROR_INVALID_VALUE;
+	k3_tile_invalidate_range((struct k3_ctx *)ctx->be_priv, (uintptr_t)d, n);
 	k3_kv16_invalidate_range((struct k3_ctx *)ctx->be_priv, (uintptr_t)d, n, 0);
 	k3_invalidate_a_cache((struct k3_ctx *)ctx->be_priv);
 	memset(d, v, n);
@@ -1640,6 +2600,7 @@ static CUresult k3_memset_d32(CUcontext ctx, CUdeviceptr dst, unsigned int v, si
 	uint32_t *p = (uint32_t *)k3_range(ctx, dst, n * 4);
 	if (!p)
 		return KUDA_ERROR_INVALID_VALUE;
+	k3_tile_invalidate_range((struct k3_ctx *)ctx->be_priv, (uintptr_t)p, n * 4);
 	k3_kv16_invalidate_range((struct k3_ctx *)ctx->be_priv, (uintptr_t)p, n * 4, 0);
 	k3_invalidate_a_cache((struct k3_ctx *)ctx->be_priv);
 	for (size_t i = 0; i < n; i++)
@@ -1654,6 +2615,30 @@ static CUresult k3_launch(CUcontext ctx, CUfunction f, const struct kuda_launch_
 
 	if (f->be_id < 0)
 		f->be_id = k3_resolve_op(f->kernel->name);
+
+	/* Compiled RVK module dispatch:
+	 *   - K3_OP_SIM_FALLBACK: always run compiled RVK (arbitrary user .cu kernels)
+	 *   - force_compiled == 1: pure compiled RVK for all kernels in .rvk/.kfatbin
+	 *   - force_compiled == 2: hybrid — compiled RVK for non-matrix ops, K3 IME2/int-dot
+	 *                          libk3ai microkernels for heavy GEMM/quant-GEMV ops */
+	if (f->mod->be_priv) {
+		const struct k3_rvk_mod *rm = (const struct k3_rvk_mod *)f->mod->be_priv;
+		int use_rvk = 0;
+		if (f->be_id == K3_OP_SIM_FALLBACK)
+			use_rvk = 1;
+		else if (kc->force_compiled == 1)
+			use_rvk = 1;
+		else if (kc->force_compiled == 2 && !k3_is_ime2_matrix_op(f->be_id))
+			use_rvk = 1;
+		if (rm->magic == K3_RVK_MOD_MAGIC && use_rvk) {
+			ptrdiff_t ki = f->kernel - f->mod->kernels;
+			if (ki >= 0 && (uint32_t)ki < rm->nkernels && rm->entry_fns[ki]) {
+				k3_invalidate_a_cache(kc);
+				return k3_launch_rvk(kc, rm->entry_fns[ki], rm->flags[ki],
+						     rm->writable_ptr_mask[ki], f->kernel, cfg);
+			}
+		}
+	}
 
 	/* Invalidate cached quantized/packed A on any non-quant-GEMM/GEMV op */
 	switch (f->be_id) {
@@ -2416,7 +3401,7 @@ static void k3_graph_exec_destroy(CUcontext ctx, struct CUgraphExec_st *exec)
 
 static const struct kuda_backend k3_backend = {
 	.name = "spacemit-k3-rvv",
-	.image_arch = 87,
+	.image_arch = KUDA_ARCH_RV64,
 	.probe = k3_probe,
 	.device_name = k3_device_name,
 	.device_attr = k3_device_attr,

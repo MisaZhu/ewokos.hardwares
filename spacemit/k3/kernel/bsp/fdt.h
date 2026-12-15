@@ -21,6 +21,9 @@ struct k3_platform_info {
     uint64_t imsic_size;
     uint64_t sdhci_paddr;
     uint64_t sdhci_size;
+    uint64_t tcm_paddr;
+    uint64_t tcm_size;
+    uint32_t tcm_block_size;
     uint64_t rootfs_from_sd;
     k3_platform_data_t net;
     uint32_t enabled_harts;
