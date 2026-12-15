@@ -994,6 +994,111 @@ static unsigned s2retime(uint32_t w[96][4], const int cls[96], unsigned n,
     nv_set_field(w[n - 1], 105, 109, (unsigned)exitdelay);
     return outmask;
 }
+static int s2_has_dst(unsigned op) {
+    switch (op) {
+    case 0x188: case 0x186: case 0x11d: case 0x192: case 0x118:
+    case 0x155: case 0x156: case 0x148:
+        return 0;
+    default:
+        return 1;
+    }
+}
+static int s2cf(unsigned op) {
+    switch (op) {
+    case 0x147: case 0x14d: case 0x142: case 0x145: case 0x141:
+        return 1;
+    default:
+        return 0;
+    }
+}
+/* Delay assignment does not reorder, so only real control flow bounds a
+ * straight line -- not SHFL/IMMA/BAR, which bound the movable runs. */
+void nv_retime_straight(nv_asm* a) {
+    unsigned char pinned[NV_ASM_MAX_INSTR];
+    memset(pinned, 0, a->n);
+    for (unsigned i = 0; i < a->npatch; i++)
+        if (a->patch[i].instr < a->n) pinned[a->patch[i].instr] = 1;
+    for (unsigned i = 0; i < a->nlabel; i++)
+        if (a->label_at[i] >= 0 && (unsigned)(a->label_at[i] / 4) < a->n)
+            pinned[a->label_at[i] / 4] = 1;
+    unsigned i = 0;
+    while (i < a->n) {
+        if (pinned[i] || s2cf(s2f(a->w[i], 0, 9))) { i++; continue; }
+        unsigned j = i;
+        while (j < a->n && !pinned[j] && !s2cf(s2f(a->w[j], 0, 9))) j++;
+        unsigned n = j - i;
+        if (n < 2) { i = j; continue; }
+        int rdy[256], prdy[8];
+        for (int t = 0; t < 256; t++) rdy[t] = -1024;
+        for (int t = 0; t < 8; t++) prdy[t] = -1024;
+        uint64_t rd[4], wr[4];
+        unsigned rdp, wrp;
+        int T = 0;
+        for (unsigned q = 0; q < n; q++) {
+            uint32_t* w = a->w[i + q];
+            unsigned op = s2f(w, 0, 9);
+            int cls = s2class(op);
+            if (cls >= 0) s2sets(w, rd, wr, &rdp, &wrp);
+            else {
+                for (int t = 0; t < 4; t++) rd[t] = wr[t] = 0;
+                rdp = wrp = 0;
+            }
+            int need = -1024;
+            if (cls < 0) {
+                for (int r = 0; r < 256; r++) if (rdy[r] > need) need = rdy[r];
+                for (int b = 0; b < 8; b++) if (prdy[b] > need) need = prdy[b];
+            } else {
+                for (int t = 0; t < 4; t++) {
+                    uint64_t m = rd[t];
+                    while (m) {
+                        int b = __builtin_ctzll(m); m &= m - 1;
+                        int r = t * 64 + b;
+                        if (r < 256 && rdy[r] > need) need = rdy[r];
+                    }
+                }
+                for (int b = 0; b < 8; b++)
+                    if ((rdp >> b & 1) && prdy[b] > need) need = prdy[b];
+            }
+            /* Advance by the delay actually in effect, never by the delay we
+             * wished for: skipping a shortening must not let the model run
+             * ahead of the machine, or later gaps are computed too small. */
+            if (q) {
+                uint32_t* pw = a->w[i + q - 1];
+                unsigned orig = s2f(pw, 105, 109);
+                unsigned want = need > T + 2 ? (unsigned)(need - T) : 2;
+                int pc = s2class(s2f(pw, 0, 9));
+                unsigned eff = orig;
+                if (pc == 0 && want < orig && want <= 15) {
+                    nv_set_field(pw, 105, 109, want);
+                    eff = want;
+                }
+                T += (int)eff;
+            }
+            unsigned dst = s2f(w, 16, 24);
+            int lat;
+            if (op == 0x037) lat = 82;
+            else if (cls == 1) lat = 13;
+            else if (cls == 0) lat = 6;
+            else lat = 0;
+            if (cls >= 0) {
+                for (int t = 0; t < 4; t++) {
+                    uint64_t m = wr[t];
+                    while (m) {
+                        int b = __builtin_ctzll(m); m &= m - 1;
+                        int r = t * 64 + b;
+                        int l = (op == 0x025 && (unsigned)r == dst + 1) ? 13 : lat;
+                        if (r < 256) rdy[r] = T + l;
+                    }
+                }
+                for (int b = 0; b < 8; b++)
+                    if (wrp >> b & 1) prdy[b] = T + 13;
+            } else if (s2_has_dst(op) && dst < 255) {
+                rdy[dst] = T + 6;
+            }
+        }
+        i = j;
+    }
+}
 void nv_schedule_runs(nv_asm* a) {
     unsigned char pinned[NV_ASM_MAX_INSTR];
     memset(pinned, 0, a->n);

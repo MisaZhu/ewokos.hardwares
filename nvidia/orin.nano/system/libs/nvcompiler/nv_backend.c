@@ -4310,8 +4310,10 @@ bool nv_be_compile_compute(nir_shader* cs, struct nv_be_result* res,
     }
     if (nimpl == 0)
         fail(c, "shader has no entry point");
-    if (!c->failed)
+    if (!c->failed) {
         nv_schedule_runs(asmb);
+        nv_retime_straight(asmb);
+    }
     if (!c->failed && nv_asm_finish(asmb) != 0)
         fail(c, "assembler: unbound label %d at instr %u (%u instrs, %u labels)",
              asmb->bad_label, asmb->bad_instr, asmb->n, asmb->nlabel);
