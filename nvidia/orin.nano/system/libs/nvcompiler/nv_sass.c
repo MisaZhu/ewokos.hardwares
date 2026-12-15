@@ -545,6 +545,39 @@ void nv_sts(uint32_t out[4], nv_src addr, nv_src data, int32_t offset,
     finish(out, c);
 }
 
+/* ---- local memory (spill slots) -----------------------------------------
+ * Same shape as the shared absolute form: address register plus a byte
+ * immediate, no .X4 scale.  Transcribed from nvcc sm_87 spill output:
+ * STL 0x387, LDL 0x983, addr [24:32], data [32:40], imm [40:64], mt [73:76].
+ * The base comes from c[0x0][0x28], which the driver sets to the top of the
+ * thread's local window, so slots are addressed with a negative bias. */
+void nv_ldl(uint32_t out[4], uint8_t dst, nv_src addr, int32_t offset,
+            enum nvmt mt, nv_ctrl c) {
+    memset(out, 0, 16);
+    nv_set_field(out, 0, 12, 0x983);
+    set_dst(out, dst);
+    uint8_t ar = (addr.kind == NV_SRC_ZERO) ? NV_RZ : addr.reg;
+    nv_set_field(out, 24, 32, ar);
+    nv_set_field(out, 73, 76, mt);
+    nv_set_field(out, 84, 87, 3);   /* cache policy nvcc uses for spill reloads */
+    nv_set_field(out, 40, 64, (uint32_t)offset);
+    finish(out, c);
+}
+
+void nv_stl(uint32_t out[4], nv_src addr, nv_src data, int32_t offset,
+            enum nvmt mt, nv_ctrl c) {
+    memset(out, 0, 16);
+    nv_set_field(out, 0, 12, 0x387);
+    uint8_t ar = (addr.kind == NV_SRC_ZERO) ? NV_RZ : addr.reg;
+    nv_set_field(out, 24, 32, ar);
+    uint8_t dr = (data.kind == NV_SRC_ZERO) ? NV_RZ : data.reg;
+    nv_set_field(out, 32, 40, dr);
+    nv_set_field(out, 73, 76, mt);
+    nv_set_field(out, 84, 87, 1);   /* cache policy nvcc uses for spill stores */
+    nv_set_field(out, 40, 64, (uint32_t)offset);
+    finish(out, c);
+}
+
 /* ---- SHFL (hardware warp shuffle, sm_87) ---------------------------------
  * IDX: opcode 0x589, lane register in bits[32:40].  UP/DOWN/BFLY: opcode
  * 0xf89, mode base in bits[56:64] (DOWN 0x08, BFLY 0x0c), delta packed into

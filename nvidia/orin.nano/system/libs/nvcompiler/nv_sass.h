@@ -222,6 +222,11 @@ void nv_lds(uint32_t out[4], uint8_t dst, nv_src addr, int32_t offset,
             enum nvmt mt, nv_ctrl c);
 void nv_sts(uint32_t out[4], nv_src addr, nv_src data, int32_t offset,
             enum nvmt mt, nv_ctrl c);
+/* local memory spill slots (LDL/STL); base is c[0x0][0x28], the window top */
+void nv_ldl(uint32_t out[4], uint8_t dst, nv_src addr, int32_t offset,
+            enum nvmt mt, nv_ctrl c);
+void nv_stl(uint32_t out[4], nv_src addr, nv_src data, int32_t offset,
+            enum nvmt mt, nv_ctrl c);
 /* hardware warp shuffle: mode 0=IDX 1=UP 2=DOWN 3=BFLY(XOR); delta is a lane
  * register (IDX) or a delta register / power-of-two immediate (UP/DOWN/BFLY);
  * clamp is the max lane index (0x1f for a full 32-lane warp). */
