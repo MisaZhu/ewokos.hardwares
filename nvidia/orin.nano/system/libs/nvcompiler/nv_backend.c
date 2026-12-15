@@ -1262,6 +1262,22 @@ static void emit_intrinsic(nv_ctx* c, nir_intrinsic_instr* intr) {
         return;
     }
     case nir_intrinsic_barrier:
+        /* __threadfence(): a memory-only barrier has no execution scope, just
+         * a memory scope.  MEMBAR at device scope (2) orders this thread's
+         * global/SSBO accesses; nvcc emits scope 2 with stall 6 and no
+         * scoreboard, verified against its sm_87 output. */
+        if (nir_intrinsic_execution_scope(intr) == SCOPE_NONE) {
+            if (nir_intrinsic_memory_scope(intr) != SCOPE_DEVICE) {
+                fail(c, "threadfence memory scope %u beyond device",
+                     (unsigned)nir_intrinsic_memory_scope(intr));
+                return;
+            }
+            nv_ctrl fc = ct_branch();
+            fc.wt_mask = 0; fc.delay = 6;
+            nv_membar(w, 2, fc);
+            emit(c, w);
+            return;
+        }
         /* __syncthreads(): BAR.SYNC waits for every outstanding memory op
          * (all scoreboards) and synchronizes the CTA.  __syncwarp() lowers to
          * a subgroup-scope barrier: WARPSYNC with the full mask, which is the
