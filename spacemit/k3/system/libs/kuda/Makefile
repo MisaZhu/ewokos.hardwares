@@ -20,7 +20,10 @@ MALLOCTEST = $(BUILD_DIR)/rootfs/bin/malloctest
 K3_KUDA_BACKEND ?= k3ai
 K3AI_LIB = $(BUILD_DIR)/lib/libk3ai.a
 K3AI_BENCH = $(BUILD_DIR)/rootfs/bin/k3ai_bench
+K3_RVK_CHECK = $(BUILD_DIR)/rootfs/bin/k3_rvk_check
 OPS_IMAGE = $(BUILD_DIR)/rootfs/lib/kuda/ops.cubin
+RVK_IMAGE = $(BUILD_DIR)/rootfs/lib/kuda/ops_rv.kfatbin
+KUDACC ?= $(ewokos)/projects/kudacc/bin/kudacc
 A100_IMAGE = $(BUILD_DIR)/rootfs/lib/kuda/ops.a100
 A100_BLOB = $(ARCH)/a100/blob.bin
 TORQ_TILE_DIR ?= /tmp/torq-tile-k3
@@ -60,7 +63,9 @@ $(BSP_LIB): k3ai $(BSP_OBJS) $(OPS_OBJS)
 	$(AR) rcs $@ $(BSP_OBJS) $(OPS_OBJS)
 
 # On-board smoke test; built after the system libs phase staged ewok libc.
-test: $(TEST) $(K3AI_BENCH) $(OPS_IMAGE) $(A100_TEST) $(A100_IMAGE) $(A100_KUDA_TEST) $(FILECRC) $(MATHTEST) $(BLOBMATH) $(A100_QUANT) $(A100_GQA) $(A100_ROPE) $(A100_LARGE) $(MALLOCTEST)
+test: $(TEST) $(K3AI_BENCH) $(K3_RVK_CHECK) $(OPS_IMAGE) $(A100_TEST) $(A100_IMAGE) $(A100_KUDA_TEST) $(FILECRC) $(MATHTEST) $(BLOBMATH) $(A100_QUANT) $(A100_GQA) $(A100_ROPE) $(A100_LARGE) $(MALLOCTEST)
+
+rvk: $(K3_RVK_CHECK) $(RVK_IMAGE)
 
 # A100 RVV ops blob + K3A1 module image (header + blob).
 $(A100_BLOB): $(wildcard a100/*.c a100/*.h a100/*.lds) tools/build_blob.sh
@@ -81,6 +86,16 @@ $(TEST): $(ARCH)/test/vec_add.o $(BSP_LIB)
 $(K3AI_BENCH): $(ARCH)/test/k3ai_bench.o k3ai
 	@mkdir -p $(dir $@)
 	$(LD) -Ttext=100 $< -L$(BUILD_DIR)/lib -lk3ai -lopenlibm $(EWOK_LIBC) -o $@
+
+$(K3_RVK_CHECK): $(ARCH)/test/k3_rvk_check.o $(BSP_LIB)
+	@mkdir -p $(dir $@)
+	$(LD) -z norelro -Ttext=100 $< -u kuda_backend_bsp -u kuda_sim_module_ops \
+		--start-group $(BSP_LIB) $(BUILD_DIR)/lib/libkuda.a $(KUDA_EXTRA_LIBS) --end-group \
+		-L$(BUILD_DIR)/lib -lopenlibm $(EWOK_LIBC) -o $@
+
+$(RVK_IMAGE): $(OPS_CU) $(CORE_DIR)/../../scripts/ops_all.cu
+	@mkdir -p $(dir $@)
+	$(KUDACC) --target spacemit.k3 -o $@ $(CORE_DIR)/../../scripts/ops_all.cu
 
 # A100 job test: upload an RVV kernel blob to the kernel code page and
 # dispatch through the mailbox (X100 userspace -> A100 hart8).
@@ -181,7 +196,7 @@ $(ARCH)/ops/%.o: $(OPS_DIR)/%.c
 
 clean:
 	rm -rf $(ARCH)
-	rm -f $(BSP_LIB) $(TEST) $(K3AI_BENCH)
+	rm -f $(BSP_LIB) $(TEST) $(K3AI_BENCH) $(K3_RVK_CHECK) $(RVK_IMAGE)
 	$(MAKE) -C $(CORE_DIR) ARCH=$(ARCH) HW=$(HW) clean
 
-.PHONY: all test clean core k3ai
+.PHONY: all test rvk clean core k3ai
