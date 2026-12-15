@@ -144,6 +144,11 @@ typedef struct {
      * Cleared by every emission, so a hit means nothing has intervened. */
     int pred_cache_reg;
     int pred_cache_p;
+    /* Pn currently holds this def's comparison result, or -1.  Unlike the
+     * single-slot cache this survives intervening ALU, so a select reuses the
+     * predicate instead of re-deriving it from the mask. */
+    int pred_def[8];
+    int alu_def;
     uint8_t* peel_dead;    /* def index -> offset add consumed by the LDG imm */
     int store_guard;         /* >=0: predicate shared/global stores (nvcc form) */
 
@@ -163,6 +168,9 @@ typedef struct {
     int bp_cap;               /* address-pair cache entries actually used */
     int bp_n, bp_rr;
 } nv_ctx;
+
+static void pred_clobber(nv_ctx* c, int p);
+static void pred_forget_all(nv_ctx* c);
 
 static void fail(nv_ctx* c, const char* fmt, ...) {
     if (c->failed)
@@ -435,6 +443,7 @@ static void e_floor(nv_ctx* c, int dst, nv_src x, int in_range) {
     /* anything else, NaN included, takes the real thing */
     nv_src ax = x;
     ax.abs = 1;
+    pred_clobber(c, 0);
     nv_fsetp(w, 0, ax, nv_imm(FLOOR_RANGE), NV_FCMP_OLT, NV_SET_AND, nv_pt(), 0,
              ct_pred());
     emit(c, w);
@@ -468,6 +477,12 @@ static int flip_fcmp(int op) {
     }
 }
 
+static void pred_clobber(nv_ctx* c, int p) {
+    if (p >= 0 && p < 8) c->pred_def[p] = -1;
+}
+static void pred_forget_all(nv_ctx* c) {
+    for (int i = 0; i < 8; i++) c->pred_def[i] = -1;
+}
 /* P0 = (x != 0) for an int32-lowered bool */
 static void pred_from_bool_at(nv_ctx* c, opnd x, int p) {
     uint32_t w[4];
@@ -479,6 +494,7 @@ static void pred_from_bool_at(nv_ctx* c, opnd x, int p) {
     nv_isetp(w, (uint8_t)p, s_reg(c, x), nv_zero(), NV_ICMP_NE,
              NV_SET_AND, nv_pt(), 0, 0, ct_pred());
     emit(c, w);
+    pred_clobber(c, p);
 }
 
 static void pred_from_bool(nv_ctx* c, opnd x) {
@@ -487,6 +503,14 @@ static void pred_from_bool(nv_ctx* c, opnd x) {
         return;
     }
     pred_from_bool_at(c, x, c->pred_depth);
+}
+
+/* Reuse P_depth when it already holds exactly this condition's result. */
+static void pred_for_cond(nv_ctx* c, nir_def* d, opnd x) {
+    if (d && d->index < c->ndefs &&
+        c->pred_def[c->pred_depth] == (int)d->index)
+        return;
+    pred_from_bool(c, x);
 }
 
 /* dst = Pn ? ~0 : 0 (SEL src0 is register-only, hence the inverted select) */
@@ -513,6 +537,8 @@ static void emit_icmp(nv_ctx* c, int dr, opnd a, opnd b, int cmp, int is_signed)
     bool_from_pred(c, dr);
     c->pred_cache_reg = dr;
     c->pred_cache_p = c->pred_depth;
+    if (c->pred_depth >= 0 && c->pred_depth < 8)
+        c->pred_def[c->pred_depth] = c->alu_def;
 }
 
 static void emit_fcmp(nv_ctx* c, int dr, opnd a, opnd b, int cmp) {
@@ -531,6 +557,8 @@ static void emit_fcmp(nv_ctx* c, int dr, opnd a, opnd b, int cmp) {
     bool_from_pred(c, dr);
     c->pred_cache_reg = dr;
     c->pred_cache_p = c->pred_depth;
+    if (c->pred_depth >= 0 && c->pred_depth < 8)
+        c->pred_def[c->pred_depth] = c->alu_def;
 }
 
 static void emit_mufu(nv_ctx* c, int dr, nv_src s, uint8_t op) {
@@ -544,6 +572,7 @@ static void emit_alu(nv_ctx* c, nir_alu_instr* alu) {
     unsigned nin = nir_op_infos[alu->op].num_inputs;
     if (def->index < c->ndefs && c->fold[def->index])
         return;
+    c->alu_def = (int)def->index;
     int dr = dst_reg(c, def);
     uint8_t d8 = (uint8_t)dr;
     uint32_t w[4];
@@ -681,6 +710,7 @@ static void emit_alu(nv_ctx* c, nir_alu_instr* alu) {
         nv_ffma(w, (uint8_t)e, nv_gpr((uint8_t)e), nv_gpr((uint8_t)q),
                 nv_imm(0x3f800000u), 0, 0, NV_RND_NEAREST, ct_alu());
         emit(c, w);
+        pred_clobber(c, pd);
         nv_fsetp(w, (uint8_t)pd, nv_gpr((uint8_t)a), nv_imm(0x41102cb4u),
                  NV_FCMP_OGE, NV_SET_AND, nv_pt(), 0, ct_pred());
         emit(c, w);
@@ -706,6 +736,7 @@ static void emit_alu(nv_ctx* c, nir_alu_instr* alu) {
         nv_ffma(w, (uint8_t)p, nv_gpr((uint8_t)p), x, x,
                 0, 0, NV_RND_NEAREST, ct_alu());
         emit(c, w);
+        pred_clobber(c, pd);
         nv_fsetp(w, (uint8_t)pd, nv_gpr((uint8_t)a), nv_imm(0x3f19999au),
                  NV_FCMP_OGE, NV_SET_AND, nv_pt(), 0, ct_pred());
         emit(c, w);
@@ -880,7 +911,7 @@ static void emit_alu(nv_ctx* c, nir_alu_instr* alu) {
 
     /* ---- select / compare ---- */
     case nir_op_bcsel: case nir_op_b32csel:
-        pred_from_bool(c, A);
+        pred_for_cond(c, alu->src[0].src.ssa, A);
         if (B.is_const && !C.is_const)
             nv_sel(w, d8, s_reg(c, C), s_any(B), nv_pn(c->pred_depth), ct);
         else
@@ -1587,6 +1618,7 @@ static void pop_scope(nv_ctx* c) {
         nv_lop3(w, (uint8_t)t, nv_gpr((uint8_t)c->esc_reg),
                 nv_imm(0x7fffffffu), nv_zero(), 0xc0, nv_pt(), ct_alu());
         emit(c, w);
+        pred_clobber(c, 0);
         nv_isetp(w, 0, nv_gpr((uint8_t)t), nv_imm((uint32_t)d),
                  NV_ICMP_LT, NV_SET_AND, nv_pt(), 0, 0, ct_pred());
         emit(c, w);
@@ -1596,6 +1628,7 @@ static void pop_scope(nv_ctx* c) {
             nv_lop3(w, (uint8_t)t, nv_gpr((uint8_t)c->esc_reg),
                     nv_imm(NV_CONT_FLAG), nv_zero(), 0xc0, nv_pt(), ct_alu());
             emit(c, w);
+            pred_clobber(c, 0);
             nv_isetp(w, 0, nv_gpr((uint8_t)t), nv_zero(),
                      NV_ICMP_NE, NV_SET_AND, nv_pt(), 0, 0, ct_pred());
             emit(c, w);
@@ -2146,11 +2179,13 @@ static void emit_if(nv_ctx* c, nir_if* nif) {
             if (!tsrc || !esrc) { ok = false; break; }
         }
         if (ok && nphi > 0) {
-            pred_from_bool(c, get_opnd(c, nif->condition.ssa, 0));
+            pred_for_cond(c, nif->condition.ssa, get_opnd(c, nif->condition.ssa, 0));
+            pred_forget_all(c);
             c->pred_depth++;
             emit_cf_list(c, &nif->then_list);
             emit_cf_list(c, &nif->else_list);
             c->pred_depth--;
+            pred_forget_all(c);
             nir_foreach_phi(p, merge_blk) {
                 nir_def* tsrc = NULL;
                 nir_def* esrc = NULL;
@@ -2187,7 +2222,7 @@ static void emit_if(nv_ctx* c, nir_if* nif) {
         j = ej; guard = nv_pn(0); body = &nif->then_list;
     }
     if (j != NULL) {
-        pred_from_bool(c, get_opnd(c, nif->condition.ssa, 0));
+        pred_for_cond(c, nif->condition.ssa, get_opnd(c, nif->condition.ssa, 0));
         if (j->type == nir_jump_return || j->type == nir_jump_halt) {
             uint32_t w[4];
             nv_exit(w, ct_branch());
@@ -2225,7 +2260,7 @@ static void emit_if(nv_ctx* c, nir_if* nif) {
              (nir_instr_as_jump(only)->type == nir_jump_return ||
               nir_instr_as_jump(only)->type == nir_jump_halt));
         if (straight_exit) {
-            pred_from_bool(c, get_opnd(c, nif->condition.ssa, 0));
+            pred_for_cond(c, nif->condition.ssa, get_opnd(c, nif->condition.ssa, 0));
             uint32_t w[4];
             nv_exit(w, ct_branch());
             nv_set_guard(w, nv_pn(c->pred_depth));
@@ -2305,7 +2340,7 @@ static void emit_if(nv_ctx* c, nir_if* nif) {
         return;
     }
     if (is_uniform_def(nif->condition.ssa, 0) || straight_safe) {
-        pred_from_bool(c, get_opnd(c, nif->condition.ssa, 0));
+        pred_for_cond(c, nif->condition.ssa, get_opnd(c, nif->condition.ssa, 0));
         int merge = nv_asm_label(c->out);
         bool else_trivial = list_is_trivial(&nif->else_list);
         int else_label = else_trivial ? merge : nv_asm_label(c->out);
@@ -2320,7 +2355,7 @@ static void emit_if(nv_ctx* c, nir_if* nif) {
         nv_asm_bind(c->out, merge);
         return;
     }
-    pred_from_bool(c, get_opnd(c, nif->condition.ssa, 0));
+    pred_for_cond(c, nif->condition.ssa, get_opnd(c, nif->condition.ssa, 0));
     int d = push_scope(c);
     if (c->failed)
         return;
@@ -3940,6 +3975,7 @@ static void compile_impl(nv_ctx* c, nir_function_impl* impl) {
     c->imma_win = -1;
     c->pred_cache_reg = -1;
     c->pred_cache_p = -1;
+    for (int i = 0; i < 8; i++) c->pred_def[i] = -1;
     {
         int has_imma = 0;
         nir_block *blk;
