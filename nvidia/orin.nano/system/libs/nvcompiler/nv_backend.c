@@ -167,6 +167,14 @@ typedef struct {
     nir_def* bp_def[8];
     int bp_cap;               /* address-pair cache entries actually used */
     int bp_n, bp_rr;
+    /* Persistent constants: a register-only use otherwise materialises the
+     * immediate into scratch at every site.  These live above the RA range and
+     * are written once in the entry prologue, so every path sees them defined. */
+    int cc_base, cc_cap, ncc;
+    uint32_t cc_imm[8];
+    unsigned cc_slot[8];      /* prologue instruction to patch with the MOV */
+    uint32_t cc_hot[32];      /* constants worth a register: >=3 uses */
+    int ncc_hot;
 } nv_ctx;
 
 static void pred_clobber(nv_ctx* c, int p);
@@ -372,6 +380,17 @@ static nv_src s_reg(nv_ctx* c, opnd o) {
         return s_any(o);
     if (o.imm == 0)
         return nv_zero();
+    if (c->cc_cap) {
+        for (int i = 0; i < c->ncc; i++)
+            if (c->cc_imm[i] == o.imm)
+                return nv_gpr((uint8_t)(c->cc_base + i));
+        for (int h = 0; h < c->ncc_hot && c->ncc < c->cc_cap; h++) {
+            if (c->cc_hot[h] != o.imm)
+                continue;
+            c->cc_imm[c->ncc++] = o.imm;
+            return nv_gpr((uint8_t)(c->cc_base + c->ncc - 1));
+        }
+    }
     int t = tmp_reg(c);
     e_mov(c, t, nv_imm(o.imm));
     return nv_gpr((uint8_t)t);
@@ -4206,8 +4225,8 @@ static void compile_impl(nv_ctx* c, nir_function_impl* impl) {
     c->pred_cache_reg = -1;
     c->pred_cache_p = -1;
     for (int i = 0; i < 8; i++) c->pred_def[i] = -1;
+    int has_imma = 0;
     {
-        int has_imma = 0;
         nir_block *blk;
         nir_foreach_block(blk, impl) {
             nir_instr *ins;
@@ -4247,6 +4266,47 @@ static void compile_impl(nv_ctx* c, nir_function_impl* impl) {
     if (c->failed)
         return;
 
+    /* Constant prologue.  Only take registers that fit inside the slack the
+     * GPR granule already rounds up to, so the declaration -- and therefore
+     * occupancy -- is unchanged.  IMMA kernels are excluded: their fragment
+     * window and address pairs grow above max_reg during emission and would
+     * be pushed past the granule by the reservation. */
+    if (!has_imma) {
+        nir_block* blk;
+        nir_foreach_block(blk, impl) {
+            nir_instr* ins;
+            nir_foreach_instr(ins, blk) {
+                if (ins->type != nir_instr_type_load_const)
+                    continue;
+                nir_load_const_instr* lc = nir_instr_as_load_const(ins);
+                if (lc->def.num_components != 1 || lc->def.bit_size != 32)
+                    continue;
+                uint32_t v = lc->value[0].u32;
+                if (!v)
+                    continue;
+                int nu = 0;
+                nir_foreach_use(u, &lc->def) nu++;
+                if (nu < 3)
+                    continue;
+                int dup = 0;
+                for (int h = 0; h < c->ncc_hot; h++)
+                    if (c->cc_hot[h] == v) { dup = 1; break; }
+                if (!dup && c->ncc_hot < 32)
+                    c->cc_hot[c->ncc_hot++] = v;
+            }
+        }
+        unsigned g0 = ((unsigned)c->max_reg + 2 + 7) & ~7u;
+        if (g0 < 32) g0 = 32;
+        int slack = (int)g0 - (c->max_reg + 2);
+        int k = slack < c->ncc_hot ? slack : c->ncc_hot;
+        if (k > 8) k = 8;
+        if (k > 0) {
+            c->cc_base = c->max_reg;
+            c->cc_cap = k;
+            c->max_reg += k;
+        }
+    }
+
     /* Barrier registers hold garbage at warp launch.  Clear all 16 (B0..B15)
      * as nvcc does at entry: B0 is the serial scoreboard the first ALU waits,
      * and BSSY divergence barriers must start clean. */
@@ -4257,6 +4317,13 @@ static void compile_impl(nv_ctx* c, nir_function_impl* impl) {
     e_mov(c, NV_ONE_REG, nv_imm(1));
     if (has_jump)
         e_mov(c, c->esc_reg, nv_imm(0xffffffffu));
+    /* Placeholder slots: which constants earn a register is only known after
+     * the body is emitted, so the MOVs are patched in here afterwards.  Entry
+     * dominates every use, which is what makes the cache safe across paths. */
+    for (int i = 0; i < c->cc_cap; i++) {
+        nv_nop(w, ct_alu());
+        c->cc_slot[i] = nv_asm_emit(c->out, w);
+    }
     for (unsigned b = 0; b < NV_MAX_SSBO; b++) {
         if (!c->ssbo_used[b])
             continue;
@@ -4267,6 +4334,11 @@ static void compile_impl(nv_ctx* c, nir_function_impl* impl) {
     emit_cf_list(c, &impl->body);
     nv_exit(w, ct_branch());
     emit(c, w);
+    for (int i = 0; i < c->ncc; i++) {
+        uint32_t mw[4];
+        nv_mov(mw, (uint8_t)(c->cc_base + i), nv_imm(c->cc_imm[i]), ct_alu());
+        memcpy(c->out->w[c->cc_slot[i]], mw, 16);
+    }
 }
 
 /* ---- dependency-aware scoreboard scheduling ------------------------------ */
