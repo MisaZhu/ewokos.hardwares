@@ -1149,13 +1149,14 @@ static void emit_intrinsic(nv_ctx* c, nir_intrinsic_instr* intr) {
             }
             unsigned r = ((unsigned)c->max_reg + 1) & ~1u;
             if (c->bp_reg[t]) r = (unsigned)c->bp_reg[t];
-            if (r + 4 <= NV_GPR_LIMIT) {
+            /* the pair occupies r and r+1 only */
+            if (r + 2 <= NV_GPR_LIMIT) {
                 ap = (int)r;
                 c->bp_reg[t] = ap;
                 c->bp_def[t] = bd;
                 c->bp_block[t] = blk;
-                if ((int)r + 4 > c->max_reg)
-                    c->max_reg = (int)r + 4;
+                if ((int)r + 2 > c->max_reg)
+                    c->max_reg = (int)r + 2;
                 ssbo_addr_pair_at(c, blk, get_opnd(c, bd, 0), ap);
             }
         }
