@@ -898,9 +898,14 @@ static int s2retime(uint32_t w[96][4], const int cls[96], unsigned n,
     int rdy[256], prdy[8];
     for (int t = 0; t < 256; t++) rdy[t] = -64;
     for (int t = 0; t < 8; t++) prdy[t] = -64;
+    uint64_t await[4] = {0, 0, 0, 0};
     int T = 0;
     for (unsigned q = 0; q < n; q++) {
         int need = -64;
+        int mustwait = pending;
+        for (int t = 0; t < 4; t++)
+            if (rd[q][t] & await[t]) mustwait = 1;
+        if (mustwait) { await[0] = await[1] = await[2] = await[3] = 0; }
         for (int t = 0; t < 4; t++) {
             uint64_t m = rd[q][t];
             while (m) {
@@ -917,9 +922,8 @@ static int s2retime(uint32_t w[96][4], const int cls[96], unsigned n,
             if (need > issue) issue = need;
             nv_set_field(w[q - 1], 105, 109, (unsigned)(issue - T));
         }
-        unsigned wrb = 7, rdb = 7, wt = 0;
+        unsigned wrb = 7, rdb = 7, wt = mustwait ? 0x20u : 0u;
         if (cls[q] == 2) { wrb = 5; rdb = 0; }
-        else wt = pending ? 0x20u : 0u;
         wt |= (s2f(w[q], 116, 122) & ~0x20u);
         nv_set_field(w[q], 110, 113, wrb);
         nv_set_field(w[q], 113, 116, rdb);
@@ -940,8 +944,13 @@ static int s2retime(uint32_t w[96][4], const int cls[96], unsigned n,
         }
         for (int b = 0; b < 8; b++)
             if (wrp[q] >> b & 1) prdy[b] = T + 13;
-        pending = (cls[q] == 2);
+        if (cls[q] == 2)
+            for (int t = 0; t < 4; t++) await[t] |= wr[q][t];
+        else
+            for (int t = 0; t < 4; t++) await[t] &= ~wr[q][t];
+        pending = 0;
     }
+    for (int t = 0; t < 4; t++) if (await[t]) pending = 1;
     /* Values consumed after the run must also be ready by the time the
      * successor issues, so the exit stall covers every live-out result. */
     int exitdelay = 6;
