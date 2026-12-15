@@ -48,6 +48,9 @@ network_sys: basic_sys
 
 gui_sys: basic_sys
 	$(MAKE) -C $(SYS_ROOT_DIR)/gui
+	# kuda_vec_add/kuda_graph link libg2dclient (staged just above) plus the
+	# basic-phase libc archives, so they can only link here, not in basic_sys.
+	$(MAKE) -C libs/kuda test
 	$(MAKE) -C drivers gui
 	@mkdir -p ${TARGET_DIR}/etc
 	@cp -Rp etc/gui/. ${TARGET_DIR}/etc/
