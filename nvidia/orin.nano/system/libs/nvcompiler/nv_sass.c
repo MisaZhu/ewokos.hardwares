@@ -892,20 +892,32 @@ static void s2sets(const uint32_t w[4], uint64_t rd[4], uint64_t wr[4],
 #define S2_FLOOR 2
 /* Replay the emitter's scoreboard protocol, then set each stall to what the
  * actual consumer distances demand instead of a blanket per-class value. */
-static int s2retime(uint32_t w[96][4], const int cls[96], unsigned n,
-                    const uint64_t rd[96][4], const uint64_t wr[96][4],
-                    const unsigned rdp[96], const unsigned wrp[96], int pending) {
+/* Returns the barrier mask still outstanding at the run exit.  Loads get
+ * distinct write scoreboards so a consumer waits only for the loads it reads;
+ * with one shared scoreboard every wait drains the whole load pipeline. */
+static unsigned s2retime(uint32_t w[96][4], const int cls[96], unsigned n,
+                         const uint64_t rd[96][4], const uint64_t wr[96][4],
+                         const unsigned rdp[96], const unsigned wrp[96],
+                         int entry_pending) {
     int rdy[256], prdy[8];
     for (int t = 0; t < 256; t++) rdy[t] = -64;
     for (int t = 0; t < 8; t++) prdy[t] = -64;
-    uint64_t await[4] = {0, 0, 0, 0};
+    uint64_t pend[6][4];
+    memset(pend, 0, sizeof pend);
+    unsigned nextbar = 0;
     int T = 0;
     for (unsigned q = 0; q < n; q++) {
         int need = -64;
-        int mustwait = pending;
-        for (int t = 0; t < 4; t++)
-            if (rd[q][t] & await[t]) mustwait = 1;
-        if (mustwait) { await[0] = await[1] = await[2] = await[3] = 0; }
+        unsigned wmask = (q == 0 && entry_pending) ? 0x20u : 0u;
+        for (int b = 0; b < 6; b++) {
+            int hit = 0;
+            for (int t = 0; t < 4; t++)
+                if (rd[q][t] & pend[b][t]) hit = 1;
+            if (hit) {
+                wmask |= 1u << b;
+                for (int t = 0; t < 4; t++) pend[b][t] = 0;
+            }
+        }
         for (int t = 0; t < 4; t++) {
             uint64_t m = rd[q][t];
             while (m) {
@@ -922,9 +934,18 @@ static int s2retime(uint32_t w[96][4], const int cls[96], unsigned n,
             if (need > issue) issue = need;
             nv_set_field(w[q - 1], 105, 109, (unsigned)(issue - T));
         }
-        unsigned wrb = 7, rdb = 7, wt = mustwait ? 0x20u : 0u;
-        if (cls[q] == 2) { wrb = 5; rdb = 0; }
-        wt |= (s2f(w[q], 116, 122) & ~0x20u);
+        unsigned wrb = 7, rdb = 7;
+        if (cls[q] == 2) {
+            for (int b = 0; b < 6; b++) {
+                unsigned cand = (nextbar + (unsigned)b) % 6;
+                int free = 1;
+                for (int t = 0; t < 4; t++) if (pend[cand][t]) free = 0;
+                if (free) { nextbar = cand; break; }
+            }
+            wrb = nextbar; rdb = 0;
+            nextbar = (nextbar + 1) % 6;
+        }
+        unsigned wt = wmask;
         nv_set_field(w[q], 110, 113, wrb);
         nv_set_field(w[q], 113, 116, rdb);
         nv_set_field(w[q], 116, 122, wt);
@@ -945,12 +966,15 @@ static int s2retime(uint32_t w[96][4], const int cls[96], unsigned n,
         for (int b = 0; b < 8; b++)
             if (wrp[q] >> b & 1) prdy[b] = T + 13;
         if (cls[q] == 2)
-            for (int t = 0; t < 4; t++) await[t] |= wr[q][t];
+            for (int t = 0; t < 4; t++) pend[wrb][t] |= wr[q][t];
         else
-            for (int t = 0; t < 4; t++) await[t] &= ~wr[q][t];
-        pending = 0;
+            for (int b = 0; b < 6; b++)
+                for (int t = 0; t < 4; t++) pend[b][t] &= ~wr[q][t];
     }
-    for (int t = 0; t < 4; t++) if (await[t]) pending = 1;
+    unsigned outmask = 0;
+    for (int b = 0; b < 6; b++)
+        for (int t = 0; t < 4; t++)
+            if (pend[b][t]) outmask |= 1u << b;
     /* Values consumed after the run must also be ready by the time the
      * successor issues, so the exit stall covers every live-out result. */
     int exitdelay = 6;
@@ -968,7 +992,7 @@ static int s2retime(uint32_t w[96][4], const int cls[96], unsigned n,
     }
     if (exitdelay > 15) exitdelay = 15;
     nv_set_field(w[n - 1], 105, 109, (unsigned)exitdelay);
-    return pending;
+    return outmask;
 }
 void nv_schedule_runs(nv_asm* a) {
     unsigned char pinned[NV_ASM_MAX_INSTR];
@@ -1027,6 +1051,9 @@ void nv_schedule_runs(nv_asm* a) {
                         if (rd[k][t] & wr[p][t]) score -= pen;
                     if (rdp[k] & wrp[p]) score -= pen;
                 }
+                /* start memory as early as possible: with per-load
+                 * scoreboards a batched run of loads overlaps */
+                if (cls[k] == 2) score += 20000;
                 score -= (long)k;
                 if (score > bestscore) { bestscore = score; best = (int)k; }
             }
@@ -1056,15 +1083,16 @@ void nv_schedule_runs(nv_asm* a) {
                 memcpy(rwr[k], wr[o], sizeof rwr[k]);
                 rrdp[k] = rdp[o]; rwrp[k] = wrp[o];
             }
-            pending = s2retime(a->w + i, rcls, n, rrd, rwr, rrdp, rwrp, pending);
+            unsigned outmask = s2retime(a->w + i, rcls, n, rrd, rwr, rrdp, rwrp,
+                                        pending);
             if (j < a->n) {
                 unsigned wt = s2f(a->w[j], 116, 122);
-                if (pending) nv_set_field(a->w[j], 116, 122, wt | 0x20u);
+                if (outmask) nv_set_field(a->w[j], 116, 122, wt | outmask);
                 else {
                     unsigned ow = s2f(a->w[j], 110, 113);
                     unsigned orr = s2f(a->w[j], 113, 116);
                     if (ow == 7 && orr == 7)
-                        nv_set_field(a->w[j], 116, 122, wt & ~0x20u);
+                        nv_set_field(a->w[j], 116, 122, wt & ~0x3fu);
                 }
             }
         }
