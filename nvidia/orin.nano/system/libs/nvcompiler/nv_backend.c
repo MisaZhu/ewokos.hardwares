@@ -279,6 +279,10 @@ static void e_mov(nv_ctx* c, int dst, nv_src s) {
 
 static bool def_const(nir_def* d, unsigned comp, uint32_t* v) {
     nir_instr* in = nir_def_instr(d);
+    /* a 64-bit value cannot ride a 32-bit immediate: it must be materialised
+     * into an aligned register pair like any other value */
+    if (d->bit_size > 32)
+        return false;
     if (in->type == nir_instr_type_load_const) {
         *v = nir_instr_as_load_const(in)->value[comp].u32;
         return true;
@@ -626,6 +630,37 @@ static void emit_alu(nv_ctx* c, nir_alu_instr* alu) {
     if (nin >= 1) A = alu_opnd(c, alu, 0);
     if (nin >= 2) B = alu_opnd(c, alu, 1);
     if (nin >= 3) C = alu_opnd(c, alu, 2);
+
+    /* fp64: operands and result are even-aligned register pairs, and no
+     * immediate form exists, so every operand is already a register. */
+    unsigned sbits = nin >= 1 ? alu->src[0].src.ssa->bit_size : 0;
+    if (def->bit_size == 64 || sbits == 64) {
+        nv_src a = s_any(A), b = s_any(B), cc = s_any(C);
+        switch (alu->op) {
+        case nir_op_mov:
+            e_mov(c, dr, a);
+            if (def->bit_size == 64)
+                e_mov(c, dr + 1, nv_gpr((uint8_t)(A.reg + 1)));
+            return;
+        case nir_op_f2f32: case nir_op_f2f64:
+            nv_f2f(w, d8, a, (int)def->bit_size, (int)sbits,
+                   NV_RND_NEAREST, 0, ct);
+            break;
+        case nir_op_fadd:
+            nv_dadd(w, d8, a, b, NV_RND_NEAREST, ct); break;
+        case nir_op_fsub:
+            nv_dadd(w, d8, a, s_fneg(b), NV_RND_NEAREST, ct); break;
+        case nir_op_fmul:
+            nv_dmul(w, d8, a, b, NV_RND_NEAREST, ct); break;
+        case nir_op_ffma:
+            nv_dfma(w, d8, a, b, cc, NV_RND_NEAREST, ct); break;
+        default:
+            fail(c, "unsupported fp64 op %s", nir_op_infos[alu->op].name);
+            return;
+        }
+        emit(c, w);
+        return;
+    }
 
     switch (alu->op) {
     /* ---- float ---- */
@@ -1831,9 +1866,18 @@ static void emit_block(nv_ctx* c, nir_block* block) {
         case nir_instr_type_jump:
             jump = nir_instr_as_jump(instr); break;
         case nir_instr_type_phi:
-        case nir_instr_type_load_const:
         case nir_instr_type_undef:
             break;
+        case nir_instr_type_load_const: {
+            nir_load_const_instr* lc = nir_instr_as_load_const(instr);
+            if (lc->def.bit_size != 64)
+                break;   /* 32-bit constants fold into their uses */
+            int r = dst_reg(c, &lc->def);
+            uint64_t u = lc->value[0].u64;
+            e_mov(c, r, nv_imm((uint32_t)u));
+            e_mov(c, r + 1, nv_imm((uint32_t)(u >> 32)));
+            break;
+        }
         default:
             fail(c, "unsupported instruction type %d", instr->type);
             return;
@@ -2542,14 +2586,17 @@ static void touch(nv_ctx* c, nir_def* d, uint32_t pos) {
     uint32_t dummy;
     if (def_const(d, 0, &dummy))
         return;
-    if (d->bit_size != 32) {
+    if (d->bit_size != 32 && d->bit_size != 64) {
         fail(c, "unsupported %u-bit value (def %u)", d->bit_size, d->index);
         return;
     }
     interval* iv = &c->iv[d->index];
     if (!iv->ncomp) {
         nir_instr* di = nir_def_instr(d);
-        iv->ncomp = d->num_components;
+        /* an fp64 scalar occupies two consecutive even-aligned GPRs */
+        iv->ncomp = d->bit_size == 64 ? 2 : d->num_components;
+        if (d->bit_size == 64)
+            iv->align = 2;
         iv->def = d->index;
         iv->start = iv->end = def_start(c, d);
         if (di && di->type == nir_instr_type_intrinsic) {

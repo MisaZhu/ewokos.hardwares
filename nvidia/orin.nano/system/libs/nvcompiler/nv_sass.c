@@ -235,6 +235,35 @@ void nv_ffma(uint32_t out[4], uint8_t dst, nv_src a, nv_src b, nv_src cc,
     finish(out, c);
 }
 
+/* ---- fp64 ALU -----------------------------------------------------------
+ * Operands are even-aligned register pairs; the width is implied by the
+ * opcode, so no size field is set.  Slot usage and the all-zero modifier
+ * fields are taken from nvcc's own sm_87 DADD/DMUL/DFMA: DADD leaves src1
+ * unused and carries b in src2, DMUL carries b in src1, DFMA uses all three. */
+void nv_dadd(uint32_t out[4], uint8_t dst, nv_src a, nv_src b,
+             enum nv_rnd rnd, nv_ctrl c) {
+    memset(out, 0, 16);
+    encode_alu(out, 0x029, dst, a, nv_none(), b, 0, 1);
+    nv_set_field(out, 78, 80, rnd);
+    finish(out, c);
+}
+
+void nv_dmul(uint32_t out[4], uint8_t dst, nv_src a, nv_src b,
+             enum nv_rnd rnd, nv_ctrl c) {
+    memset(out, 0, 16);
+    encode_alu(out, 0x028, dst, a, b, nv_none(), 1, 0);
+    nv_set_field(out, 78, 80, rnd);
+    finish(out, c);
+}
+
+void nv_dfma(uint32_t out[4], uint8_t dst, nv_src a, nv_src b, nv_src cc,
+             enum nv_rnd rnd, nv_ctrl c) {
+    memset(out, 0, 16);
+    encode_alu(out, 0x02b, dst, a, b, cc, 1, 1);
+    nv_set_field(out, 78, 80, rnd);
+    finish(out, c);
+}
+
 void nv_fmnmx(uint32_t out[4], uint8_t dst, nv_src a, nv_src b,
               nv_pred min_pred, int ftz, nv_ctrl c) {
     memset(out, 0, 16);

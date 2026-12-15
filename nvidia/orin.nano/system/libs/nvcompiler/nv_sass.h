@@ -153,6 +153,13 @@ void nv_fmul(uint32_t out[4], uint8_t dst, nv_src a, nv_src b,
              int sat, int ftz, enum nv_rnd rnd, nv_ctrl c);
 void nv_ffma(uint32_t out[4], uint8_t dst, nv_src a, nv_src b, nv_src cc,
              int sat, int ftz, enum nv_rnd rnd, nv_ctrl c);
+/* fp64: operands are even-aligned register pairs */
+void nv_dadd(uint32_t out[4], uint8_t dst, nv_src a, nv_src b,
+             enum nv_rnd rnd, nv_ctrl c);
+void nv_dmul(uint32_t out[4], uint8_t dst, nv_src a, nv_src b,
+             enum nv_rnd rnd, nv_ctrl c);
+void nv_dfma(uint32_t out[4], uint8_t dst, nv_src a, nv_src b, nv_src cc,
+             enum nv_rnd rnd, nv_ctrl c);
 void nv_fmnmx(uint32_t out[4], uint8_t dst, nv_src a, nv_src b,
               nv_pred min_pred, int ftz, nv_ctrl c);
 void nv_fsetp(uint32_t out[4], uint8_t pdst, nv_src a, nv_src b,
