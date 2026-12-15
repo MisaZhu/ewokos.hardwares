@@ -170,6 +170,7 @@ typedef struct {
     /* Persistent constants: a register-only use otherwise materialises the
      * immediate into scratch at every site.  These live above the RA range and
      * are written once in the entry prologue, so every path sees them defined. */
+    int ddiv_base;            /* fp64 division temporaries, -1 until needed */
     int cc_base, cc_cap, ncc;
     uint32_t cc_imm[8];
     unsigned cc_slot[8];      /* prologue instruction to patch with the MOV */
@@ -679,6 +680,56 @@ static void emit_alu(nv_ctx* c, nir_alu_instr* alu) {
             nv_dadd(w, d8, a, s_fneg(b), NV_RND_NEAREST, ct); break;
         case nir_op_fmul:
             nv_dmul(w, d8, a, b, NV_RND_NEAREST, ct); break;
+        case nir_op_fdiv: {
+            /* Same reciprocal-then-quotient refinement as the FP32 path, but
+             * RCP64 only gives ~24 bits from the divisor's high word, so the
+             * reciprocal needs the cubic step r*(1+e+e^2) before the linear
+             * one.  Temporaries are four pairs above the RA range: scratch is
+             * only two pairs. */
+            if (c->ddiv_base < 0) {
+                int base = (c->max_reg + 1) & ~1;
+                if (base + 8 > NV_GPR_LIMIT) {
+                    fail(c, "fp64 division: no temporary window");
+                    return;
+                }
+                c->ddiv_base = base;
+                c->max_reg = base + 8;
+            }
+            int rr = c->ddiv_base, er = rr + 2, tr = rr + 4, qr = rr + 6;
+            nv_src sb = b, sa = a;
+            /* r.hi = RCP64(b.hi); r.lo = 0 */
+            emit_mufu(c, rr + 1, nv_gpr((uint8_t)(sb.reg + 1)), NV_MUFU_RCP64);
+            e_mov(c, rr, nv_imm(0));
+            for (int pass = 0; pass < 2; pass++) {
+                nv_dfma(w, (uint8_t)er, s_fneg(sb), nv_gpr64((uint8_t)rr),
+                        nv_imm(0x3ff00000u), NV_RND_NEAREST, ct_mio());
+                emit(c, w);
+                if (pass == 0) {
+                    nv_dfma(w, (uint8_t)tr, nv_gpr64((uint8_t)er),
+                            nv_gpr64((uint8_t)er), nv_gpr64((uint8_t)er),
+                            NV_RND_NEAREST, ct_mio());
+                    emit(c, w);
+                    nv_dfma(w, (uint8_t)rr, nv_gpr64((uint8_t)rr),
+                            nv_gpr64((uint8_t)tr), nv_gpr64((uint8_t)rr),
+                            NV_RND_NEAREST, ct_mio());
+                } else {
+                    nv_dfma(w, (uint8_t)rr, nv_gpr64((uint8_t)rr),
+                            nv_gpr64((uint8_t)er), nv_gpr64((uint8_t)rr),
+                            NV_RND_NEAREST, ct_mio());
+                }
+                emit(c, w);
+            }
+            nv_dmul(w, (uint8_t)qr, sa, nv_gpr64((uint8_t)rr),
+                    NV_RND_NEAREST, ct_mio());
+            emit(c, w);
+            nv_dfma(w, (uint8_t)er, s_fneg(sb), nv_gpr64((uint8_t)qr), sa,
+                    NV_RND_NEAREST, ct_mio());
+            emit(c, w);
+            nv_dfma(w, d8, nv_gpr64((uint8_t)rr), nv_gpr64((uint8_t)er),
+                    nv_gpr64((uint8_t)qr), NV_RND_NEAREST, ct_mio());
+            emit(c, w);
+            return;
+        }
         case nir_op_ffma:
             nv_dfma(w, d8, a, b, cc, NV_RND_NEAREST, ct); break;
         default:
@@ -4296,6 +4347,7 @@ static void compile_impl(nv_ctx* c, nir_function_impl* impl) {
      * (max_reg already ~244 of 253).  B=win, A=win+2, D=win+6, C=win+10 keeps
      * A/D 4-aligned and B 2-aligned when win == 2 (mod 4). */
     c->imma_win = -1;
+    c->ddiv_base = -1;
     c->pred_cache_reg = -1;
     c->pred_cache_p = -1;
     for (int i = 0; i < 8; i++) c->pred_def[i] = -1;
