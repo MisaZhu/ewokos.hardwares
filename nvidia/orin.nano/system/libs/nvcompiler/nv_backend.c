@@ -3467,6 +3467,36 @@ static bool merge_shared_loads(nir_shader* nir) {
     return progress;
 }
 
+/* After bool lowering a condition is a 0/~0 int32 mask, which the generic
+ * constant folder does not recognise as a select condition.  A constant mask
+ * makes the select a copy -- and left alone it costs a MOV, a 13-cycle ISETP
+ * and the SEL itself. */
+static bool nv_fold_const_select(nir_shader* nir) {
+    bool progress = false;
+    nir_foreach_function_impl(impl, nir) {
+        nir_foreach_block(block, impl) {
+            nir_foreach_instr_safe(instr, block) {
+                if (instr->type != nir_instr_type_alu)
+                    continue;
+                nir_alu_instr* a = nir_instr_as_alu(instr);
+                if (a->op != nir_op_bcsel && a->op != nir_op_b32csel)
+                    continue;
+                if (a->def.num_components != 1)
+                    continue;
+                if (!nir_src_is_const(a->src[0].src))
+                    continue;
+                uint32_t c = nir_src_as_uint(a->src[0].src);
+                nir_def* pick = a->src[c ? 1 : 2].src.ssa;
+                nir_def_rewrite_uses(&a->def, pick);
+                nir_instr_remove(&a->instr);
+                progress = true;
+            }
+        }
+        nir_progress(progress, impl, nir_metadata_control_flow);
+    }
+    return progress;
+}
+
 /* Runs after nir_lower_bool_to_int32: bools are 0/~0 masks by then, so ~cmp
  * is the complement comparison and the mask NOT disappears. */
 static bool nv_invert_not(nir_shader* nir) {
@@ -4004,6 +4034,7 @@ static bool lower(nir_shader* nir) {
         progress |= merge_word_loads(nir);
         progress |= merge_shared_loads(nir);
         progress |= nv_invert_not(nir);
+        progress |= nv_fold_const_select(nir);
         progress |= nir_opt_dce(nir);
         progress |= nir_opt_cse(nir);
         progress |= nir_opt_constant_folding(nir);
