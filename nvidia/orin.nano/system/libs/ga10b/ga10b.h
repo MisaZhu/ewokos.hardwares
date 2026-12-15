@@ -332,6 +332,9 @@ typedef struct {
     void*    sem_va;    uint64_t sem_phy;   /* semaphore payload page */
     uint64_t sem_gpu_va;
     uint32_t sem_val;                        /* last released value */
+    int defer_doorbell;                      /* queue without kicking: graph
+                                              * batches ring once via
+                                              * ga10b_compute_submit */
     void*    rq_va;     uint64_t rq_phy;    /* engine method buffer (runqueue) */
     uint64_t rq_gpu_va;
     /* readable scratch bound in place of NULL SSBO bases: the backend lowers
@@ -392,6 +395,8 @@ int ga10b_compute_launch(ga10b_chan_t* ch, const uint32_t* qmd_words);
 int ga10b_compute_queue_slot(ga10b_chan_t* ch, uint32_t cb0_size,
                              void** cb0_va, uint64_t* cb0_gpu_va);
 int ga10b_compute_queue(ga10b_chan_t* ch, const uint32_t* qmd_words);
+/* doorbell for launches queued with ch->defer_doorbell set */
+int ga10b_compute_submit(ga10b_chan_t* ch);
 uint32_t ga10b_compute_queued(void);
 void ga10b_compute_timestamps(int enable);
 int ga10b_compute_timestamp(uint32_t slot, uint64_t* timestamp);
@@ -423,6 +428,26 @@ int ga10b_kernel_launch_compute(ga10b_chan_t* ch, ga10b_module_t* m, int kernel,
                                 const uint64_t* ssbo_va, uint32_t nssbo,
                                 const uint32_t* texdesc,
                                 uint32_t texdesc_dwords);
+/* graph batch: node descriptors are ga10b_dev_graph_node_t (ga10b_dev.h);
+ * m == NULL marks an empty (join) node that carries dependencies only.
+ * Pre-built launch state of one graph node: the QMD with every kmeta-fixed
+ * field filled (cb0 address and release0 payload are patched at exec) plus
+ * the constant bank 0 image without the parameter window */
+typedef struct {
+    uint32_t qmd[64];                        /* QMD v3.0 words */
+    uint32_t cb0[GA10B_QUEUE_CB0 / 4u];
+    uint32_t cb0_size;
+    uint32_t param_base;
+} ga10b_graph_tpl_t;
+int ga10b_graph_tpl_build(ga10b_chan_t* ch, ga10b_module_t* m, int kernel,
+                          const uint32_t grid[3], const uint32_t block[3],
+                          uint32_t dyn_smem, ga10b_graph_tpl_t* t);
+/* copy the template into the next queue slot, overlay the parameter window,
+ * patch cb0 address + release0 payload and queue (no doorbell while
+ * ch->defer_doorbell is set).  1 = queue full: submit + drain, then retry. */
+int ga10b_graph_exec_node(ga10b_chan_t* ch, ga10b_module_t* m, int kernel,
+                          const ga10b_graph_tpl_t* t, const void* params,
+                          uint32_t params_size);
 /* self-tests: projects/kuda vadd, and the portablegl geometry kernels
  * (fill + xform + raster) against their CPU reference */
 int ga10b_compute_vadd(ga10b_chan_t* ch, const char* cubin_path);

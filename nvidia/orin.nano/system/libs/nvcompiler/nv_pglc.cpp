@@ -240,6 +240,8 @@ compile_compute_source(const char *cs_src, struct pglc_program *res)
    }
    if (!nv_be_compile_compute(cs_nir, &be, tex_base, res->log, sizeof(res->log)))
       goto fail;
+   if (be.skipped)
+      goto fail;
 
    st = &res->stage[PGLC_STAGE_COMPUTE];
    ab = (struct nv_pglc_stage *)calloc(1, sizeof(*ab));

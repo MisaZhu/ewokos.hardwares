@@ -14,6 +14,7 @@
 #include "orin_kuda_bsp.h"
 #include <ga10b/ga10b_dev.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -143,10 +144,19 @@ static CUresult ga10b_ctx_destroy(CUcontext ctx)
     return KUDA_SUCCESS;
 }
 
+/* A sticky queue failure means no further kernel reaches the GPU this
+ * session, so it must not be reported as a per-launch timeout the caller
+ * could shrug off and keep computing with. */
+static CUresult ga10b_launch_error(void)
+{
+    return ga10b_dev_poisoned() ? KUDA_ERROR_CONTEXT_IS_DESTROYED
+                                : KUDA_ERROR_LAUNCH_FAILED;
+}
+
 /* Run every queued launch to completion. */
 static CUresult ga10b_drain(void)
 {
-    return ga10b_dev_flush() == 0 ? KUDA_SUCCESS : KUDA_ERROR_LAUNCH_FAILED;
+    return ga10b_dev_flush() == 0 ? KUDA_SUCCESS : ga10b_launch_error();
 }
 
 static CUresult ga10b_ctx_sync(CUcontext ctx)
@@ -287,15 +297,22 @@ static CUresult ga10b_memcpy_d2h(CUcontext ctx, void *dst, CUdeviceptr src, size
     if (!ga10b_range(ctx, src, n))
         return KUDA_ERROR_INVALID_VALUE;
     return ga10b_dev_read(ctx, dst, src, n) == 0 ? KUDA_SUCCESS
-                                                 : KUDA_ERROR_LAUNCH_FAILED;
+                                                 : ga10b_launch_error();
 }
 
 static CUresult ga10b_memcpy_d2d(CUcontext ctx, CUdeviceptr dst, CUdeviceptr src, size_t n)
 {
     void *d = ga10b_range(ctx, dst, n);
     void *s = ga10b_range(ctx, src, n);
-    if (!d || !s)
+    if (!d || !s) {
+        printf("DBG d2d fail dst=%llx src=%llx n=%zu d=%p s=%p\n",
+               (unsigned long long)dst, (unsigned long long)src, n, d, s);
+        for (struct ga10b_alloc *a = ((struct ga10b_ctx *)ctx->be_priv)->allocs;
+             a; a = a->next)
+            printf("DBG   alloc base=%llx size=%zu\n",
+                   (unsigned long long)a->gpu_va, (size_t)a->size);
         return KUDA_ERROR_INVALID_VALUE;
+    }
     ga10b_dev_sync_to_cpu();
     __asm__ volatile("dsb sy" ::: "memory");
     /* NC source reads benefit from MLP; overlapping ranges keep memmove. */
@@ -359,7 +376,7 @@ static CUresult ga10b_launch(CUcontext ctx, CUfunction f, const struct kuda_laun
         gc->cpu_dirty = 0;
     }
     int r = ga10b_dev_launch_async(m, kid, cfg->grid, cfg->block, args, dyn);
-    return r == 0 ? KUDA_SUCCESS : KUDA_ERROR_LAUNCH_FAILED;
+    return r == 0 ? KUDA_SUCCESS : ga10b_launch_error();
 }
 
 static CUresult ga10b_stream_create(CUstream s)
@@ -454,6 +471,121 @@ static CUresult ga10b_event_elapsed(CUevent a, CUevent b, float *ms)
     return KUDA_SUCCESS;
 }
 
+/* ---- graph batch submission ----
+ * instantiate resolves every node's kernel id once and pre-builds the
+ * per-node launch state in the driver (QMD templates on the in-process
+ * path); exec replays the topologically ordered batch with one doorbell.
+ * Empty (join) nodes carry dependencies only and submit no GPU work. */
+
+struct ga10b_graph_priv {
+    ga10b_graph_t *devg;          /* driver-side pre-built batch, or NULL */
+    ga10b_dev_graph_node_t *nodes;
+    size_t n;
+};
+
+static CUresult ga10b_graph_instantiate(CUcontext ctx, struct CUgraphExec_st *exec,
+                                        const struct kuda_launch_cfg *launches, size_t n)
+{
+    (void)ctx;
+    struct ga10b_graph_priv *gp = (struct ga10b_graph_priv *)calloc(1, sizeof(*gp));
+    if (!gp)
+        return KUDA_ERROR_OUT_OF_MEMORY;
+    gp->n = n;
+    if (n) {
+        gp->nodes = (ga10b_dev_graph_node_t *)calloc(n, sizeof(*gp->nodes));
+        if (!gp->nodes) {
+            free(gp);
+            return KUDA_ERROR_OUT_OF_MEMORY;
+        }
+    }
+    CUresult r = KUDA_SUCCESS;
+    for (size_t i = 0; i < n; i++) {
+        const struct kuda_launch_cfg *cfg = &launches[i];
+        ga10b_dev_graph_node_t *nd = &gp->nodes[i];
+        if (!cfg->func)
+            continue; /* empty join node */
+        const struct kuda_kernel_info *k = cfg->func->kernel;
+        if (cfg->smem < k->shared_size) {
+            r = KUDA_ERROR_INVALID_VALUE;
+            goto fail;
+        }
+        ga10b_module_t *m = (ga10b_module_t *)cfg->func->mod->be_priv;
+        int kid = cfg->func->be_id;
+        if (kid < 0) {
+            kid = ga10b_module_kernel(m, k->name);
+            if (kid < 0) {
+                r = KUDA_ERROR_NOT_FOUND;
+                goto fail;
+            }
+            cfg->func->be_id = kid;
+        }
+        nd->m = m;
+        nd->kernel = kid;
+        for (unsigned d = 0; d < 3; d++) {
+            nd->grid[d] = cfg->grid[d];
+            nd->block[d] = cfg->block[d];
+        }
+        nd->dyn_smem = cfg->smem - k->shared_size;
+        nd->params = cfg->params;
+        nd->params_size = (uint32_t)cfg->params_size;
+    }
+    gp->devg = ga10b_dev_graph_instantiate(gp->nodes, (uint32_t)n);
+    /* devg NULL (e.g. allocation failure): exec falls back to per-node
+     * async launches, which the driver still batches into one RPC/flush */
+    exec->be_priv = gp;
+    return KUDA_SUCCESS;
+fail:
+    free(gp->nodes);
+    free(gp);
+    return r;
+}
+
+static CUresult ga10b_graph_exec(CUcontext ctx, struct CUgraphExec_st *exec,
+                                 const struct kuda_launch_cfg *launches, size_t n)
+{
+    struct ga10b_graph_priv *gp = (struct ga10b_graph_priv *)exec->be_priv;
+    struct ga10b_ctx *gc = (struct ga10b_ctx *)ctx->be_priv;
+    /* SetParams reallocates the node's parameter window: refresh the borrowed
+     * pointers from the launch array the core just filled */
+    for (size_t i = 0; i < n; i++) {
+        gp->nodes[i].params = launches[i].params;
+        gp->nodes[i].params_size = (uint32_t)launches[i].params_size;
+    }
+    if (gc->cpu_dirty) {
+        __asm__ volatile("dsb sy" ::: "memory");
+        ga10b_dev_sync_to_gpu();
+        gc->cpu_dirty = 0;
+    }
+    if (gp->devg)
+        return ga10b_dev_graph_exec(gp->devg, gp->nodes) == 0
+                   ? KUDA_SUCCESS : ga10b_launch_error();
+    for (size_t i = 0; i < n; i++) {
+        const ga10b_dev_graph_node_t *nd = &gp->nodes[i];
+        if (!nd->m)
+            continue;
+        const struct kuda_kernel_info *k = launches[i].func->kernel;
+        void *args[KUDA_MAX_PARAMS];
+        for (unsigned p = 0; p < k->nparams; p++)
+            args[p] = (uint8_t *)nd->params + k->params[p].offset;
+        if (ga10b_dev_launch_async(nd->m, nd->kernel, nd->grid, nd->block,
+                                   args, nd->dyn_smem) != 0)
+            return ga10b_launch_error();
+    }
+    return ga10b_drain();
+}
+
+static void ga10b_graph_exec_destroy(CUcontext ctx, struct CUgraphExec_st *exec)
+{
+    (void)ctx;
+    struct ga10b_graph_priv *gp = (struct ga10b_graph_priv *)exec->be_priv;
+    if (gp) {
+        ga10b_dev_graph_destroy(gp->devg);
+        free(gp->nodes);
+        free(gp);
+    }
+    exec->be_priv = NULL;
+}
+
 static const struct kuda_backend ga10b_backend = {
     .name = "orin-ga10b",
     .image_arch = KUDA_GA10B_SM,
@@ -487,6 +619,9 @@ static const struct kuda_backend ga10b_backend = {
     .event_sync = ga10b_event_sync,
     .event_query = ga10b_event_query,
     .event_elapsed = ga10b_event_elapsed,
+    .graph_instantiate = ga10b_graph_instantiate,
+    .graph_exec = ga10b_graph_exec,
+    .graph_exec_destroy = ga10b_graph_exec_destroy,
 };
 
 const struct kuda_backend *kuda_backend_bsp(void)

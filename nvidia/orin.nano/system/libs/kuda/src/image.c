@@ -9,7 +9,6 @@
  * binary-image hook with the same parse.
  */
 #include "internal.h"
-#include <stdio.h>
 #include "cubin.h"
 #include "orin_kuda_bsp.h"
 #include <stdlib.h>
@@ -22,8 +21,9 @@ CUresult orin_module_parse(CUmodule mod, const void *image, size_t size_hint,
                            int upload)
 {
     size_t size = cubin_image_size(image, size_hint);
-    if (size == 0)
+    if (size == 0) {
         return KUDA_ERROR_INVALID_IMAGE;
+    }
     uint8_t *copy = (uint8_t *)malloc(size);
     if (!copy)
         return KUDA_ERROR_OUT_OF_MEMORY;
@@ -33,7 +33,8 @@ CUresult orin_module_parse(CUmodule mod, const void *image, size_t size_hint,
     memset(&img, 0, sizeof(img));
     img.data = copy;
     img.size = size;
-    if (cubin_parse(&img, copy, size) != KUBIN_OK) {
+    int prc = cubin_parse(&img, copy, size);
+    if (prc != KUBIN_OK) {
         free(copy);
         return KUDA_ERROR_INVALID_IMAGE;
     }
@@ -48,9 +49,6 @@ CUresult orin_module_parse(CUmodule mod, const void *image, size_t size_hint,
      * R_CUDA_64 pattern (cubin_reloc_supported); refuse anything else
      * rather than run code that reads unrelocated addresses. */
     if (cubin_needs_relocation(&img) && !cubin_reloc_supported(&img)) {
-        printf("DBG reloc nrelocs=%u ginit=%u gbss=%u nk=%u sm=%u size=%u\n",
-               img.nrelocs, img.global_init_size, img.global_bss_size,
-               img.nkernels, img.sm, img.size);
         free(copy);
         return KUDA_ERROR_NOT_SUPPORTED;
     }

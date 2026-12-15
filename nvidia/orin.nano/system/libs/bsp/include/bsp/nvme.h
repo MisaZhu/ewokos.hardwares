@@ -85,6 +85,21 @@ int nvme_find_root_partition(uint64_t* start_lba, uint64_t* block_count);
 int nvme_read_stream(uint64_t lba, void* dst, uint64_t bytes,
 		uint32_t chunk, uint32_t depth, bool copy_out);
 
+/* Batched write: pipeline `depth` commands of `chunk` bytes per batch from
+ * a bounce arena, overlapping the memcpy of the next batch with the drive's
+ * program latency.  chunk/depth are clamped to the arena, PRP pool and SQ.
+ * Returns the number of bytes written, or a negative errno.
+ * Completion means the drive acknowledged the writes (volatile cache);
+ * call nvme_flush() for durability. */
+int nvme_write_stream(uint64_t lba, const void* src, uint64_t bytes,
+		uint32_t chunk, uint32_t depth);
+
+/* Write from a caller buffer that is physically contiguous and DMA-reachable
+ * (page aligned, below 4GB): the device reads it directly, no bounce copy.
+ * Returns blocks written, or negative on error. */
+int nvme_write_phys(uint64_t lba, const void* src_va, uint64_t src_phys,
+		uint32_t blocks);
+
 /* One physically contiguous, DMA-reachable destination range. */
 typedef struct {
 	uint64_t lba;

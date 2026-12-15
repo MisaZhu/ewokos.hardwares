@@ -47,7 +47,11 @@
 #include "ga10b_gating.h"
 
 #define GR_CTX_IMAGE_FALLBACK  0x80000u   /* dry-run DISCOVER placeholder */
-#define GR_LOCAL_MEM_SIZE      0x80000u   /* 512KB shader local window */
+/* Must cover per_tpc * tpc_total for the largest per-thread local demand any
+ * loaded kernel declares (QMD SHADER_LOCAL_MEMORY_LOW_SIZE).  The nvcc sm_87
+ * ops need 64 B/lane -> per_warp 2 KiB -> per_tpc 192 KiB -> 768 KiB over 4
+ * TPCs, which the old 512 KB window rejected. */
+#define GR_LOCAL_MEM_SIZE      0x200000u  /* 2MB shader local window */
 #define GR_DISPATCH_WORDS      19u
 /* queued launches (ga10b_compute_queue): each owns a QMD and a private copy
  * of constant bank 0 until the queue is drained */
@@ -1759,8 +1763,15 @@ int ga10b_compute_queue(ga10b_chan_t* ch, const uint32_t* qmd_words) {
     ch->sem_val++;
     gr.q_n++;
     ga10b_chan_push(ch, start, n);
-    ga10b_chan_submit(ch);
+    if (!ch->defer_doorbell)
+        ga10b_chan_submit(ch);
     return 0;
+}
+
+/* one doorbell for everything queued with ch->defer_doorbell set (graph
+ * batches); a no-op kick when nothing new was queued is harmless */
+int ga10b_compute_submit(ga10b_chan_t* ch) {
+    return ga10b_chan_submit(ch);
 }
 
 uint32_t ga10b_compute_queued(void) {

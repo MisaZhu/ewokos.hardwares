@@ -12,7 +12,9 @@
 #include <pthread.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sd/sd.h>
 
 /* The underlying driver keeps ONE shared DMA arena and queue state for
  * all commands.  Callers (e.g. sdfsd's multi_task workers under the
@@ -21,7 +23,7 @@
  * sufficient. */
 static pthread_mutex_t _nvme_lock = PTHREAD_MUTEX_INITIALIZER;
 
-int bsp_nvme_init(void) {
+static int nvme_sd_init(void) {
 	nvme_pci_dev_t dev;
 	nvme_info_t info;
 	int found;
@@ -52,6 +54,77 @@ int bsp_nvme_init(void) {
 	}
 	pthread_mutex_unlock(&_nvme_lock);
 	return 0;
+}
+
+/* libsd speaks 512-byte sectors; the controller speaks its own LBA size.
+ * A 512-byte namespace maps 1:1.  A larger LBA needs the covering blocks
+ * bounced, and a write must not clobber the rest of a partial block. */
+static int32_t nvme_sd_rw(int32_t sector, void *buf, uint32_t count, int write)
+{
+	uint32_t bs = bsp_nvme_get_block_size();
+
+	if (sector < 0 || buf == NULL || count == 0 || bs == 0)
+		return -1;
+	if (bs == 512) {
+		int32_t rc = write ?
+			bsp_nvme_write((uint64_t)(uint32_t)sector, buf, count) :
+			bsp_nvme_read((uint64_t)(uint32_t)sector, buf, count);
+		return rc == (int32_t)count ? 0 : -1;
+	}
+	uint32_t per = bs / 512;
+	if (per == 0 || bs % 512 != 0)
+		return -1;
+	uint64_t first = (uint64_t)(uint32_t)sector / per;
+	uint32_t skip = (uint32_t)sector % per;
+	uint32_t nblk = (skip + count + per - 1) / per;
+	uint8_t *tmp = (uint8_t *)malloc((size_t)nblk * bs);
+	if (tmp == NULL)
+		return -1;
+	if (bsp_nvme_read(first, tmp, nblk) != (int32_t)nblk) {
+		free(tmp);
+		return -1;
+	}
+	if (write) {
+		memcpy(tmp + (size_t)skip * 512, buf, (size_t)count * 512);
+		if (bsp_nvme_write(first, tmp, nblk) != (int32_t)nblk) {
+			free(tmp);
+			return -1;
+		}
+	} else {
+		memcpy(buf, tmp + (size_t)skip * 512, (size_t)count * 512);
+	}
+	free(tmp);
+	return 0;
+}
+
+static int32_t nvme_sd_read_sector(int32_t sector, void *buf)
+{
+	return nvme_sd_rw(sector, buf, 1, 0);
+}
+
+static int32_t nvme_sd_read_sectors(int32_t sector, void *buf, uint32_t count)
+{
+	return nvme_sd_rw(sector, buf, count, 0);
+}
+
+static int32_t nvme_sd_write_sector(int32_t sector, const void *buf)
+{
+	return nvme_sd_rw(sector, (void *)buf, 1, 1);
+}
+
+static int32_t nvme_sd_write_sectors(int32_t sector, const void *buf,
+		uint32_t count)
+{
+	return nvme_sd_rw(sector, (void *)buf, count, 1);
+}
+
+int bsp_nvme_init(void) {
+	int ret = sd_init_ex(nvme_sd_init, nvme_sd_read_sector,
+			nvme_sd_read_sectors, nvme_sd_write_sector,
+			nvme_sd_write_sectors, bsp_nvme_flush);
+	if (ret == 0)
+		sd_enable_sector_buffer(0);
+	return ret;
 }
 
 int bsp_nvme_last_init_stage(void) {
@@ -91,6 +164,19 @@ int32_t bsp_nvme_read_phys(uint64_t start_lba, void *buf, uint64_t buf_phys,
 	return rc;
 }
 
+int32_t bsp_nvme_write_phys(uint64_t start_lba, const void *buf,
+		uint64_t buf_phys, uint32_t count) {
+	int rc;
+
+	if (buf == NULL || count == 0)
+		return -1;
+	pthread_mutex_lock(&_nvme_lock);
+	rc = nvme_write_phys(start_lba, buf, buf_phys, count) == (int)count ?
+		(int32_t)count : -1;
+	pthread_mutex_unlock(&_nvme_lock);
+	return rc;
+}
+
 uint32_t bsp_nvme_caps(void) {
 	return BSP_NVME_CAP_PHYS | BSP_NVME_CAP_SG;
 }
@@ -109,7 +195,7 @@ int32_t bsp_nvme_read_sg(const bsp_nvme_sg_t *segs, uint32_t nseg) {
 		total += segs[i].bytes;
 	}
 	pthread_mutex_lock(&_nvme_lock);
-	rc = nvme_read_stream_sg(s, nseg, UINT32_MAX, 4);
+	rc = nvme_read_stream_sg(s, nseg, UINT32_MAX, 16);
 	pthread_mutex_unlock(&_nvme_lock);
 	return rc == (int)total ? (int32_t)total : -1;
 }
@@ -147,6 +233,13 @@ int32_t bsp_nvme_flush(void) {
 	rc = nvme_flush() == 0 ? 0 : -1;
 	pthread_mutex_unlock(&_nvme_lock);
 	return rc;
+}
+
+/* sdfsd write chunk cap: 4MB lets one ext3_write call fill the NVMe write
+ * pipeline (8x512K commands, ~1.2ms at the Gen3 x4 ceiling) so file writes
+ * reach the block-device rate; the fs lock stays fair to readers. */
+uint32_t bsp_sdfsd_write_chunk(void) {
+	return 4 * 1024 * 1024;
 }
 
 /* sdfsd dev.cmd hook (weak extern in the shared sdfsd).  `apst` reports

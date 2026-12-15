@@ -14,6 +14,7 @@
 #include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdio.h>
 #include <unistd.h>
 #include <ewoksys/klog.h>
 #include <ewoksys/sys.h>
@@ -37,7 +38,7 @@ char ga10b_last_kernel[64];
 static int kernel_qmd(ga10b_chan_t* ch, ga10b_module_t* m, int kernel,
                       const uint32_t grid[3], const uint32_t block[3],
                       uint32_t dyn_smem, uint64_t cb0_gpu_va,
-                      struct kuda_qmd* q);
+                      uint32_t payload, struct kuda_qmd* q);
 static int kernel_submit(ga10b_chan_t* ch, ga10b_module_t* m, int kernel,
                          const uint32_t grid[3], const uint32_t block[3],
                          uint32_t dyn_smem);
@@ -243,11 +244,13 @@ int ga10b_kernel_launch_dyn(ga10b_chan_t* ch, ga10b_module_t* m, int kernel,
     return kernel_submit(ch, m, kernel, grid, block, dyn_smem);
 }
 
-/* QMD of one launch; constant bank 0 is read at cb0_gpu_va */
+/* QMD of one launch; constant bank 0 is read at cb0_gpu_va.  payload is the
+ * release0 value (ch->sem_val + 1 for a live launch, 0 for a graph template
+ * that is patched at exec). */
 static int kernel_qmd(ga10b_chan_t* ch, ga10b_module_t* m, int kernel,
                       const uint32_t grid[3], const uint32_t block[3],
                       uint32_t dyn_smem, uint64_t cb0_gpu_va,
-                      struct kuda_qmd* q) {
+                      uint32_t payload, struct kuda_qmd* q) {
     const struct cubin_kernel* k = &m->img.kernels[kernel];
     mod_kernel_t* mk = &m->k[kernel];
     struct kuda_qmd_launch l;
@@ -260,7 +263,7 @@ static int kernel_qmd(ga10b_chan_t* ch, ga10b_module_t* m, int kernel,
     }
     l.cbuf[0] = cb0_gpu_va;
     l.semaphore = ch->sem_gpu_va;
-    l.payload = ch->sem_val + 1u;
+    l.payload = payload;
     for (uint32_t i = 0; i < 3; i++) {
         l.grid[i] = grid[i];
         l.block[i] = block[i];
@@ -271,15 +274,26 @@ static int kernel_qmd(ga10b_chan_t* ch, ga10b_module_t* m, int kernel,
         return -1;
     }
     snprintf(ga10b_last_kernel, sizeof ga10b_last_kernel, "%s", k->name);
-    if (!strcmp(k->name, "gemv") || !strcmp(k->name, "rmsnorm")) {
+    /* SYS_KPRINT writes the uart with interrupts off and the kernel lock held
+     * (kernel/lib/src/kprintf.c), so console bytes stall the whole machine at
+     * baud rate: the 65-line dump below is ~3250 chars ~282 ms per launch at
+     * 115200, and it rotates the log cache past the run's own result lines. */
+    if (!ga10b.quiet &&
+        (!strcmp(k->name, "gemv") || !strcmp(k->name, "rmsnorm"))) {
         klog("ga10b: KQMD %s reg=%u pb=0x%x pt=%u sh=%u fr=%u ms=%u\n", k->name,
              k->reg_count, k->param_base, k->param_total, k->shared_size,
              k->frame_size, k->min_stack);
         for (int wi = 0; wi < 64; wi++)
             klog("ga10b: KQMD %s w[%d]=%08x\n", k->name, wi, q->w[wi]);
     }
-    klog("ga10b: QMD %s shared=%u block=%ux%ux%u grid=%u pay=%u\n",
-         k->name, k->shared_size, block[0], block[1], block[2], grid[0], l.payload);
+    /* ~56 chars ~4.9 ms of the same stall on every launch.  Keep the first few
+     * (they identify the driver build and the grid) plus a sparse sample. */
+    static unsigned long qmd_log_n;
+    unsigned long qn = ++qmd_log_n;
+    if (qn <= 8 || (qn % 64) == 0)
+        klog("ga10b: QMD %s shared=%u block=%ux%ux%u grid=%u pay=%u n=%lu\n",
+             k->name, k->shared_size, block[0], block[1], block[2], grid[0],
+             l.payload, qn);
     return 0;
 }
 
@@ -290,7 +304,7 @@ static int kernel_submit(ga10b_chan_t* ch, ga10b_module_t* m, int kernel,
                          uint32_t dyn_smem) {
     struct kuda_qmd q;
     if (kernel_qmd(ch, m, kernel, grid, block, dyn_smem,
-                   m->k[kernel].bank_gpu_va[0], &q) != 0)
+                   m->k[kernel].bank_gpu_va[0], ch->sem_val + 1u, &q) != 0)
         return -1;
     __asm__ volatile("dsb sy" ::: "memory");
     return ga10b_compute_launch(ch, q.w);
@@ -340,8 +354,80 @@ int ga10b_kernel_queue_dyn(ga10b_chan_t* ch, ga10b_module_t* m, int kernel,
         bind_null_ssbos(cb0, ch->null_gpu_va);
     memcpy(slot, cb0, size);
     struct kuda_qmd q;
-    if (kernel_qmd(ch, m, kernel, grid, block, dyn_smem, slot_gpu_va, &q) != 0)
+    if (kernel_qmd(ch, m, kernel, grid, block, dyn_smem, slot_gpu_va,
+                   ch->sem_val + 1u, &q) != 0)
         return -1;
+    return ga10b_compute_queue(ch, q.w);
+}
+
+/* ---- graph batch: pre-filled templates + one-doorbell submission ---- */
+
+/* Instantiate-time pre-fill: kmeta fixes the parameter window layout, block
+ * shape, shared memory and bank bindings, so the whole QMD and the constant
+ * bank 0 image can be built once per node.  Only the cb0 slot address and
+ * the release0 payload stay open (patched per exec); the parameter window
+ * itself is overlaid at exec, so SetParams snapshots take effect without
+ * re-instantiation. */
+int ga10b_graph_tpl_build(ga10b_chan_t* ch, ga10b_module_t* m, int kernel,
+                          const uint32_t grid[3], const uint32_t block[3],
+                          uint32_t dyn_smem, ga10b_graph_tpl_t* t) {
+    if (m == NULL || kernel < 0 || kernel >= m->img.nkernels)
+        return -1;
+    const struct cubin_kernel* k = &m->img.kernels[kernel];
+    mod_kernel_t* mk = &m->k[kernel];
+    uint32_t size = mk->bank_size[0];
+    if (size < CB0_STACK_PTR + 4u || size > GA10B_QUEUE_CB0)
+        return -1;
+    memset(t, 0, sizeof(*t));
+    t->cb0_size = size;
+    t->param_base = k->param_base;
+    const struct cubin_cbank* src =
+        k->cbank[0].size != 0 ? &k->cbank[0] : &m->img.cbank[0];
+    if (src->size != 0 && src->data != NULL)
+        memcpy(t->cb0, src->data, src->size);
+    uint32_t local = k->frame_size > k->min_stack ? k->frame_size
+                                                  : k->min_stack;
+    for (uint32_t i = 0; i < 3; i++) {
+        t->cb0[CB0_BLOCK_DIM / 4u + i] = block[i];
+        t->cb0[CB0_GRID_DIM / 4u + i] = grid[i];
+    }
+    t->cb0[CB0_STACK_PTR / 4u] = (local + 0xfu) & ~0xfu;
+    if (k->param_base == 0)   /* kudacc SSBO-base layout only */
+        bind_null_ssbos(t->cb0, ch->null_gpu_va);
+    struct kuda_qmd q;
+    if (kernel_qmd(ch, m, kernel, grid, block, dyn_smem, 0, 0, &q) != 0)
+        return -1;
+    memcpy(t->qmd, q.w, sizeof(t->qmd));
+    return 0;
+}
+
+/* Exec-time patch + queue of one pre-filled node.  The parameter window is
+ * the core's packed kmeta snapshot (offset + value), copied over the
+ * template's param region; params never overlap the launch-state head. */
+int ga10b_graph_exec_node(ga10b_chan_t* ch, ga10b_module_t* m, int kernel,
+                          const ga10b_graph_tpl_t* t, const void* params,
+                          uint32_t params_size) {
+    if (m == NULL || kernel < 0 || kernel >= m->img.nkernels)
+        return -1;
+    const struct cubin_kernel* k = &m->img.kernels[kernel];
+    if (params_size != k->param_total ||
+        (k->param_total != 0 && params == NULL))
+        return -1;
+    void* slot;
+    uint64_t slot_gpu_va;
+    int rc = ga10b_compute_queue_slot(ch, t->cb0_size, &slot, &slot_gpu_va);
+    if (rc != 0)
+        return rc;
+    memcpy(slot, t->cb0, t->cb0_size);
+    if (k->param_total != 0)
+        memcpy((uint8_t*)slot + t->param_base, params, k->param_total);
+    struct kuda_qmd q;
+    memcpy(q.w, t->qmd, sizeof(q.w));
+    /* same 16-align rounding kuda_qmd_from_kernel applied to the template */
+    uint32_t cbsz = (t->cb0_size + 15u) & ~15u;
+    if (kuda_qmd_set_cbuf(&q, 0, slot_gpu_va, cbsz) != 0)
+        return -1;
+    kuda_qmd_set_release0(&q, ch->sem_gpu_va, ch->sem_val + 1u);
     return ga10b_compute_queue(ch, q.w);
 }
 

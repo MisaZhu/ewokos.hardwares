@@ -9,6 +9,9 @@
  *   nvprobe write <MB> <start_lba> confirm
  *                           DESTRUCTIVE write benchmark with read-back
  *                           verification; refuses to run without "confirm"
+ *   nvprobe wsweep <MB> <start_lba> confirm
+ *                           DESTRUCTIVE pipelined-write chunk x depth matrix
+ *                           with one read-back integrity check
  *
  * Reads only: the NVMe may hold a live filesystem, so this tool never
  * issues a write unless asked to (there is no write path here).
@@ -500,6 +503,82 @@ int main(int argc, char** argv) {
 					"first=%lld)\n", bad == 0 ? "MATCHES" : "DIFFERS",
 					(unsigned long long)bad,
 					first == ~0ull ? -1LL : (long long)first);
+			free(back);
+		}
+		free(buf);
+		nvme_close();
+		return 0;
+	}
+
+	if (strcmp(mode, "wsweep") == 0) {
+		/* Destructive write matrix: chunk x depth through the pipelined
+		 * write path, then one read-back integrity check of the region. */
+		if (argc < 5 || strcmp(argv[4], "confirm") != 0) {
+			printf("usage: nvprobe wsweep <MB> <start_lba> confirm\n");
+			nvme_close();
+			return 1;
+		}
+		uint32_t bs = info.block_size;
+		uint64_t bytes = strtoull(argv[2], NULL, 0) * 1024ull * 1024ull;
+		uint64_t lba = strtoull(argv[3], NULL, 0);
+		uint64_t blocks = bytes / bs;
+		if (blocks == 0 || lba + blocks > info.nsze ||
+				blocks > 0xffffffffull || bytes > 0x7fffffffull) {
+			printf("nvprobe: bad range lba=%llu blocks=%llu nsze=%llu\n",
+					(unsigned long long)lba, (unsigned long long)blocks,
+					(unsigned long long)info.nsze);
+			nvme_close();
+			return 1;
+		}
+		uint8_t* buf = (uint8_t*)malloc(bytes);
+		if (buf == NULL) {
+			printf("nvprobe: out of memory\n");
+			nvme_close();
+			return 1;
+		}
+		for (uint64_t i = 0; i < bytes; i++)
+			buf[i] = (uint8_t)((i * 31u + (i >> 12)) & 0xff);
+		printf("nvprobe: wsweep %.0f MiB at lba=%llu (pipelined writes)\n",
+				(double)(bytes >> 20), (unsigned long long)lba);
+		uint32_t chunks[] = { 128 * 1024, 256 * 1024, 512 * 1024 };
+		uint32_t depths[] = { 1, 2, 4, 8, 15 };
+		for (unsigned ci = 0; ci < sizeof(chunks) / sizeof(chunks[0]); ci++) {
+			uint32_t chunk = chunks[ci];
+			if (chunk > info.max_xfer)
+				continue;
+			uint32_t dmax = (8u * 1024 * 1024) / (chunk * 4);
+			if (dmax > 15)
+				dmax = 15;   /* SQ keeps one slot free: 4*15 <= 63 */
+			for (unsigned di = 0; di < sizeof(depths) / sizeof(depths[0]); di++) {
+				uint32_t depth = depths[di];
+				if (depth > dmax)
+					continue;
+				uint64_t t0 = ns_now();
+				int r = nvme_write_stream(lba, buf, bytes, chunk, depth);
+				uint64_t t1 = ns_now();
+				printf("  chunk=%6u qd=%2u  %s %6.1f MiB/s  (%llu us)\n",
+						chunk, depth, r == (int)bytes ? "ok  " : "FAIL",
+						mbps(bytes, t1 - t0),
+						(unsigned long long)((t1 - t0) / 1000));
+			}
+		}
+		if (nvme_flush() != 0)
+			printf("nvprobe: WARNING flush failed\n");
+		uint8_t* back = (uint8_t*)malloc(bytes);
+		if (back != NULL) {
+			for (uint64_t off = 0; off < bytes; off += 4096)
+				back[off] = 0;
+			uint64_t t2 = ns_now();
+			int r = nvme_read(lba, back, (uint32_t)blocks);
+			uint64_t t3 = ns_now();
+			uint64_t bad = 0;
+			for (uint64_t i = 0; i < bytes; i++)
+				if (back[i] != buf[i])
+					bad++;
+			printf("nvprobe: read-back %d/%llu blocks %6.1f MiB/s (%llu us) "
+					"%s (%llu mismatched)\n", r, (unsigned long long)blocks,
+					mbps(bytes, t3 - t2), (unsigned long long)((t3 - t2) / 1000),
+					bad == 0 ? "MATCHES" : "DIFFERS", (unsigned long long)bad);
 			free(back);
 		}
 		free(buf);

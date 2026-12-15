@@ -414,6 +414,10 @@ int ga10b_dev_launch_async(ga10b_module_t* m, int kernel,
     return ga10b_dev_launch_dyn(m, kernel, grid, block, args, dyn_smem);
 }
 
+int ga10b_dev_poisoned(void) {
+    return 0;   /* in-process launches wait inline; no sticky queue state */
+}
+
 int ga10b_dev_flush(void) {
     return dev.state == 1 ? 0 : -1;
 }
@@ -430,6 +434,84 @@ int ga10b_dev_launch_compute(ga10b_module_t* m, int kernel,
                                        texdesc, texdesc_dwords);
 }
 
+/* ---- graph batch: pre-filled QMDs, one doorbell per exec ---- */
+
+struct ga10b_graph {
+    uint32_t n;
+    ga10b_graph_tpl_t* tpl;   /* one pre-built template per node slot */
+};
+
+ga10b_graph_t* ga10b_dev_graph_instantiate(const ga10b_dev_graph_node_t* nodes,
+                                           uint32_t n) {
+    if (dev.state != 1 || (n != 0 && nodes == NULL))
+        return NULL;
+    ga10b_graph_t* g = calloc(1, sizeof(*g));
+    if (g == NULL)
+        return NULL;
+    g->n = n;
+    if (n != 0) {
+        g->tpl = calloc(n, sizeof(*g->tpl));
+        if (g->tpl == NULL) {
+            free(g);
+            return NULL;
+        }
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        const ga10b_dev_graph_node_t* nd = &nodes[i];
+        if (nd->m == NULL)      /* empty join node: no GPU work */
+            continue;
+        if (ga10b_graph_tpl_build(&dev.ch, nd->m, nd->kernel, nd->grid,
+                                  nd->block, nd->dyn_smem, &g->tpl[i]) != 0)
+            goto fail;
+    }
+    return g;
+fail:
+    free(g->tpl);
+    free(g);
+    return NULL;
+}
+
+int ga10b_dev_graph_exec(ga10b_graph_t* g, const ga10b_dev_graph_node_t* nodes) {
+    if (dev.state != 1 || g == NULL || (g->n != 0 && nodes == NULL))
+        return -1;
+    ga10b_chan_t* ch = &dev.ch;
+    /* queue every node without kicking, then ring the doorbell once */
+    ch->defer_doorbell = 1;
+    int rc = 0;
+    for (uint32_t i = 0; i < g->n; i++) {
+        const ga10b_dev_graph_node_t* nd = &nodes[i];
+        if (nd->m == NULL)
+            continue;
+        rc = ga10b_graph_exec_node(ch, nd->m, nd->kernel, &g->tpl[i],
+                                   nd->params, nd->params_size);
+        if (rc != 0) {
+            /* ring full (or error): the queued part must be kicked before
+             * drain can ever see its semaphore releases */
+            ga10b_compute_submit(ch);
+            if (ga10b_compute_drain(ch, NULL) != 0) {
+                rc = -1;
+                break;
+            }
+            rc = ga10b_graph_exec_node(ch, nd->m, nd->kernel, &g->tpl[i],
+                                       nd->params, nd->params_size);
+            if (rc != 0)
+                break;
+        }
+    }
+    ch->defer_doorbell = 0;
+    ga10b_compute_submit(ch);
+    if (ga10b_compute_drain(ch, NULL) != 0)
+        rc = -1;
+    return rc;
+}
+
+void ga10b_dev_graph_destroy(ga10b_graph_t* g) {
+    if (g == NULL)
+        return;
+    free(g->tpl);
+    free(g);
+}
+
 /* ---- daemon-side queued launches (gpud only) ---- */
 
 int ga10b_dev_launch_queue(ga10b_module_t* m, int kernel,
@@ -437,9 +519,8 @@ int ga10b_dev_launch_queue(ga10b_module_t* m, int kernel,
                            void* const* args, uint32_t dyn_smem) {
     if (dev.state != 1)
         return -1;
-    /* DEBUG: force synchronous dispatch to isolate queued-ring vs barrier */
-    return ga10b_kernel_launch_dyn(&dev.ch, m, kernel, grid, block, args,
-                                   dyn_smem);
+    return ga10b_kernel_queue_dyn(&dev.ch, m, kernel, grid, block, args,
+                                  dyn_smem);
 }
 
 int ga10b_dev_launch_drain(uint32_t* retired) {

@@ -245,8 +245,9 @@ static int decode(struct nv_emu* e, const uint32_t* w, uint32_t idx, dinstr* d) 
     }
     case 0x14d: if (form != 4) goto bad; d->op = OP_EXIT; break;
     case 0x155:
-        if (form != 1 || !fld(w, 84, 85)) goto bad;
-        d->op = OP_BCLEAR; d->a = (uint32_t)fld(w, 24, 28);
+        if (form != 7 || !fld(w, 84, 85) ||
+            fld(w, 16, 24) != fld(w, 24, 28)) goto bad;
+        d->op = OP_BCLEAR; d->a = (uint32_t)fld(w, 16, 20);
         break;
     case 0x141:
         if (form != 4) goto bad;

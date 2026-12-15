@@ -103,10 +103,26 @@ static int queue_flush(uint32_t flags) {
     for (;;) {
         ga10b_rpc_batch_rep_t rep;
         memset(&rep, 0, sizeof(rep));
-        if (rpc(GA10B_RPC_LAUNCH_BATCH, &req,
+        /* Bracket the RPC: gpud's QMD line only proves the daemon built a QMD,
+         * not that the reply got back.  A "begin" with no matching "end" puts
+         * the hang in the transport; no "begin" at all puts it before the
+         * flush.  Rate-limited: the console is a whole-machine stall. */
+        static unsigned long fl_n;
+        unsigned long fn = ++fl_n;
+        int trace = fn <= 8 || (fn % 64) == 0;
+        if (trace)
+            klog("ga10b: flush begin n=%u start=%u f=%lu\n",
+                 req.count, req.start, fn);
+        int rpc_rc = rpc(GA10B_RPC_LAUNCH_BATCH, &req,
                 v3 ? sizeof(req) : GA10B_RPC_BATCH_V2_SIZE, &rep,
-                v3 ? sizeof(rep) : GA10B_RPC_BATCH_REP_V2_SIZE) != 0 ||
-            rep.status != 0 || rep.done > req.count) {
+                v3 ? sizeof(rep) : GA10B_RPC_BATCH_REP_V2_SIZE);
+        if (trace)
+            klog("ga10b: flush end rc=%d status=%d done=%u f=%lu\n",
+                 rpc_rc, rep.status, rep.done, fn);
+        if (rpc_rc != 0 || rep.status != 0 || rep.done > req.count) {
+            klog("ga10b: batch fail rpc=%d status=%d done=%u/%u ver=%u "
+                 "start=%u bytes=%u\n", rpc_rc, rep.status, rep.done,
+                 req.count, r.ver, req.start, req.bytes);
             r.q_err = -1;
             break;
         }
@@ -114,6 +130,9 @@ static int queue_flush(uint32_t flags) {
             break;
         if (!v3 || rep.done == 0 || rep.next <= req.start ||
             rep.next > req.bytes) {
+            klog("ga10b: batch resume refused ver=%u done=%u/%u next=%u "
+                 "start=%u bytes=%u\n", r.ver, rep.done, req.count,
+                 rep.next, req.start, req.bytes);
             r.q_err = -1;
             break;
         }
@@ -517,6 +536,10 @@ out:
     return rc;
 }
 
+int ga10b_dev_poisoned(void) {
+    return r.q_err != 0;
+}
+
 int ga10b_dev_flush(void) {
     pthread_mutex_lock(&r.lock);
     int rc = r.state == 1 ? queue_flush(0) : -1;
@@ -561,4 +584,74 @@ int ga10b_dev_launch_compute(ga10b_module_t* m, int kernel,
 out:
     pthread_mutex_unlock(&r.lock);
     return rc;
+}
+
+/* ---- graph batch ----
+ * The daemon owns the QMDs, so the client pre-validates every node at
+ * instantiate (kernel info RPC, cached) and exec replays the nodes through
+ * the existing launch_async batch queue: one shm fill, batch RPCs capped by
+ * r.batch_max, and a single flush that waits for completion. */
+
+struct ga10b_graph {
+    uint32_t n;
+    ga10b_dev_graph_node_t nodes[];
+};
+
+ga10b_graph_t* ga10b_dev_graph_instantiate(const ga10b_dev_graph_node_t* nodes,
+                                           uint32_t n) {
+    pthread_mutex_lock(&r.lock);
+    ga10b_graph_t* g = NULL;
+    if (r.state != 1 || (n != 0 && nodes == NULL))
+        goto out;
+    g = calloc(1, sizeof(*g) + (size_t)n * sizeof(g->nodes[0]));
+    if (g == NULL)
+        goto out;
+    g->n = n;
+    for (uint32_t i = 0; i < n; i++) {
+        g->nodes[i] = nodes[i];
+        const ga10b_dev_graph_node_t* nd = &g->nodes[i];
+        if (nd->m == NULL)      /* empty join node: no GPU work */
+            continue;
+        const ga10b_rpc_kinfo_rep_t* ki = launch_info(nd->m, nd->kernel);
+        if (ki == NULL || nd->params_size != ki->param_total ||
+            (ki->param_total != 0 && nd->params == NULL)) {
+            free(g);
+            g = NULL;
+            goto out;
+        }
+    }
+out:
+    pthread_mutex_unlock(&r.lock);
+    return g;
+}
+
+int ga10b_dev_graph_exec(ga10b_graph_t* g, const ga10b_dev_graph_node_t* nodes) {
+    if (g == NULL || (g->n != 0 && nodes == NULL))
+        return -1;
+    for (uint32_t i = 0; i < g->n; i++) {
+        const ga10b_dev_graph_node_t* nd = &nodes[i];
+        if (nd->m == NULL)
+            continue;
+        /* unpack the kmeta window back into per-ordinal pointers under the
+         * lock (kernel info cache), then queue outside it: launch_async
+         * takes r.lock itself */
+        void* args[GA10B_RPC_MAX_PARAMS];
+        pthread_mutex_lock(&r.lock);
+        const ga10b_rpc_kinfo_rep_t* ki = launch_info(nd->m, nd->kernel);
+        if (ki == NULL || nd->params_size != ki->param_total) {
+            pthread_mutex_unlock(&r.lock);
+            return -1;
+        }
+        for (uint32_t p = 0; p < ki->nparams; p++)
+            args[p] = (uint8_t*)nd->params + ki->off[p];
+        pthread_mutex_unlock(&r.lock);
+        if (ga10b_dev_launch_async(nd->m, nd->kernel, nd->grid, nd->block,
+                                   args, nd->dyn_smem) != 0)
+            return -1;
+    }
+    return ga10b_dev_flush();
+}
+
+void ga10b_dev_graph_destroy(ga10b_graph_t* g) {
+    free(g);
 }

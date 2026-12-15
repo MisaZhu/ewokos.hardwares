@@ -32,6 +32,7 @@ extern "C" {
  * words, 4 per instruction, owned by the result until nv_be_result_free() or
  * stolen by NULLing the pointer) plus launch metadata. */
 struct nv_be_result {
+    int       skipped;        /* out of subset (e.g. shared over the 48KB cap) */
     uint32_t *bin;            /* SASS instruction words */
     uint32_t  bin_words;      /* = 4 * num_instructions */
     uint32_t  tex_mask;       /* bit i: kernel samples ctex unit i (nv_tex.c) */

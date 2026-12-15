@@ -778,9 +778,10 @@ static int link_status_of(uint8_t bus, uint8_t dev, uint8_t func,
  * The payload size is negotiated as the minimum of every device on the path,
  * so both ends have to be raised together.  A root complex left at 128 B caps
  * a Gen3 x4 link at roughly 3.2 GB/s no matter what the drive can do; 256 B
- * removes that ceiling.  MRRS bounds one read request, and 512 B is the
- * largest value the Tegra root port is expected to use without splitting
- * every request across several TLPs.
+ * removes that ceiling (the Tegra234 root port's DevCap stops there).  MRRS
+ * bounds one read request: the drive fetches write data with Memory Read
+ * TLPs of this size, so 4096 B cuts the request count 8x versus 512 B and
+ * lifts sustained writes toward the link ceiling.
  *
  * DevCap (cap+0x04) advertises the largest payload the function supports in
  * bits 2:0 (1 = 256 B, 2 = 512 B); DevCtl (cap+0x08) holds the active MPS in
@@ -789,7 +790,7 @@ static int link_status_of(uint8_t bus, uint8_t dev, uint8_t func,
 static void pcie_set_payload(int ctl, uint8_t bus, uint8_t dev, uint8_t func) {
     int ep_cap = pcie_cap_of(bus, dev, func);
     int rp_cap = pcie_cap_of(0, 0, 0);
-    uint32_t ep_devcap, rp_devcap, ep_ctl, rp_ctl, mps, mrrs = 2u;
+    uint32_t ep_devcap, rp_devcap, ep_ctl, rp_ctl, mps, mrrs = 5u;
 
     if (ep_cap == 0 || rp_cap == 0) {
         klog("orin pcie: ctl%d no PCIe capability (ep=%d rp=%d), "

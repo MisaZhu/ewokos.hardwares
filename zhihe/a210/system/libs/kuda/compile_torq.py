@@ -65,7 +65,8 @@ common = [obj(Path(name).stem, tile / "src" / name, cpp_flags, vector=True)
 common.extend(obj(name, here / (name + ".c"), [*tile_flags, "-DKUDA_SIM"], vector=True)
               for name in ("llama_ops_rvv", "quant_gemv_rvv"))
 common.append(obj("tile_attention_rvv", here / "tile_attention_rvv.c", tile_flags, vector=True))
-for name in ("api", "mem", "module", "stream", "launch", "occupancy", "bsp_default"):
+for name in ("api", "mem", "module", "stream", "launch", "occupancy", "graph",
+             "cubin", "fatbin", "kfatbin", "bsp_default"):
     common.append(obj(name, kuda / "src" / (name + ".c")))
 # Retain allocation, memory copies, streams and events from KUDA's host
 # backend. Its operator registry is empty and TORQ installs its own launch.
@@ -85,6 +86,7 @@ math_names = ("e_exp", "e_expf", "e_pow", "e_powf", "s_copysign", "s_copysignf",
 math_flags = ["-I" + str(math / "include"), "-I" + str(math / "src")]
 math_objs = [obj(n, math / "src" / (n + ".c"), math_flags) for n in math_names]
 link("a210-rvv-check", common + math_objs + [obj("check", here / "check.c")])
+link("a210-rvv-graph", common + math_objs + [obj("graph", here / "graph.c")])
 bench = [obj(n, here / (n + ".c")) for n in ("bench", "check_quant_gemv")]
 link("a210-rvv-bench", common + engine + math_objs + bench)
 for obsolete in ("toqr-check", "toqr-bench"):

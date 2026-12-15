@@ -9,7 +9,8 @@ self-rooted from that RAMFS with a serial rescue shell.
 **Scope:** kernel BSP (GICv3, UARTC, ARM generic timer, PSCI SMP) + UEFI
 loader + ramdisk-only root filesystem with serial shell + Ethernet
 (RTL8168 on PCIe C8) + BPMP/PCIe foundation + I2C/GPIO/SDHCI peripherals +
-USB xHCI controller bring-up. No NVMe/display/WiFi data path yet; USB device
+USB xHCI controller bring-up + NVMe storage (M.2 Key-M on PCIe C4, polled
+user-space driver, ext3 via sdfsd). No display/WiFi data path yet; USB device
 classes and SDHCI switchroot integration are follow-ups.
 
 ## Hardware map (sources: upstream `tegra234.dtsi`, hvisor Orin board config)
@@ -135,6 +136,14 @@ The loader also accepts `\KERNEL.BIN` / `\EFI\BOOT\KERNEL.BIN` (same for
 INITRAMFS.IMG) and a GRUB-style LoadFile2 initrd. Boot the medium from the
 UEFI boot menu (or the UEFI shell: `fs0:\EFI\BOOT\BOOTAA64.EFI`).
 
+**Rebuild kernel and initramfs together.** The kernel's `SYS_GET_SYS_INFO`
+rejects any caller whose `sizeof(sys_info_t)` differs from its own, so a
+userspace rebuilt against newer headers than the running `kernel.bin` fails
+early (sdfsd `-b` reports `boot initramfs unavailable`). When repacking the
+ramfs with rebuilt system outputs, rebuild `kernel/` and redeploy `KERNEL.BIN`
+alongside `INITRAMFS.IMG`. For PXE/HTTP boot the engine serves the TFTP-root
+`INITRAMFS.IMG.LZ4` (not the `orin/` copy); update both.
+
 ## Serial console
 
 **J14 debug header** (under the module, SODIMM pins 236/238 =
@@ -251,6 +260,72 @@ handshake, P2U calibration, DBI root-port init and LTSSM timing are taken
 from upstream `ivc.c` / `bpmp-tegra186.c` / `pcie-tegra194.c` /
 `phy-tegra194-p2u.c` but have not run on silicon. The inherit-UEFI Ethernet
 path remains the primary, lower-risk route.
+
+## NVMe storage (M.2 Key-M, PCIe C4)
+
+The M.2 Key-M 2280 slot hangs off PCIe controller C4 (pcie@14160000, 4 lanes).
+`libbsp/nvme.c` is a polled user-space driver that cold-owns C4 through BPMP,
+trains the link, assigns BAR0 and drives admin + I/O queue pairs against the
+mapped BAR; `bsp_nvme.c` adapts it to the shared `sd` block contract and
+`sdfsd` serves ext3 on top. The p3768 carrier also wires a second Key-M slot
+on C7 (x2); `orin_nvme_scan` tries C4 then C7.
+
+**Link ceiling.** Orin Nano negotiates Gen3 x4 (the endpoint may advertise
+Gen4/Gen5). The Tegra234 root port's DevCap caps MPS at 256 B, so TLP overhead
+(~8%) puts the effective sequential ceiling at ~3459 MiB/s, below the raw
+3756 MiB/s Gen3 x4 rate. MRRS is set to 4096 B. Measured on a Predator GM9000
+1TB (Gen5 x4 endpoint, DRAM-less, no HMB requested):
+
+| path | rate |
+| --- | --- |
+| raw block read (nvprobe, no copy-out) | 3459 MiB/s |
+| block read with copy-out / `nvme_read` | 3418–3424 MiB/s |
+| pipelined block write | 3263–3326 MiB/s |
+| file read, 16 MB zero-copy requests | 3021–3243 MiB/s |
+| file write, 16 MB zero-copy requests | 2644–2942 MiB/s |
+| file 1 MB requests (shm bounce / read-ahead) | read 941 / write 1379 MiB/s |
+
+File I/O tracks the block ceiling: the filesystem overhead is essentially
+eliminated for large requests.
+
+**Read path.** Reads ≥1 MB use a batched streaming pipeline (4 arena slots ×
+depth 15, one SQ slot kept free so a stalled controller never sees tail==head
+as an empty queue). The read arena is cacheable, so copy-out is a single-core
+NEON memcpy (~4 GB/s, already above the link rate); a per-batch second pthread
+only added scheduler jitter. A caller DMA buffer (≥4 MB, `dma_alloc_cached`)
+takes the zero-copy path: the device fills it directly, no bounce.
+
+**Write path.** Writes ≥1 MB use the same slot pipeline. A caller DMA buffer
+(≥4 MB) takes the zero-copy write chain end to end: libc `dev_write` (shm_id=-2
+sentinel) → vdevice `write_phys` → sdfsd `sdext_write_phys` → `ext3_write_phys`
+(`write_blocks_phys`) → `bsp_nvme_write_phys` → `nvme_write_phys`, so the device
+reads the caller's buffer with no shm/arena copy. `sdfsd`'s lock-held write
+chunk is raised to 4 MB on this machine via the weak `bsp_sdfsd_write_chunk`
+hook (slow SD backends keep the 32 KB default for reader fairness).
+
+**ext3/sdfsd fixes behind the file rates.** The ext3 write path used to re-read
+both indirect levels for every 4 KB block (raw `ext3_read_blk` misses on clean
+metadata); routing the map walk through the persistent `ext3_read_indirect_block`
+cache and batching allocation per leaf (`ext3_leaf_run`) removed the metadata
+read amplification. `jbd_revoke`/`jbd_cancel_revoke` were O(n) linear scans that
+became O(n²) after a truncate freed many blocks; a hash membership index fixed
+that. `sdext_unlink` stripped the VFS mount prefix before resolving inside ext3
+(whose root IS the mount point), so `rm` works on mounted files (it previously
+failed with a misleading "Permission denied").
+
+**Drive caveat.** The GM9000 is a DRAM-less consumer drive with dynamic SLC
+cache. Sustained writes beyond the cache fall back to TLC-direct + GC (~40
+MiB/s observed after ~35 GB of cumulative writes); small bursts stay in cache
+at the rates above. Idle GC recovers the cache. Repeated truncate/realloc of
+one file fragments its extents and degrades writes (leaf runs break to QD1);
+fresh contiguous files are unaffected.
+
+**Tools.** `nvprobe` (scan/bench/sweep/write/wsweep; write paths are destructive
+and require a literal `confirm`) measures the block layer; `filebench`
+(`<path> <MB> [req_kb] [w|r|wr|W]`) measures the file layer with a DMA buffer so
+large requests take the zero-copy paths, and verifies integrity in a separate
+untimed pass. `nvprobe` and `sdfsd` must not own the controller at the same time
+(nvprobe re-inits CC.EN); kill the sdfsd mount daemon before raw block tests.
 
 ## WiFi: feasibility conclusion
 

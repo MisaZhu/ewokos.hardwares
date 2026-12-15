@@ -326,6 +326,15 @@ void nv_lop3(uint32_t out[4], uint8_t dst, nv_src a, nv_src b, nv_src cc,
     finish(out, c);
 }
 
+/* PRMT: byte permute of {a,b} under a 4-nibble selector.  The selector
+ * always takes src1; B takes src2 for both immediate and register forms. */
+void nv_prmt(uint32_t out[4], uint8_t dst, nv_src a, nv_src b, nv_src sel,
+             nv_ctrl c) {
+    memset(out, 0, 16);
+    encode_alu(out, 0x016, dst, a, sel, b, 1, 1);
+    finish(out, c);
+}
+
 void nv_shf(uint32_t out[4], uint8_t dst, nv_src lo, nv_src hi, nv_src shift,
             int right, int wrap, int is_64, int is_signed, int dst_high,
             nv_ctrl c) {
@@ -503,7 +512,7 @@ void nv_lds(uint32_t out[4], uint8_t dst, nv_src addr, int32_t offset,
     uint8_t ar = (addr.kind == NV_SRC_ZERO) ? NV_RZ : addr.reg;
     nv_set_field(out, 24, 32, ar);
     nv_set_field(out, 73, 76, mt);
-    nv_set_field(out, 78, 80, 0);
+    nv_set_field(out, 78, 79, 1);
     nv_set_field(out, 87, 88, 0);
     nv_set_field(out, 40, 64, (uint32_t)offset);
     /* shared offset form (nvcc LDS [R+imm]): no uniform base, bit91=0.
@@ -524,7 +533,7 @@ void nv_sts(uint32_t out[4], nv_src addr, nv_src data, int32_t offset,
     uint8_t dr = (data.kind == NV_SRC_ZERO) ? NV_RZ : data.reg;
     nv_set_field(out, 32, 40, dr);
     nv_set_field(out, 73, 76, mt);
-    nv_set_field(out, 78, 80, 0);
+    nv_set_field(out, 78, 79, 1);
     nv_set_field(out, 40, 64, (uint32_t)offset);
     nv_set_field(out, 91, 92, 0);
     finish(out, c);
@@ -595,6 +604,29 @@ void nv_uldc(uint32_t out[4], uint8_t udst, uint8_t cbuf, uint32_t cb_off,
 }
 
 /* ---- control flow ------------------------------------------------------- */
+void nv_imma(uint32_t out[4], uint8_t rd, uint8_t ra, uint8_t rb, uint8_t rc,
+             enum nv_imma_size size, enum nv_imma_fmt fmt_a,
+             enum nv_imma_fmt fmt_b, int row_a, int col_b, int sat, nv_ctrl c) {
+    memset(out, 0, 16);
+    nv_set_field(out, 0, 12, 0x237);
+    nv_set_field(out, 16, 24, rd);
+    nv_set_field(out, 24, 32, ra);
+    nv_set_field(out, 32, 40, rb);
+    nv_set_field(out, 64, 72, rc);
+    /* size/srcFmtA/srcFmtB are split fields; the spec lists the high part
+     * first, so the low bits go to the low field */
+    nv_set_field(out, 75, 76, (unsigned)size & 1u);
+    nv_set_field(out, 85, 87, ((unsigned)size >> 1) & 3u);
+    nv_set_field(out, 76, 78, (unsigned)fmt_a & 3u);
+    nv_set_field(out, 83, 84, ((unsigned)fmt_a >> 2) & 1u);
+    nv_set_field(out, 78, 80, (unsigned)fmt_b & 3u);
+    nv_set_field(out, 84, 85, ((unsigned)fmt_b >> 2) & 1u);
+    nv_set_field(out, 73, 74, row_a);
+    nv_set_field(out, 74, 75, col_b);
+    nv_set_field(out, 82, 83, sat);
+    finish(out, c);
+}
+
 void nv_bra(uint32_t out[4], int32_t rel_dwords, nv_pred cond, nv_ctrl c) {
     memset(out, 0, 16);
     nv_set_field(out, 0, 12, 0x947);
@@ -623,6 +655,13 @@ void nv_nop(uint32_t out[4], nv_ctrl c) {
 void nv_bar(uint32_t out[4], nv_ctrl c) {
     memset(out, 0, 16);
     nv_set_field(out, 0, 12, 0xb1d);
+    /* DEFER_BLOCKING (bit80): __syncthreads must block until every warp in the
+     * CTA arrives and its shared stores are visible; the plain form lets a warp
+     * read another warp's shared slot before it is written. */
+    nv_set_field(out, 80, 81, 1);
+    /* full-CTA barrier orders shared stores itself; match nvcc scheduling
+     * (no per-warp B5 wait, stall 1) rather than the branch control. */
+    c.wt_mask = 0; c.delay = 1; c.yld = 1;
     finish(out, c);
 }
 
@@ -639,13 +678,18 @@ void nv_bmov(uint32_t out[4], uint8_t bar, nv_src src, int to_bar, int clear,
              nv_ctrl c) {
     memset(out, 0, 16);
     if (to_bar) {
-        nv_set_field(out, 0, 12, 0x356);
-        nv_set_field(out, 24, 28, bar);
+        nv_set_field(out, 0, 12, 0x956);
+        nv_set_field(out, 16, 24, bar);
         uint8_t r = (src.kind == NV_SRC_ZERO) ? NV_RZ : src.reg;
         nv_set_field(out, 32, 40, r);
     } else {
-        nv_set_field(out, 0, 12, 0x355);
-        set_dst(out, (src.kind == NV_SRC_ZERO) ? NV_RZ : src.reg);
+        /* nvcc BMOV.32.CLEAR B1, B0 == 0x00017f55 / 0x00100000: opcode 0xf55,
+         * dst barrier at 16..24, src barrier at 24..28, clear bit at 84.
+         * Writing RZ into 16..24 (the old form) clears barrier 255, i.e. never
+         * the one BSSY is about to arm, so the barrier keeps its entry garbage
+         * and reconvergence becomes nondeterministic. */
+        nv_set_field(out, 0, 12, clear ? 0xf55 : 0x955);
+        nv_set_field(out, 16, 24, bar);
         nv_set_field(out, 24, 28, bar);
     }
     nv_set_field(out, 84, 85, clear);
@@ -654,6 +698,27 @@ void nv_bmov(uint32_t out[4], uint8_t bar, nv_src src, int to_bar, int clear,
 
 void nv_bclear(uint32_t out[4], uint8_t bar, nv_ctrl c) {
     nv_bmov(out, bar, nv_zero(), 0, 1, c);
+}
+
+/* nvcc's entry prologue is a CHAIN, not one self-clear per barrier:
+ *   BMOV.32 B0, 0xffffffff ; BMOV.32.CLEAR B1, B0 ; ... ; BMOV.32 B15, 0x0
+ * BMOV.32.CLEAR Bdst, Bsrc means Bdst = Bsrc then clear Bsrc, so dst == src
+ * may be a no-op in hardware.  Reproduce the chain verbatim. */
+void nv_bmov_imm(uint32_t out[4], uint8_t bar, uint32_t imm, nv_ctrl c) {
+    memset(out, 0, 16);
+    nv_set_field(out, 0, 12, 0x956);
+    nv_set_field(out, 16, 24, bar);
+    nv_set_field(out, 32, 64, imm);
+    finish(out, c);
+}
+
+void nv_bmov_clear(uint32_t out[4], uint8_t dst, uint8_t src, nv_ctrl c) {
+    memset(out, 0, 16);
+    nv_set_field(out, 0, 12, 0xf55);
+    nv_set_field(out, 16, 24, dst);
+    nv_set_field(out, 24, 28, src);
+    nv_set_field(out, 84, 85, 1);
+    finish(out, c);
 }
 
 void nv_bsync(uint32_t out[4], uint8_t bar, nv_pred cond, nv_ctrl c) {
@@ -781,12 +846,16 @@ void nv_asm_bssy(nv_asm* a, uint8_t bar, int label, nv_pred cond, nv_ctrl c) {
 }
 
 int nv_asm_finish(nv_asm* a) {
+    a->bad_label = -1;
     if (a->overflow)
         return -1;
     for (unsigned i = 0; i < a->npatch; i++) {
         int label = a->patch[i].label;
-        if (label < 0 || label >= (int)a->nlabel || a->label_at[label] < 0)
+        if (label < 0 || label >= (int)a->nlabel || a->label_at[label] < 0) {
+            a->bad_label = label;
+            a->bad_instr = a->patch[i].instr;
             return -1;
+        }
         int ip = (int)(a->patch[i].instr * 4);
         int target = a->label_at[label];
         int64_t rel = (int64_t)target - ip - 4;
