@@ -2383,6 +2383,37 @@ static CUresult k3_event_elapsed(CUevent start, CUevent end, float *ms)
 	return KUDA_SUCCESS;
 }
 
+/* Graph batch: the RVV launch path is synchronous, so there is nothing to
+ * pre-build at instantiate; exec replays the topologically ordered launches
+ * through the same k3_launch dispatch (RVV ops or sim twin, empty nodes
+ * carry no func).  Same contract as the CPU simulator: one kuGraphLaunch
+ * runs the whole batch in order and returns when it is complete. */
+static CUresult k3_graph_instantiate(CUcontext ctx, struct CUgraphExec_st *exec,
+				     const struct kuda_launch_cfg *launches, size_t n)
+{
+	(void)ctx; (void)exec; (void)launches; (void)n;
+	return KUDA_SUCCESS;
+}
+
+static CUresult k3_graph_exec(CUcontext ctx, struct CUgraphExec_st *exec,
+			      const struct kuda_launch_cfg *launches, size_t n)
+{
+	(void)exec;
+	for (size_t i = 0; i < n; i++) {
+		if (!launches[i].func)
+			continue; /* empty join node */
+		CUresult r = k3_launch(ctx, launches[i].func, &launches[i]);
+		if (r)
+			return r;
+	}
+	return KUDA_SUCCESS;
+}
+
+static void k3_graph_exec_destroy(CUcontext ctx, struct CUgraphExec_st *exec)
+{
+	(void)ctx; (void)exec;
+}
+
 static const struct kuda_backend k3_backend = {
 	.name = "spacemit-k3-rvv",
 	.image_arch = 87,
@@ -2416,6 +2447,9 @@ static const struct kuda_backend k3_backend = {
 	.event_sync = k3_event_sync,
 	.event_query = k3_event_query,
 	.event_elapsed = k3_event_elapsed,
+	.graph_instantiate = k3_graph_instantiate,
+	.graph_exec = k3_graph_exec,
+	.graph_exec_destroy = k3_graph_exec_destroy,
 };
 
 const struct kuda_backend *kuda_backend_bsp(void)
