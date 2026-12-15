@@ -3386,6 +3386,87 @@ static bool merge_word_loads(nir_shader* nir) {
     return progress;
 }
 
+/* Same idea as merge_word_loads for shared memory: the digit-table build reads
+ * xl[i] / xh[i] over unrolled i, which arrives as separate scalar loads.  Each
+ * narrow LDS carries its own address arithmetic, so merging them removes both
+ * the loads and the address work.  shared_vec_mt already emits .64/.128 once
+ * the load is 2- or 4-component and the allocator honours iv->align. */
+static bool merge_shared_loads(nir_shader* nir) {
+    bool progress = false;
+    nir_foreach_function_impl(impl, nir) {
+        nir_builder b = nir_builder_create(impl);
+        nir_foreach_block(block, impl) {
+            nir_intrinsic_instr* ld[256];
+            nir_def* base[256];
+            int32_t imm[256];
+            int32_t bimm[256];
+            unsigned n = 0;
+            nir_foreach_instr(instr, block) {
+                if (instr->type != nir_instr_type_intrinsic || n >= 256)
+                    continue;
+                nir_intrinsic_instr* intr = nir_instr_as_intrinsic(instr);
+                if (intr->intrinsic != nir_intrinsic_load_shared ||
+                    intr->def.num_components != 1 || intr->def.bit_size != 32 ||
+                    nir_intrinsic_align_mul(intr) < 4)
+                    continue;
+                int32_t im = 0;
+                nir_def* bd = peel_const_offset(intr->src[0].ssa, &im);
+                if (off_align_bits(bd, 0) < 3)
+                    continue;
+                ld[n] = intr; base[n] = bd; imm[n] = im;
+                bimm[n] = (int32_t)nir_intrinsic_base(intr); n++;
+            }
+            for (unsigned i = 0; i < n; i++) {
+                if (!ld[i])
+                    continue;
+                unsigned ab = off_align_bits(base[i], 0);
+                unsigned bb = bimm[i] ? (unsigned)__builtin_ctz((uint32_t)bimm[i]) : 32;
+                unsigned al = ab < bb ? ab : bb;
+                unsigned want = 0;
+                if (al >= 4 && !(imm[i] & 15)) want = 4;
+                else if (al >= 3 && !(imm[i] & 7)) want = 2;
+                if (!want)
+                    continue;
+                unsigned idx[4] = { i, 0, 0, 0 };
+                bool ok = true;
+                for (unsigned k = 1; k < want && ok; k++) {
+                    ok = false;
+                    for (unsigned j = i + 1; j < n; j++) {
+                        if (!ld[j] || base[j] != base[i] ||
+                            bimm[j] != bimm[i] ||
+                            imm[j] != imm[i] + (int32_t)(4 * k))
+                            continue;
+                        idx[k] = j; ok = true; break;
+                    }
+                }
+                if (!ok)
+                    continue;
+                b.cursor = nir_before_instr(&ld[i]->instr);
+                nir_def* off = imm[i] ? nir_iadd_imm(&b, base[i], (uint64_t)imm[i])
+                                      : base[i];
+                nir_intrinsic_instr* nl = nir_intrinsic_instr_create(
+                    b.shader, nir_intrinsic_load_shared);
+                nl->num_components = want;
+                nl->src[0] = nir_src_for_ssa(off);
+                nir_intrinsic_set_base(nl, (uint32_t)bimm[i]);
+                nir_intrinsic_set_align(nl, 4 * want, 0);
+                nir_def_init(&nl->instr, &nl->def, want, 32);
+                nir_builder_instr_insert(&b, &nl->instr);
+                for (unsigned k = 0; k < want; k++) {
+                    b.cursor = nir_before_instr(&ld[idx[k]]->instr);
+                    nir_def* ch = nir_channel(&b, &nl->def, k);
+                    nir_def_rewrite_uses(&ld[idx[k]]->def, ch);
+                    nir_instr_remove(&ld[idx[k]]->instr);
+                    ld[idx[k]] = NULL;
+                }
+                progress = true;
+            }
+        }
+        nir_progress(progress, impl, nir_metadata_control_flow);
+    }
+    return progress;
+}
+
 /* Runs after nir_lower_bool_to_int32: bools are 0/~0 masks by then, so ~cmp
  * is the complement comparison and the mask NOT disappears. */
 static bool nv_invert_not(nir_shader* nir) {
@@ -3921,6 +4002,7 @@ static bool lower(nir_shader* nir) {
         bool progress = false;
         progress |= nir_opt_copy_prop(nir);
         progress |= merge_word_loads(nir);
+        progress |= merge_shared_loads(nir);
         progress |= nv_invert_not(nir);
         progress |= nir_opt_dce(nir);
         progress |= nir_opt_cse(nir);
