@@ -486,7 +486,11 @@ void nv_stg(uint32_t out[4], nv_src addr, int addr64, nv_src uaddr, nv_src data,
 void nv_atomg(uint32_t out[4], uint8_t dst, nv_src addr, int addr64,
               nv_src data, int32_t offset, uint32_t subop, nv_ctrl c) {
     memset(out, 0, 16);
-    nv_set_field(out, 0, 12, 0x9a8);
+    /* sm_87 spec: opcode 0b1110101000 in bits[0:12] (bit 91 is the opcode's
+     * high bit, NOT an addr64 flag -- .E at bit 72 already widens Ra to 64).
+     * sz lives at [73:77] (U32=0); mem at [77:81] = TABLES_mem_0(STRONG=2,
+     * GPU=4, private=0) = 7; cop at [84:87] = EN=1; op at [87:91]. */
+    nv_set_field(out, 0, 12, 0x3a8);
     set_dst(out, dst);
     uint8_t ar = (addr.kind == NV_SRC_ZERO) ? NV_RZ : addr.reg;
     nv_set_field(out, 24, 32, ar);
@@ -494,13 +498,13 @@ void nv_atomg(uint32_t out[4], uint8_t dst, nv_src addr, int addr64,
     nv_set_field(out, 32, 40, dr);
     nv_set_field(out, 40, 64, (uint32_t)offset);
     nv_set_field(out, 64, 72, 0xc4);   /* no-uniform-base form (nvcc sample) */
-    nv_set_field(out, 72, 73, 1);
-    nv_set_field(out, 76, 77, 1);      /* .E */
-    nv_set_field(out, 77, 81, 7);      /* STRONG */
+    nv_set_field(out, 72, 73, 1);      /* .E */
+    nv_set_field(out, 73, 77, 0);      /* sz = U32 */
+    nv_set_field(out, 77, 81, 7);      /* STRONG.GPU */
     set_pred_dst(out, 81, NV_PT);
-    nv_set_field(out, 84, 87, 1);
-    nv_set_field(out, 87, 90, subop);
-    nv_set_field(out, 91, 92, addr64);
+    nv_set_field(out, 84, 87, 1);      /* cop = EN */
+    nv_set_field(out, 87, 91, subop);
+    (void)addr64;
     finish(out, c);
 }
 
@@ -512,7 +516,9 @@ void nv_lds(uint32_t out[4], uint8_t dst, nv_src addr, int32_t offset,
     uint8_t ar = (addr.kind == NV_SRC_ZERO) ? NV_RZ : addr.reg;
     nv_set_field(out, 24, 32, ar);
     nv_set_field(out, 73, 76, mt);
-    nv_set_field(out, 78, 79, 1);
+    /* bit78 scales the address register by 4; it must be clear in the
+     * absolute (RZ + byte immediate) form, else the offset is misread. */
+    nv_set_field(out, 78, 79, addr.kind == NV_SRC_ZERO ? 0 : 1);
     nv_set_field(out, 87, 88, 0);
     nv_set_field(out, 40, 64, (uint32_t)offset);
     /* shared offset form (nvcc LDS [R+imm]): no uniform base, bit91=0.
@@ -533,7 +539,7 @@ void nv_sts(uint32_t out[4], nv_src addr, nv_src data, int32_t offset,
     uint8_t dr = (data.kind == NV_SRC_ZERO) ? NV_RZ : data.reg;
     nv_set_field(out, 32, 40, dr);
     nv_set_field(out, 73, 76, mt);
-    nv_set_field(out, 78, 79, 1);
+    nv_set_field(out, 78, 79, addr.kind == NV_SRC_ZERO ? 0 : 1);
     nv_set_field(out, 40, 64, (uint32_t)offset);
     nv_set_field(out, 91, 92, 0);
     finish(out, c);
@@ -659,9 +665,11 @@ void nv_bar(uint32_t out[4], nv_ctrl c) {
      * CTA arrives and its shared stores are visible; the plain form lets a warp
      * read another warp's shared slot before it is written. */
     nv_set_field(out, 80, 81, 1);
-    /* full-CTA barrier orders shared stores itself; match nvcc scheduling
-     * (no per-warp B5 wait, stall 1) rather than the branch control. */
-    c.wt_mask = 0; c.delay = 1; c.yld = 1;
+    /* full-CTA barrier orders shared stores itself, but the next instruction
+     * must not issue until it has retired: nvcc stalls 6 here.  A shorter
+     * stall lets a post-barrier LDS read a slot another warp has not written
+     * yet, which only shows up once no incidental ALU covers the gap. */
+    c.wt_mask = 0; c.delay = 6; c.yld = 1;
     finish(out, c);
 }
 

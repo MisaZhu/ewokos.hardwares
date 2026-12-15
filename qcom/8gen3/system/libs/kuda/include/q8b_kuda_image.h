@@ -7,7 +7,7 @@
 #define Q8B_KUDA_VERSION 1u
 #define Q8B_KUDA_ARCH 690
 #define Q8B_KUDA_MAX_PARAMS 32u
-#define Q8B_KUDA_MAX_SSBO 8u
+#define Q8B_KUDA_MAX_SSBO 16u
 #define Q8B_KUDA_NAME_MAX 128u
 
 struct q8b_kuda_header {
