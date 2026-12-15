@@ -887,18 +887,79 @@ static void s2sets(const uint32_t w[4], uint64_t rd[4], uint64_t wr[4],
             rd[(r + e) >> 6] |= 1ull << ((r + e) & 63);
     }
 }
-static void s2ctrl(uint32_t w[4], int cls, int* pending) {
-    unsigned wr = 7, rd = 7, delay = 6, wt = 0;
-    if (cls == 1) delay = 13;
-    if (cls == 2) { wr = 5; rd = 0; wt = 0; }
-    else wt = *pending ? 0x20u : 0u;
-    unsigned old = s2f(w, 116, 122);
-    wt |= (old & ~0x20u);
-    nv_set_field(w, 110, 113, wr);
-    nv_set_field(w, 113, 116, rd);
-    nv_set_field(w, 116, 122, wt);
-    nv_set_field(w, 105, 109, delay);
-    *pending = (cls == 2);
+/* Minimum issue spacing. Also keeps the slot-counted LSU and predicate
+ * spacing guards meaningful in cycles once stalls are demand-driven. */
+#define S2_FLOOR 2
+/* Replay the emitter's scoreboard protocol, then set each stall to what the
+ * actual consumer distances demand instead of a blanket per-class value. */
+static int s2retime(uint32_t w[96][4], const int cls[96], unsigned n,
+                    const uint64_t rd[96][4], const uint64_t wr[96][4],
+                    const unsigned rdp[96], const unsigned wrp[96], int pending) {
+    int rdy[256], prdy[8];
+    for (int t = 0; t < 256; t++) rdy[t] = -64;
+    for (int t = 0; t < 8; t++) prdy[t] = -64;
+    int T = 0;
+    for (unsigned q = 0; q < n; q++) {
+        int need = -64;
+        for (int t = 0; t < 4; t++) {
+            uint64_t m = rd[q][t];
+            while (m) {
+                int b = __builtin_ctzll(m); m &= m - 1;
+                int r = t * 64 + b;
+                if (r < 256 && rdy[r] > need) need = rdy[r];
+            }
+        }
+        for (int b = 0; b < 8; b++)
+            if ((rdp[q] >> b & 1) && prdy[b] > need) need = prdy[b];
+        int issue = 0;
+        if (q) {
+            issue = T + S2_FLOOR;
+            if (need > issue) issue = need;
+            nv_set_field(w[q - 1], 105, 109, (unsigned)(issue - T));
+        }
+        unsigned wrb = 7, rdb = 7, wt = 0;
+        if (cls[q] == 2) { wrb = 5; rdb = 0; }
+        else wt = pending ? 0x20u : 0u;
+        wt |= (s2f(w[q], 116, 122) & ~0x20u);
+        nv_set_field(w[q], 110, 113, wrb);
+        nv_set_field(w[q], 113, 116, rdb);
+        nv_set_field(w[q], 116, 122, wt);
+        T = issue;
+        int lat = cls[q] == 1 ? 13 : cls[q] == 2 ? 0 : 6;
+        unsigned op = s2f(w[q], 0, 9);
+        unsigned dst = s2f(w[q], 16, 24);
+        for (int t = 0; t < 4; t++) {
+            uint64_t m = wr[q][t];
+            while (m) {
+                int b = __builtin_ctzll(m); m &= m - 1;
+                int r = t * 64 + b;
+                /* IMAD.WIDE carries into the high half a cycle later */
+                int l = (op == 0x025 && (unsigned)r == dst + 1) ? 13 : lat;
+                if (r < 256) rdy[r] = T + l;
+            }
+        }
+        for (int b = 0; b < 8; b++)
+            if (wrp[q] >> b & 1) prdy[b] = T + 13;
+        pending = (cls[q] == 2);
+    }
+    /* Values consumed after the run must also be ready by the time the
+     * successor issues, so the exit stall covers every live-out result. */
+    int exitdelay = 6;
+    for (unsigned q = 0; q < n; q++) {
+        for (int t = 0; t < 4; t++) {
+            uint64_t m = wr[q][t];
+            while (m) {
+                int b = __builtin_ctzll(m); m &= m - 1;
+                int r = t * 64 + b;
+                if (r < 256 && rdy[r] - T > exitdelay) exitdelay = rdy[r] - T;
+            }
+        }
+        for (int b = 0; b < 8; b++)
+            if ((wrp[q] >> b & 1) && prdy[b] - T > exitdelay) exitdelay = prdy[b] - T;
+    }
+    if (exitdelay > 15) exitdelay = 15;
+    nv_set_field(w[n - 1], 105, 109, (unsigned)exitdelay);
+    return pending;
 }
 void nv_schedule_runs(nv_asm* a) {
     unsigned char pinned[NV_ASM_MAX_INSTR];
@@ -976,8 +1037,17 @@ void nv_schedule_runs(nv_asm* a) {
                 unsigned pr = s2f(a->w[i - 1], 113, 116);
                 pending = (pw == 5 || pr == 5);
             }
-            for (unsigned k = 0; k < n; k++)
-                s2ctrl(a->w[i + k], cls[order[k]], &pending);
+            int rcls[96];
+            uint64_t rrd[96][4], rwr[96][4];
+            unsigned rrdp[96], rwrp[96];
+            for (unsigned k = 0; k < n; k++) {
+                unsigned o = order[k];
+                rcls[k] = cls[o];
+                memcpy(rrd[k], rd[o], sizeof rrd[k]);
+                memcpy(rwr[k], wr[o], sizeof rwr[k]);
+                rrdp[k] = rdp[o]; rwrp[k] = wrp[o];
+            }
+            pending = s2retime(a->w + i, rcls, n, rrd, rwr, rrdp, rwrp, pending);
             if (j < a->n) {
                 unsigned wt = s2f(a->w[j], 116, 122);
                 if (pending) nv_set_field(a->w[j], 116, 122, wt | 0x20u);
