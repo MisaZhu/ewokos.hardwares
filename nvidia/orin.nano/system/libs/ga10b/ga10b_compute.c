@@ -290,7 +290,7 @@ static int kernel_qmd(ga10b_chan_t* ch, ga10b_module_t* m, int kernel,
      * (they identify the driver build and the grid) plus a sparse sample. */
     static unsigned long qmd_log_n;
     unsigned long qn = ++qmd_log_n;
-    if (qn <= 8 || (qn % 64) == 0)
+    if (qn <= 8)
         klog("ga10b: QMD %s shared=%u block=%ux%ux%u grid=%u pay=%u n=%lu\n",
              k->name, k->shared_size, block[0], block[1], block[2], grid[0],
              l.payload, qn);
