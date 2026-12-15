@@ -1,10 +1,12 @@
 # SpacemiT K3 EwokOS port
 
-Status: **porting about to start**. This directory will hold the board support
-package for an EwokOS port to the SpacemiT K3 RISC-V SoC. Nothing here is
-implemented yet; the parameters below are preliminary notes collected from the
-vendor datasheet (V1.12, 2026-12-08) and public board material, to be verified
-against the real hardware and device tree once the port begins.
+Status: **brought up on hardware (16-core HMP + KUDA + `kudacc` RV64GCV/IME2 + LLM)**.
+This directory holds the board support package for the EwokOS port to the
+SpacemiT K3 RISC-V SoC (8 × X100 scheduler cores + 8 × A100 AI compute cores
+with RVV 1.0 VLEN=1024, IME2, and 8 × 384 KiB TCM). See the
+[Quickstart Guide](docs/QUICKSTART.md) ([中文](docs/QUICKSTART.zh.md)) to build,
+test in QEMU, boot on-board, and run `kudacc`-compiled CUDA kernels and LLM
+inference.
 
 ## SoC parameters (approximate)
 
@@ -56,6 +58,10 @@ Points that matter for the EwokOS bring-up, in expected order of work:
 
 In-tree docs:
 
+- [Quickstart guide](docs/QUICKSTART.md)
+  ([中文](docs/QUICKSTART.zh.md)) — end-to-end build, `kudacc` CUDA-to-RISC-V
+  compilation, boardless QEMU verification, NFS/SSH setup, `k3_rvk_check`, and
+  GGUF LLM inference on 8 × A100 cores.
 - [K3 hardware debug flow](docs/K3_HW_DEBUG_FLOW.md)
   ([中文](docs/K3_HW_DEBUG_FLOW.zh.md)) — verified real-board debug
   chain on `k3_com260_ifx` (bb MCP reset/log via Pico UART+GPIO bridge, U-Boot
