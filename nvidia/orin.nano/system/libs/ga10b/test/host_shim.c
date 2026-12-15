@@ -101,6 +101,11 @@ int ga10b_poll(uint32_t off, uint32_t mask, uint32_t want, uint32_t tries) {
 
 int ga10b_map(void) { return 0; }
 void ga10b_delay_us(uint32_t us) { (void)us; }
+/* host memory is coherent: the kernel cache-maintenance syscall is a no-op */
+int sys_cache_op(void* vaddr, unsigned int size, int op) {
+    (void)vaddr; (void)size; (void)op;
+    return 0;
+}
 
 /* ---- power-layer stubs (dry-run outcomes) ---- */
 int ga10b_device_table(ga10b_devtable_t* t) {

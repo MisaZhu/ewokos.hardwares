@@ -62,4 +62,27 @@ int ga10b_dev_launch_compute(ga10b_module_t* m, int kernel,
                              const uint64_t* ssbo_va, uint32_t nssbo,
                              const uint32_t* texdesc, uint32_t texdesc_dwords);
 
+/* Graph batch submission.  A node array in topological order; m == NULL
+ * marks an empty (join) node with no GPU work.  params points at the packed
+ * kmeta parameter window (param_total bytes) and is borrowed: exec reads the
+ * current contents, so parameter updates between launches take effect.
+ * instantiate pre-builds the per-node launch state (QMDs on the in-process
+ * driver); exec submits the whole batch with ONE doorbell and returns when
+ * it completed.  nodes must keep the same shape (module/kernel/geometry)
+ * between instantiate and every exec; only params contents may change. */
+typedef struct ga10b_graph ga10b_graph_t;
+typedef struct {
+    ga10b_module_t* m;
+    int kernel;
+    uint32_t grid[3];
+    uint32_t block[3];
+    uint32_t dyn_smem;
+    const void* params;
+    uint32_t params_size;
+} ga10b_dev_graph_node_t;
+ga10b_graph_t* ga10b_dev_graph_instantiate(const ga10b_dev_graph_node_t* nodes,
+                                           uint32_t n);
+int ga10b_dev_graph_exec(ga10b_graph_t* g, const ga10b_dev_graph_node_t* nodes);
+void ga10b_dev_graph_destroy(ga10b_graph_t* g);
+
 #endif

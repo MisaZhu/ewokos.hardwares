@@ -1763,8 +1763,15 @@ int ga10b_compute_queue(ga10b_chan_t* ch, const uint32_t* qmd_words) {
     ch->sem_val++;
     gr.q_n++;
     ga10b_chan_push(ch, start, n);
-    ga10b_chan_submit(ch);
+    if (!ch->defer_doorbell)
+        ga10b_chan_submit(ch);
     return 0;
+}
+
+/* one doorbell for everything queued with ch->defer_doorbell set (graph
+ * batches); a no-op kick when nothing new was queued is harmless */
+int ga10b_compute_submit(ga10b_chan_t* ch) {
+    return ga10b_chan_submit(ch);
 }
 
 uint32_t ga10b_compute_queued(void) {
