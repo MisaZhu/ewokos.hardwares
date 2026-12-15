@@ -109,7 +109,7 @@ static int queue_flush(uint32_t flags) {
          * flush.  Rate-limited: the console is a whole-machine stall. */
         static unsigned long fl_n;
         unsigned long fn = ++fl_n;
-        int trace = fn <= 8 || (fn % 64) == 0;
+        int trace = fn <= 8;
         if (trace)
             klog("ga10b: flush begin n=%u start=%u f=%lu\n",
                  req.count, req.start, fn);
