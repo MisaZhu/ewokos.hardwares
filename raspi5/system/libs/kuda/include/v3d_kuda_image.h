@@ -34,7 +34,7 @@ struct v3d_kuda_scalar {
     uint16_t uniform_dword;
 };
 
-/* Unlike the q8b record, gridDim/blockDim stay ordinary uniforms: the V3D CSD
+/* Unlike the Adreno record, gridDim/blockDim stay ordinary uniforms: the V3D CSD
    QUNIFORM interpreter has no num-workgroups slot, so the launcher packs
    u_gdim{xyz} (the reshaped dispatch grid) and u_bdim{xyz} (the baked
    local_size) into the per-launch uniform blob at these dword offsets.

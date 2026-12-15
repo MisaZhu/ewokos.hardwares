@@ -20,7 +20,7 @@ CFLAGS += -I$(CORE_DIR)/include -I$(CORE_DIR)/src -Iinclude \
 BSP_OBJS = $(ARCH)/src/backend.o $(ARCH)/src/image.o
 OPS_CU = $(wildcard $(OPS_DIR)/*.cu)
 # The projects/kuda ops tree is optional: when absent, libkuda.a's weak
-# kuda_sim_module_ops fallback (bsp_default.c) applies and the q8b image
+# kuda_sim_module_ops fallback (bsp_default.c) applies and the Adreno image
 # path still works, so only pull sim objects whose sources exist.
 OPS_SIM_SRC = $(wildcard $(OPS_DIR)/sim_kernels.c $(OPS_DIR)/sim_perf.c)
 OPS_OBJS = $(patsubst $(OPS_DIR)/%.cu,$(ARCH)/ops/%.o,$(OPS_CU)) \
