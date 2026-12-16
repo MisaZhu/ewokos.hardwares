@@ -969,14 +969,18 @@ static unsigned s2retime(uint32_t w[96][4], const int cls[96], unsigned n,
         }
         unsigned wrb = 7, rdb = 7;
         if (cls[q] == 2) {
-            for (int b = 0; b < 6; b++) {
-                unsigned cand = (nextbar + (unsigned)b) % 6;
+            /* B0 is the address-read barrier (rdb below); a write barrier must
+             * never share it, or a consumer's wait retires the fast address
+             * counter and reads the load's data before it lands.  Rotate over
+             * B1..B5 only. */
+            for (int b = 0; b < 5; b++) {
+                unsigned cand = 1u + (nextbar + (unsigned)b) % 5u;
                 int free = 1;
                 for (int t = 0; t < 4; t++) if (pend[cand][t]) free = 0;
                 if (free) { nextbar = cand; break; }
             }
             wrb = nextbar; rdb = 0;
-            nextbar = (nextbar + 1) % 6;
+            nextbar = 1u + (nextbar % 5u);
         }
         unsigned wt = wmask;
         nv_set_field(w[q], 110, 113, wrb);
