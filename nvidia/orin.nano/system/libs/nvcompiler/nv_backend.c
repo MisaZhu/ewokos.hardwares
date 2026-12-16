@@ -132,6 +132,7 @@ typedef struct {
     int first_alloc;
     int* grp_leader;       /* def -> group leader def, -1 */
     int* grp_slot;
+    uint8_t* mov_alias;    /* def is a rename of a live vector component */
     int imma_win;      /* reserved IMMA fragment window, -1 if none */
     int max_reg;     /* highest GPR index used + 1 */
     int esc_reg;     /* escape depth register, -1 when there are no jumps */
@@ -614,6 +615,8 @@ static void emit_alu(nv_ctx* c, nir_alu_instr* alu) {
     g_mem_pending = entry_pending;
 
     if (alu->op == nir_op_mov) {
+        if (c->mov_alias && def->index < c->ndefs && c->mov_alias[def->index])
+            return;
         if (def->bit_size == 64) {
             opnd s = get_opnd(c, alu->src[0].src.ssa, 0);
             e_mov(c, dr, s_any(s));
@@ -2968,9 +2971,65 @@ static void group_imma_a(nv_ctx* c, unsigned n) {
     }
 }
 
+/* A scalar mov that re-reads one component of an already-live value is a
+ * rename, not a computation.  Merged wide loads arrive as a vector plus one
+ * mov per channel, so without this every LDG.64/.128 buys back its saving in
+ * MOVs.  Map the mov onto the source's run and extend the source's live range
+ * over the mov's uses so the allocator cannot hand the register to anyone
+ * else while the alias is still read. */
+static void group_mov_alias(nv_ctx* c, unsigned n) {
+    if (!c->impl || !c->grp_leader)
+        return;
+    c->mov_alias = calloc(n ? n : 1, 1);
+    if (!c->mov_alias)
+        return;
+    nir_foreach_block(block, c->impl) {
+        nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_alu)
+                continue;
+            nir_alu_instr* a = nir_instr_as_alu(instr);
+            if (a->op != nir_op_mov || a->def.num_components != 1 ||
+                a->def.bit_size != 32)
+                continue;
+            unsigned di = a->def.index;
+            if (di >= n || !c->iv[di].ncomp || c->iv[di].grp >= 0)
+                continue;
+            nir_def* s = a->src[0].src.ssa;
+            if (!s || s->bit_size != 32)
+                continue;
+            unsigned sw = a->src[0].swizzle[0];
+            if (sw >= s->num_components)
+                continue;
+            unsigned si = s->index;
+            if (si >= n || si == di)
+                continue;
+            /* follow an already-collapsed rename so a copy chain flattens in
+             * one walk instead of one level per iteration */
+            unsigned base = si, slot = sw;
+            if (c->mov_alias[si]) {
+                slot += (unsigned)c->grp_slot[si];
+                base = (unsigned)c->grp_leader[si];
+            }
+            if (base >= n || !c->iv[base].ncomp || slot >= c->iv[base].ncomp)
+                continue;
+            if (c->grp_leader[base] >= 0 && (unsigned)c->grp_leader[base] != base)
+                continue;
+            interval* v = &c->iv[base];
+            interval* m = &c->iv[di];
+            if (m->end > v->end)
+                v->end = m->end;
+            m->ncomp = 0;
+            c->grp_leader[di] = (int)base;
+            c->grp_slot[di] = (int)slot;
+            c->mov_alias[di] = 1;
+        }
+    }
+}
+
 static void assign_registers(nv_ctx* c) {
     /* group before compaction: the pass indexes c->iv by def index */
     group_imma_a(c, c->ndefs);
+    group_mov_alias(c, c->ndefs);
     unsigned n = 0;
     for (unsigned i = 0; i < c->ndefs; i++)
         if (c->iv[i].ncomp)
@@ -3566,13 +3625,16 @@ static unsigned off_align_bits(nir_def* d, int depth) {
         x = off_align_bits(a->src[0].src.ssa, depth + 1);
         y = off_align_bits(a->src[1].src.ssa, depth + 1);
         return x > y ? x : y;   /* masking cannot set low bits */
+    case nir_op_bcsel: case nir_op_b32csel:
+        /* a value-select is as aligned as its weaker arm; the CUDA ternary on
+         * a pointer leaves the address a SEL, which otherwise proofs as 0 and
+         * splits every uint4 header load into four LDG.32 */
+        x = off_align_bits(a->src[1].src.ssa, depth + 1);
+        y = off_align_bits(a->src[2].src.ssa, depth + 1);
+        return x < y ? x : y;
     default:
         return 0;
     }
-}
-
-static bool off_align16(nir_def* d, int depth) {
-    return off_align_bits(d, depth) >= 4;
 }
 
 /* Merge four consecutive 32-bit SSBO word loads into one 4-component load so
@@ -3589,6 +3651,7 @@ static bool merge_word_loads(nir_shader* nir) {
             nir_intrinsic_instr* ld[256];
             nir_def* base[256];
             int32_t imm[256];
+            unsigned ab[256];
             unsigned n = 0;
             nir_foreach_instr(instr, block) {
                 if (instr->type != nir_instr_type_intrinsic || n >= 256)
@@ -3600,52 +3663,58 @@ static bool merge_word_loads(nir_shader* nir) {
                     continue;
                 int32_t im = 0;
                 nir_def* bd = peel_const_offset(intr->src[1].ssa, &im);
-                if (!off_align16(bd, 0))
+                unsigned a = off_align_bits(bd, 0);
+                if (a < 3)
                     continue;
-                ld[n] = intr; base[n] = bd; imm[n] = im; n++;
+                ld[n] = intr; base[n] = bd; imm[n] = im; ab[n] = a; n++;
             }
             for (unsigned i = 0; i < n; i++) {
                 if (!ld[i])
                     continue;
-                if (imm[i] & 15)
-                    continue;
-                unsigned idx[4] = { i, 0, 0, 0 };
-                bool ok = true;
-                for (unsigned k = 1; k < 4 && ok; k++) {
-                    ok = false;
-                    for (unsigned j = i + 1; j < n; j++) {
-                        if (!ld[j] || base[j] != base[i] ||
-                            ld[j]->src[0].ssa != ld[i]->src[0].ssa ||
-                            nir_intrinsic_access(ld[j]) !=
-                                nir_intrinsic_access(ld[i]) ||
-                            imm[j] != imm[i] + (int32_t)(4 * k))
-                            continue;
-                        idx[k] = j; ok = true; break;
+                for (unsigned w = 4; w >= 2; w -= 2) {
+                    if (ab[i] < (w == 4 ? 4u : 3u))
+                        continue;
+                    if (imm[i] & (int32_t)(4 * w - 1))
+                        continue;
+                    unsigned idx[4] = { i, 0, 0, 0 };
+                    bool ok = true;
+                    for (unsigned k = 1; k < w && ok; k++) {
+                        ok = false;
+                        for (unsigned j = i + 1; j < n; j++) {
+                            if (!ld[j] || base[j] != base[i] ||
+                                ld[j]->src[0].ssa != ld[i]->src[0].ssa ||
+                                nir_intrinsic_access(ld[j]) !=
+                                    nir_intrinsic_access(ld[i]) ||
+                                imm[j] != imm[i] + (int32_t)(4 * k))
+                                continue;
+                            idx[k] = j; ok = true; break;
+                        }
                     }
+                    if (!ok)
+                        continue;
+                    b.cursor = nir_before_instr(&ld[i]->instr);
+                    nir_def* off = imm[i] ? nir_iadd_imm(&b, base[i], (uint64_t)imm[i])
+                                          : base[i];
+                    nir_intrinsic_instr* nl = nir_intrinsic_instr_create(
+                        b.shader, nir_intrinsic_load_ssbo);
+                    nl->num_components = w;
+                    nl->src[0] = nir_src_for_ssa(ld[i]->src[0].ssa);
+                    nl->src[1] = nir_src_for_ssa(off);
+                    nir_intrinsic_set_access(nl, nir_intrinsic_access(ld[i]));
+                    nir_intrinsic_set_align(nl, 4 * w, 0);
+                    nir_intrinsic_set_offset_shift(nl, 0);
+                    nir_def_init(&nl->instr, &nl->def, w, 32);
+                    nir_builder_instr_insert(&b, &nl->instr);
+                    for (unsigned k = 0; k < w; k++) {
+                        b.cursor = nir_before_instr(&ld[idx[k]]->instr);
+                        nir_def* ch = nir_channel(&b, &nl->def, k);
+                        nir_def_rewrite_uses(&ld[idx[k]]->def, ch);
+                        nir_instr_remove(&ld[idx[k]]->instr);
+                        ld[idx[k]] = NULL;
+                    }
+                    progress = true;
+                    break;
                 }
-                if (!ok)
-                    continue;
-                b.cursor = nir_before_instr(&ld[i]->instr);
-                nir_def* off = imm[i] ? nir_iadd_imm(&b, base[i], (uint64_t)imm[i])
-                                      : base[i];
-                nir_intrinsic_instr* nl = nir_intrinsic_instr_create(
-                    b.shader, nir_intrinsic_load_ssbo);
-                nl->num_components = 4;
-                nl->src[0] = nir_src_for_ssa(ld[i]->src[0].ssa);
-                nl->src[1] = nir_src_for_ssa(off);
-                nir_intrinsic_set_access(nl, nir_intrinsic_access(ld[i]));
-                nir_intrinsic_set_align(nl, 16, 0);
-                nir_intrinsic_set_offset_shift(nl, 0);
-                nir_def_init(&nl->instr, &nl->def, 4, 32);
-                nir_builder_instr_insert(&b, &nl->instr);
-                for (unsigned k = 0; k < 4; k++) {
-                    b.cursor = nir_before_instr(&ld[idx[k]]->instr);
-                    nir_def* ch = nir_channel(&b, &nl->def, k);
-                    nir_def_rewrite_uses(&ld[idx[k]]->def, ch);
-                    nir_instr_remove(&ld[idx[k]]->instr);
-                    ld[idx[k]] = NULL;
-                }
-                progress = true;
             }
         }
         nir_progress(progress, impl, nir_metadata_control_flow);
@@ -4701,6 +4770,7 @@ bool nv_be_compile_compute(nir_shader* cs, struct nv_be_result* res,
     free(c->loop_end);
     free(c->iv);
     free(c->def_reg);
+    free(c->mov_alias);
     free(c->fold);
     free(c);
     free(asmb);
