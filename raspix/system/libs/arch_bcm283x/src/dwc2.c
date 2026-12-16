@@ -966,6 +966,15 @@ int dwc2_int_in_xfer(uint8_t addr, bool low_speed, uint8_t ep_num,
     if (!_ready || toggle == NULL || data == NULL) {
         return -1;
     }
+    /* one packet per poll. Asking for more makes the real core halt the
+       channel after the first full-size packet with ACK but neither XFRC nor
+       NAK (Pi 3B: hcint=022, HCTSIZ one packet short), which the transfer
+       code reads as a failure -- every mouse/keyboard report that exactly
+       fills the endpoint's max packet was received and then thrown away.
+       A single packet completes with XFRC instead. */
+    if (max_packet != 0 && size > max_packet) {
+        size = max_packet;
+    }
     pthread_mutex_lock(&_xfer_lock);
     mark = dma_pool_mark();
 
