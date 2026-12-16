@@ -1243,6 +1243,13 @@ static void emit_intrinsic(nv_ctx* c, nir_intrinsic_instr* intr) {
     unsigned ncomp = has_def ? intr->def.num_components : 0;
 
     switch (intr->intrinsic) {
+    case nir_intrinsic_clock: {
+        /* S2R is variable-latency: same write-barrier discipline as emit_s2r3 */
+        uint32_t w[4];
+        nv_s2r(w, (uint8_t)dr, NV_SR_CLOCK_LO, ct_mem());
+        emit(c, w);
+        return;
+    }
     case nir_intrinsic_load_local_invocation_id:
         emit_s2r3(c, dr, NV_SR_TID_X);
         return;
