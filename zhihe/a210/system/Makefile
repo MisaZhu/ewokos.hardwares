@@ -46,6 +46,8 @@ basic: $(BSP)
 	$(MAKE) -C $(BASIC_DIR) mkdirs
 	$(MAKE) -C $(BASIC_DIR)/libc
 	$(MAKE) -C $(BASIC_DIR)/libs sd ext2 ext3 tinyjson
+	# Expose openlibm's own BSD prototypes (j0, lgamma_r, etc.) on bare metal.
+	$(MAKE) -C $(BASIC_DIR)/libs/openlibm CC="$(CC) -D__BSD_VISIBLE=1"
 	@for dir in $(BASIC_PROGRAMS); do \
 		$(MAKE) -C $(BASIC_DIR)/$$dir || exit 1; \
 	done
@@ -87,6 +89,7 @@ stage: uartd
 	@mkdir -p $(TARGET_DIR)/dev $(TARGET_DIR)/tmp
 ifeq ($(strip $(TORQ_TILE_DIR)),)
 	@rm -f "$(TARGET_DIR)/bin/a210-rvv-check" "$(TARGET_DIR)/bin/a210-rvv-bench" \
+	    "$(TARGET_DIR)/bin/a210-rvv-graph" \
 	    "$(TARGET_DIR)/bin/toqr-check" "$(TARGET_DIR)/bin/toqr-bench" \
 	    "$(TARGET_DIR)/etc/toqr/ops.torq" "$(TARGET_DIR)/etc/toqr/llama-torq-tile.torq" \
 	    "$(TARGET_DIR)/etc/toqr/ops.toqr" "$(TARGET_DIR)/etc/toqr/llama-torq-tile.toqr" \
@@ -101,7 +104,7 @@ $(ROOTFS): stage
 
 clean:
 	$(MAKE) -C $(BASIC_DIR)/libc clean
-	@for dir in libs/sd libs/ext2 libs/ext3 libs/tinyjson $(BASIC_PROGRAMS); do \
+	@for dir in libs/sd libs/ext2 libs/ext3 libs/tinyjson libs/openlibm $(BASIC_PROGRAMS); do \
 		$(MAKE) -C $(BASIC_DIR)/$$dir clean || exit 1; \
 	done
 	rm -rf $(ARCH) $(BUILD_DIR)
