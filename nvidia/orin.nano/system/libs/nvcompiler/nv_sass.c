@@ -455,6 +455,24 @@ void nv_frnd(uint32_t out[4], uint8_t dst, nv_src src, int bits,
     finish(out, c);
 }
 
+/* Bit-exact against eight HADD2.F32 samples nvcc 13.5 emits for __half2float
+ * (ops_all q4k_ffn_an): every field is constant except dst, src and the half
+ * selector, so only those three are parameterised. */
+void nv_hadd2_f32(uint32_t out[4], uint8_t dst, uint8_t src, int half_hi,
+                  nv_ctrl c) {
+    memset(out, 0, 16);
+    nv_set_field(out, 0, 9, 0x030);
+    nv_set_field(out, 9, 12, 1);          /* form 1: src0 + src1 */
+    set_dst(out, dst);
+    nv_set_field(out, 24, 32, 0xff);      /* src0 = RZ, negated below */
+    nv_set_field(out, 32, 40, src);
+    nv_set_field(out, 60, 61, half_hi ? 1u : 0u);
+    nv_set_field(out, 61, 62, 1);
+    nv_set_field(out, 72, 73, 1);         /* -RZ: h + (-0) == h */
+    nv_set_field(out, 78, 79, 1);         /* .F32 destination */
+    finish(out, c);
+}
+
 /* ---- memory ------------------------------------------------------------- */
 static void set_mem_access(uint32_t w[4], enum nvmt mt, enum nvorder order,
                            enum nvevict ev) {
@@ -874,6 +892,9 @@ static int s2class(unsigned op) {
     /* F2I/I2F/FRND: nvcc's own producer->consumer mode is 17, not the ALU 6 */
     case 0x105: case 0x106: case 0x107:
         return 4;
+    /* HADD2 is fp16_pipe: fixed latency, so it schedules like an ALU op. */
+    case 0x030:
+        return 0;
     case 0x00c: case 0x00b:
         return 1;
     case 0x181: case 0x184:

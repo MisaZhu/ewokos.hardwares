@@ -210,6 +210,10 @@ void nv_i2f(uint32_t out[4], uint8_t dst, nv_src src, int is_signed,
 /* FRND: round a float to an integral float (floor/ceil/trunc/round-even) */
 void nv_frnd(uint32_t out[4], uint8_t dst, nv_src src, int bits,
              enum nv_rnd rnd, int ftz, nv_ctrl c);
+/* HADD2.F32 Rd, -RZ, Rs.H{0,1}_{0,1}: the one-instruction half -> float
+ * idiom nvcc emits for __half2float.  half_hi picks Rs's upper half. */
+void nv_hadd2_f32(uint32_t out[4], uint8_t dst, uint8_t src, int half_hi,
+                  nv_ctrl c);
 
 /* memory: global load/store (LDG.E / STG.E).  addr is a 64-bit GPR pair when
  * addr64 != 0; uaddr is the uniform base register (URZ for none, treated as

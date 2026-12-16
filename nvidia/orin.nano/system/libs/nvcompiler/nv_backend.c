@@ -1591,6 +1591,14 @@ static void emit_intrinsic(nv_ctx* c, nir_intrinsic_instr* intr) {
         emit(c, w);
         return;
     }
+    case nir_intrinsic_h2f: {
+        /* half is carried as a 32-bit bit pattern, so the source must live in
+         * a GPR; the upper half is selected by shifting it down beforehand. */
+        nv_src s = s_reg(c, get_opnd(c, intr->src[0].ssa, 0));
+        nv_hadd2_f32(w, (uint8_t)dr, s.reg, 0, ct_alu());
+        emit(c, w);
+        return;
+    }
     case nir_intrinsic_imma: case nir_intrinsic_imma8: {
         /* Warp-collective m16n8k64 u4/s4.  A and D need 4-aligned 4-register
          * windows, B a 2-aligned 2-register window (spec CONDITIONS).  Take
@@ -3920,25 +3928,16 @@ static void divmod_seq(nir_builder* b, nir_def* x, nir_def* y,
 }
 
 /* unpack_half_2x16 is a horizontal op the scalarizer leaves intact, and the
- * vendored NIR tables have no scalar unpack_half_1x16.  Expand each half to
- * float with integer bit arithmetic (normal / subnormal / inf-nan). */
+ * vendored NIR tables have no scalar unpack_half_1x16.  Both halves become
+ * h2f, which the emitter lowers to the single HADD2.F32 nvcc itself uses. */
 static nir_def *half_to_f32(nir_builder *b, nir_def *h)
 {
-    nir_def *sign = nir_ishl_imm(b, nir_iand_imm(b, h, 0x8000), 16);
-    nir_def *exp  = nir_iand_imm(b, nir_ushr_imm(b, h, 10), 0x1f);
-    nir_def *man  = nir_iand_imm(b, h, 0x3ff);
-    nir_def *nbits = nir_ior(b, sign,
-                      nir_ior(b, nir_ishl_imm(b, nir_iadd_imm(b, exp, 112), 23),
-                                 nir_ishl_imm(b, man, 13)));
-    nir_def *norm = nir_mov(b, nbits);
-    nir_def *sub  = nir_fmul_imm(b, nir_i2f32(b, man), 5.9604644775390625e-08);
-    nir_def *ssub = nir_bcsel(b, nir_ieq_imm(b, sign, 0), sub, nir_fneg(b, sub));
-    nir_def *ibits = nir_ior(b, sign,
-                      nir_ior(b, nir_imm_int(b, 0x7f800000),
-                                 nir_ishl_imm(b, man, 13)));
-    nir_def *inf = nir_mov(b, ibits);
-    nir_def *r = nir_bcsel(b, nir_ieq_imm(b, exp, 31), inf, norm);
-    return nir_bcsel(b, nir_ieq_imm(b, exp, 0), ssub, r);
+    nir_intrinsic_instr *ii =
+        nir_intrinsic_instr_create(b->shader, nir_intrinsic_h2f);
+    ii->src[0] = nir_src_for_ssa(h);
+    nir_def_init(&ii->instr, &ii->def, 1, 32);
+    nir_builder_instr_insert(b, &ii->instr);
+    return &ii->def;
 }
 
 static bool lower_half_unpack(nir_shader *nir)
@@ -3949,17 +3948,48 @@ static bool lower_half_unpack(nir_shader *nir)
         nir_foreach_block(block, impl) {
             nir_foreach_instr_safe(instr, block) {
                 nir_alu_instr *alu;
-                nir_def *src, *lo, *hi, *v;
+                nir_def *src, *hi, *v;
                 if (instr->type != nir_instr_type_alu) continue;
                 alu = nir_instr_as_alu(instr);
                 if (alu->op != nir_op_unpack_half_2x16) continue;
                 b.cursor = nir_before_instr(instr);
                 src = alu->src[0].src.ssa;
-                lo = nir_iand_imm(&b, src, 0xffff);
+                /* no 0xffff mask: HADD2.F32 with .H0_H0 reads bits 15:0 only */
                 hi = nir_ushr_imm(&b, src, 16);
-                v = nir_vec2(&b, half_to_f32(&b, lo), half_to_f32(&b, hi));
+                v = nir_vec2(&b, half_to_f32(&b, src), half_to_f32(&b, hi));
                 nir_def_rewrite_uses(&alu->def, v);
                 nir_instr_remove(instr);
+                progress = true;
+            }
+        }
+    }
+    return progress;
+}
+
+/* __float2int_rn lowers to int(roundEven(x)); NIR has the single-op form, and
+ * the separate FRND costs both an instruction and a 17-cycle mio hop on the
+ * dequant chain. */
+static bool fuse_f2i_rtne(nir_shader *nir)
+{
+    bool progress = false;
+    nir_foreach_function_impl(impl, nir) {
+        nir_foreach_block(block, impl) {
+            nir_foreach_instr_safe(instr, block) {
+                nir_alu_instr *alu, *sa;
+                if (instr->type != nir_instr_type_alu) continue;
+                alu = nir_instr_as_alu(instr);
+                if (alu->op != nir_op_f2i32) continue;
+                nir_def *s = alu->src[0].src.ssa;
+                nir_instr *si = nir_def_instr(s);
+                if (!si || si->type != nir_instr_type_alu) continue;
+                sa = nir_instr_as_alu(si);
+                if (sa->op != nir_op_fround_even) continue;
+                if (sa->def.bit_size != 32 || s->bit_size != 32) continue;
+                if (!list_is_singular(&s->uses)) continue;
+                alu->src[0].src.ssa = sa->src[0].src.ssa;
+                alu->src[0].swizzle[0] = sa->src[0].swizzle[0];
+                alu->op = nir_op_f2i32_rtne;
+                nir_instr_remove(&sa->instr);
                 progress = true;
             }
         }
@@ -4372,6 +4402,7 @@ static bool lower(nir_shader* nir) {
         progress |= merge_shared_loads(nir);
         progress |= nv_invert_not(nir);
         progress |= nv_fold_const_select(nir);
+        progress |= fuse_f2i_rtne(nir);
         progress |= nir_opt_dce(nir);
         progress |= nir_opt_cse(nir);
         progress |= nir_opt_constant_folding(nir);
