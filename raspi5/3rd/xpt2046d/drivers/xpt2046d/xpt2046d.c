@@ -10,6 +10,8 @@
 #include <ewoksys/vdevice.h>
 #include <ewoksys/vfs.h>
 #include <ewoksys/proc.h>
+#include <ewoksys/klog.h>
+#include <ewoksys/kernel_tic.h>
 
 static int _spi_div = 128;
 static int _tp_cs = 7;
@@ -117,10 +119,29 @@ static uint32_t tp_check_poll_events(vdevice_t* dev, int fd, int from_pid, fsinf
 static int tp_loop(vdevice_t* dev, void* p) {
     (void)p;
 
+    /* DEBUG: 1s heartbeat + raw IRQ level, proves the sampler runs */
+    static uint64_t dbg_next = 0;
+    static int dbg_first = 1;
+    uint64_t dbg_now = kernel_tic_ms(0);
+    if(dbg_first) {
+        slog("xpt2046d: tp_loop FIRST entry now=%llu\n",
+                (unsigned long long)dbg_now);
+        dbg_first = 0;
+    }
+    if(dbg_now >= dbg_next) {
+        slog("xpt2046d: loop alive irq25=%d pen=%d q=%u\n",
+                bsp_gpio_read(_tp_irq), _pen_down,
+                touch_data_write - touch_data_read);
+        dbg_next = dbg_now + 1000;
+    }
+
     uint16_t press, x, y;
     bsp_gpio_write(8, 1);
     int res = xpt2046_read(&press, &x, &y);
     bsp_gpio_write(8, 0);
+
+    if(res != 0 && _pen_down) /* DEBUG */
+        slog("xpt2046d: read res=%d while pen down\n", res);
 
     if(res == 0) {
         if(press != 0) {
@@ -172,6 +193,8 @@ int main(int argc, char** argv) {
     bsp_spi_init();
 
     xpt2046_init(_tp_cs, _tp_irq, _spi_div);
+    slog("xpt2046d: init done cs=%d irq=%d div=%d, entering device_run\n",
+            _tp_cs, _tp_irq, _spi_div); /* DEBUG */
 
     vdevice_t dev;
     memset(&dev, 0, sizeof(vdevice_t));
@@ -180,6 +203,8 @@ int main(int argc, char** argv) {
     dev.read = tp_read;
     dev.check_poll_events = tp_check_poll_events;
 
+    slog("xpt2046d: calling device_run\n"); /* DEBUG */
     device_run(&dev, mnt_point, FS_TYPE_CHAR, 0444, false);
+    slog("xpt2046d: device_run RETURNED (unexpected)\n"); /* DEBUG */
     return 0;
 }
