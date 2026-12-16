@@ -7,6 +7,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <bcm2712/board.h>
+#include <bcm2712_platform.h>
 #include <bcm2712/mailbox.h>
 #include "hw_arch.h"
 
@@ -121,6 +122,21 @@ void sys_info_init_arch(void) {
 #endif
 
     _sys_info.vector_base = (ewokos_addr_t)&interrupt_table_start;
+
+    /*
+     * Publish the SoC stepping to user space (sys_info.platform_data) so the
+     * WiFi driver can pick the C or D0 pinctrl layout without probing:
+     * 4GB/8GB Pi 5 rev 1.0 boards are C, the rest of the BCM2712 family
+     * is D0 (see bcm2712_stepping()).
+     */
+    {
+        bcm2712_platform_data_t pd;
+        memset(&pd, 0, sizeof(pd));
+        pd.magic = BCM2712_PLATFORM_DATA_MAGIC;
+        pd.version = BCM2712_PLATFORM_DATA_VERSION;
+        pd.stepping = bcm2712_stepping();
+        memcpy(_sys_info.platform_data, &pd, sizeof(pd));
+    }
 }
 
 void arch_vm(page_dir_entry_t* vm) {

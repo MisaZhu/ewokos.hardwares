@@ -1,3 +1,4 @@
+@/bin/ipcserv /drivers/logd /dev/log
 @/bin/ipcserv /drivers/raspi5/uartd         /dev/tty0
 @set_stdio /dev/tty0
 

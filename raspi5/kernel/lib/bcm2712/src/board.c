@@ -1,4 +1,5 @@
 #include <bcm2712/board.h>
+#include <bcm2712_platform.h>
 #include <bcm2712/mailbox.h>
 #include <kernel/system.h>
 #include <kstring.h>
@@ -41,13 +42,19 @@ static int prop_call(uint32_t tag, uint32_t req_words, uint32_t req_val, uint32_
     return 0;
 }
 
-uint32_t bcm2712_board(void) {
+static uint32_t bcm2712_revision(void) {
     if(prop_call(TAG_GET_BOARD_REVISION, 0, 0, 1) != 0)
-        return PI5_UNKNOWN;
-
+        return 0;
     uint32_t revision = prop_buf[5];
     if((revision & (1u << 23)) == 0)
-        return PI5_UNKNOWN; /* old-style code, not a BCM2712 board */
+        return 0; /* old-style code, not a BCM2712 board */
+    return revision;
+}
+
+uint32_t bcm2712_board(void) {
+    uint32_t revision = bcm2712_revision();
+    if(revision == 0)
+        return PI5_UNKNOWN;
 
     /*
      * Decode the new-style bit fields (official revision-codes doc):
@@ -84,6 +91,37 @@ uint32_t bcm2712_board(void) {
             return (mem == 6) ? PI5_PI500_16G : PI5_PI500;
     }
     return PI5_UNKNOWN;
+}
+
+/*
+ * The new-style board revision code has no SoC-stepping field. The
+ * combination of PCB revision (bits 0-3), board type (bits 4-11) and memory
+ * size (bits 20-22) separates the steppings (Raspberry Pi revision-code
+ * table + PCN "Raspberry Pi 5B Rev 4 PCB": model 1.1 / PCB rev >= 1 supports
+ * D0; the 1GB/2GB/16GB Pi 5, CM5, CM5 Lite and Pi 500 shipped on D0 (the
+ * 1GB model uses D0 per the official 2025-12 announcement); only the
+ * 4GB/8GB Pi 5 rev 1.0 boards are C (C0/C1)).
+ */
+uint32_t bcm2712_stepping(void) {
+    uint32_t revision = bcm2712_revision();
+    if(revision == 0)
+        return BCM2712_STEP_UNKNOWN;
+
+    uint32_t type = (revision >> 4) & 0xff;
+    uint32_t mem = (revision >> 20) & 0x7;
+    uint32_t pcb = revision & 0xf;
+
+    if(pcb >= 1)
+        return BCM2712_STEP_D0;
+    if(type == 0x18 || type == 0x1a || type == 0x19) /* CM5, CM5 Lite, Pi 500 */
+        return BCM2712_STEP_D0;
+    if(type == 0x17) {                                 /* Pi 5 */
+        if(mem == 2 || mem == 3 || mem == 6)           /* 1GB, 2GB, 16GB */
+            return BCM2712_STEP_D0;
+        if(mem == 4 || mem == 5)                       /* 4GB, 8GB */
+            return BCM2712_STEP_C;
+    }
+    return BCM2712_STEP_UNKNOWN;
 }
 
 uint32_t bcm2712_uart_clock(void) {

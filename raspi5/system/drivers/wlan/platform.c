@@ -10,40 +10,40 @@
 #include <ewoksys/syscall.h>
 #include <sysinfo.h>
 #include <unistd.h>
+#include <string.h>
 #include <arch/bcm2712/mmio.h>
+#include <bcm2712_platform.h>
 #include <utils/log.h>
 
 #include <types.h>
 #include "platform.h"
 
 /*
- * BCM2712 SoC pinctrl, D0 stepping (the retail Pi 5). One 4-bit fsel field
- * per pin, fsel 0 = GPIO and fsel N = funcs[N-1] of the per-pin table. On
- * D0 the first alternate function of gpio30-35 is "sd2" (dts group
- * sdio2_30_pins), so fsel 1 muxes the WiFi SDIO bus.
+ * BCM2712 SoC pinctrl. One 4-bit fsel field per pin: fsel 0 = GPIO and
+ * fsel N = the N-th entry of that pin's function list (1-based). The
+ * register layout and the fsel value of "sd2" both differ by SoC stepping
+ * (upstream pinctrl-bcm2712.c: bcm2712_c0_gpio_pin_regs/funcs vs
+ * bcm2712_d0_...): the firmware picks the dtb per stepping, and the
+ * "brcm,bcm2712-pinctrl" compatible maps to the C0 tables. Both layouts
+ * are kept here and selected at runtime (see pi5_platform_set_d0).
  *
- * Register/bit positions decoded from the linux driver's mux_bit tables
- * (GPIO_REGS(n, mr, mb, ...) -> reg (mr*32+mb)/8*4, shift (mr*32+mb)%32):
- *   gpio30: fsel reg 0x08 shift 24   gpio31: fsel reg 0x08 shift 28
- *   gpio32: fsel reg 0x0c shift  0   gpio33: fsel reg 0x0c shift  4
- *   gpio34: fsel reg 0x0c shift  8   gpio35: fsel reg 0x0c shift 12
- * Pull config is a 2-bit field per pin (0 none, 1 down, 2 up), decoded
- * from the same tables: pad_bit = pr*32 + pb*2, reg = (bit>>5)*4,
- * shift = bit&31. D0 GPIO_REGS(30,2,6,5,12)..(35,3,3,6,2) gives:
- *   gpio30: pull reg 0x14 shift 24   gpio31: pull reg 0x14 shift 26
- *   gpio32: pull reg 0x14 shift 28   gpio33: pull reg 0x18 shift  0
- *   gpio34: pull reg 0x18 shift  2   gpio35: pull reg 0x18 shift  4
- * (The old shifts 10/12/14 landed on gpio23/24/25, leaving CMD/DAT0
- * without host pulls; the bus then died the moment the dongle's
- * internal pulls were dropped via SBSDIO_FUNC1_SDIOPULLUP=0 - exactly
- * the runtime signature: CMD+DAT0 low in PRESENT_STATE, all-zero R5.)
+ * Register/bit positions decoded from the upstream tables:
+ *   mux_bit  = mr*32 + mb*4  -> reg = mr*4, shift = mb*4
+ *   pull_bit = pr*32 + pb*2  -> reg = pr*4, shift = pb*2
+ *   pull field: 0 none, 1 down, 2 up
  */
 #define PI5_PINCTRL_BASE    (_mmio_base + PI5_PINCTRL_OFF)
 #define PI5_FSEL_MASK       0xf
-#define PI5_FSEL_SD2        1
 #define PI5_PULL_NONE       0
 #define PI5_PULL_UP         2
 #define PI5_PULL_MASK       0x3
+
+#define PI5_GIO_BASE        (_mmio_base + PI5_GIO_OFF)
+#define GIO_ODEN            0x00
+#define GIO_DATA            0x04
+#define GIO_IODIR           0x08
+#define GIO_BANK_SIZE       0x20
+#define WL_REG_ON_BIT       (1u << 28)
 
 static void pinctrl_field_set(uint32_t reg, uint32_t shift, uint32_t mask,
         uint32_t val)
@@ -54,28 +54,75 @@ static void pinctrl_field_set(uint32_t reg, uint32_t shift, uint32_t mask,
     writel(v, PI5_PINCTRL_BASE + reg);
 }
 
-static const struct { uint32_t reg; uint32_t shift; } _sd2_fsel[] = {
-    { 0x08, 24 }, { 0x08, 28 },
-    { 0x0c, 0 }, { 0x0c, 4 }, { 0x0c, 8 }, { 0x0c, 12 },
+
+/*
+ * Two layouts, decoded from the upstream pinctrl tables (pinctrl-bcm2712.c):
+ *   mux_bit  = mr*32 + mb*4  -> reg = mr*4, shift = mb*4
+ *   pull_bit = pr*32 + pb*2  -> reg = pr*4, shift = pb*2
+ * and fsel = index of the function in that pin's function list (1-based,
+ * fsel 0 is plain gpio).
+ */
+typedef struct {
+    uint8_t fsel_reg, fsel_shift, fsel_val;
+    uint8_t pull_reg, pull_shift, pull_val;
+} pi5_pin_cfg_t;
+
+/* C0 / generic "brcm,bcm2712-pinctrl" (bcm2712_c0_gpio_pin_funcs):
+   sd2 is the 4th function on gpio30/31/32/34 and the 3rd on 33/35;
+   all six pulls live in reg 0x24. */
+static const pi5_pin_cfg_t _sd2_c0[6] = {
+    { 0x0c, 24, 4, 0x24, 14, PI5_PULL_NONE },   /* gpio30 clk  */
+    { 0x0c, 28, 4, 0x24, 16, PI5_PULL_UP   },   /* gpio31 cmd  */
+    { 0x10,  0, 4, 0x24, 18, PI5_PULL_UP   },   /* gpio32 dat0 */
+    { 0x10,  4, 3, 0x24, 20, PI5_PULL_UP   },   /* gpio33 dat1 */
+    { 0x10,  8, 4, 0x24, 22, PI5_PULL_UP   },   /* gpio34 dat2 */
+    { 0x10, 12, 3, 0x24, 24, PI5_PULL_UP   },   /* gpio35 dat3 */
 };
 
-static const struct { uint32_t reg; uint32_t shift; } _sd2_pull[] = {
-    { 0x14, 24 },                 /* clk: bias-disable */
-    { 0x14, 26 }, { 0x14, 28 },   /* cmd, dat0: bias-pull-up */
-    { 0x18, 0 }, { 0x18, 2 }, { 0x18, 4 },
+/* D0 "brcm,bcm2712d0-pinctrl": sd2 is the first function on all six pins. */
+static const pi5_pin_cfg_t _sd2_d0[6] = {
+    { 0x08, 24, 1, 0x14, 24, PI5_PULL_NONE },
+    { 0x08, 28, 1, 0x14, 26, PI5_PULL_UP   },
+    { 0x0c,  0, 1, 0x14, 28, PI5_PULL_UP   },
+    { 0x0c,  4, 1, 0x18,  0, PI5_PULL_UP   },
+    { 0x0c,  8, 1, 0x18,  2, PI5_PULL_UP   },
+    { 0x0c, 12, 1, 0x18,  4, PI5_PULL_UP   },
 };
+
+/* WL_REG_ON (gpio28) must be plain gpio before it is toggled: fsel 0 on both
+   steppings, but the field sits in a different register. */
+static const struct { uint8_t reg, shift; } _wl_on_fsel[2] = {
+    { 0x0c, 16 },   /* C0: GPIO_REGS(28, 3, 4, ...) */
+    { 0x08, 16 },   /* D0: GPIO_REGS(28, 2, 4, ...) */
+};
+
+static bool _d0;
+
+void pi5_platform_set_d0(bool d0) { _d0 = d0; }
+bool pi5_platform_is_d0(void) { return _d0; }
+
+
+
+
+
+
 
 void pi5_platform_pins(void)
 {
+    const pi5_pin_cfg_t* cfg = _d0 ? _sd2_d0 : _sd2_c0;
     unsigned int i;
 
-    for (i = 0; i < ARRAY_SIZE(_sd2_fsel); i++) {
-        pinctrl_field_set(_sd2_fsel[i].reg, _sd2_fsel[i].shift,
-                PI5_FSEL_MASK, PI5_FSEL_SD2);
-        pinctrl_field_set(_sd2_pull[i].reg, _sd2_pull[i].shift,
-                PI5_PULL_MASK,
-                (i == 0) ? PI5_PULL_NONE : PI5_PULL_UP);
+    /* radio enable first: it has to be muxed to gpio before it is driven */
+    pinctrl_field_set(_wl_on_fsel[_d0 ? 1 : 0].reg,
+            _wl_on_fsel[_d0 ? 1 : 0].shift, PI5_FSEL_MASK, 0);
+
+    for (i = 0; i < 6; i++) {
+        pinctrl_field_set(cfg[i].fsel_reg, cfg[i].fsel_shift,
+                PI5_FSEL_MASK, cfg[i].fsel_val);
+        pinctrl_field_set(cfg[i].pull_reg, cfg[i].pull_shift,
+                PI5_PULL_MASK, cfg[i].pull_val);
     }
+
 }
 
 /*
@@ -84,11 +131,6 @@ void pi5_platform_pins(void)
  * IODIR bit 1 = input. WL_REG_ON is gio GPIO28, active high, and feeds a
  * fixed 3.3V regulator with a 150ms startup delay (wl_on_reg in the dts).
  */
-#define PI5_GIO_BASE        (_mmio_base + PI5_GIO_OFF)
-#define GIO_ODEN            0x00
-#define GIO_DATA            0x04
-#define GIO_IODIR           0x08
-#define WL_REG_ON_BIT       (1u << 28)
 
 void pi5_platform_reg_on(bool on)
 {
@@ -104,6 +146,7 @@ void pi5_platform_reg_on(bool on)
     else
         writel(readl(PI5_GIO_BASE + GIO_DATA) & ~WL_REG_ON_BIT,
                 PI5_GIO_BASE + GIO_DATA);
+
 }
 
 /*
@@ -116,6 +159,27 @@ int pi5_platform_map(void)
     sys_info_t sysinfo;
     syscall1(SYS_GET_SYS_INFO, (ewokos_addr_t)&sysinfo);
     _mmio_base = sysinfo.mmio.v_base;
+    /* kernel-published SoC stepping (sys_info.platform_data); absent on an
+       old kernel (magic mismatch) -> keep the default layout and let
+       brcm_init()'s retry handle it */
+    {
+        bcm2712_platform_data_t pd;
+        memcpy(&pd, sysinfo.platform_data, sizeof(pd));
+        if(pd.magic == BCM2712_PLATFORM_DATA_MAGIC &&
+                pd.version >= BCM2712_PLATFORM_DATA_VERSION) {
+            if(pd.stepping == BCM2712_STEP_D0) {
+                _d0 = true;
+                brcm_log("wlan: kernel stepping=D0\n");
+            } else if(pd.stepping == BCM2712_STEP_C) {
+                _d0 = false;
+                brcm_log("wlan: kernel stepping=C\n");
+            } else {
+                brcm_log("wlan: kernel stepping=unknown, using default C with retry\n");
+            }
+        } else {
+            brcm_log("wlan: no stepping from kernel, using default C with retry\n");
+        }
+    }
 
     ewokos_addr_t want = (ewokos_addr_t)_mmio_base + PI5_EMMC_WIN_OFF;
     ewokos_addr_t mapped = syscall3(SYS_MEM_MAP, want,
@@ -139,6 +203,15 @@ int pi5_platform_map(void)
 #define SDIO_CFG_CTRL               0x00
 #define  SDIO_CFG_CTRL_SDCD_N_TEST_EN  (1u << 31)
 #define  SDIO_CFG_CTRL_SDCD_N_TEST_LEV (1u << 30)
+
+void pi5_platform_power_cycle(void)
+{
+    /* dts wl_on_reg: enable-active-high, 150ms startup delay after release */
+    pi5_platform_reg_on(false);
+    usleep(10000);
+    pi5_platform_reg_on(true);
+    usleep(250000);
+}
 
 void pi5_platform_force_card_present(void)
 {
