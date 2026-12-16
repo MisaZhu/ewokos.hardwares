@@ -83,6 +83,8 @@
 #define DWC_GINTSTS_CURMODE_HOST (1u << 0)
 
 #define DWC_GUSBCFG_PHYIF (1u << 3)
+/* USB 1.1 full-speed serial transceiver select */
+#define DWC_GUSBCFG_PHYSEL (1u << 6)
 #define DWC_GUSBCFG_ULPI_UTMI_SEL (1u << 4)
 #define DWC_GUSBCFG_SRPCAP (1u << 8)
 #define DWC_GUSBCFG_HNPCAP (1u << 9)
@@ -108,6 +110,8 @@
 
 #define DWC_HFIR_60MHZ_FSLS 59999u
 #define DWC_HFIR_48MHZ_FSLS 47999u
+/* dedicated FS PHY: 48MHz clock, 1ms frame */
+#define DWC_HFIR_48MHZ_FS_PHY 48000u
 /* high speed frames are 125us microframes, so the same 60MHz PHY clock wants
    125*60-1 here, not 1000*60-1 (Linux: dwc2_calc_frame_interval) */
 #define DWC_HFIR_60MHZ_HS   7499u
@@ -511,7 +515,7 @@ int dwc2_reset_port(void) {
        mode must be armed before reset is asserted: with FSLSSUPP set the
        host never answers the device chirp and the device stays full speed */
     if (_force_fs_only) {
-        usb_writel(DWC_REG_HCFG, DWC_HCFG_FSLSPCLKSEL_30_60MHZ | DWC_HCFG_FSLSSUPP);
+        usb_writel(DWC_REG_HCFG, DWC_HCFG_FSLSPCLKSEL_30_60MHZ);
     }
 
     dwc_port_write(DWC_HPRT_PWR | DWC_HPRT_RST, 0);
@@ -565,7 +569,10 @@ int dwc2_reset_port(void) {
             hfir = low_speed ? DWC_HFIR_48MHZ_FSLS : DWC_HFIR_60MHZ_FSLS;
         }
         if (_force_fs_only) {
-            hcfg |= DWC_HCFG_FSLSSUPP;
+            /* FS-only mode runs on the dedicated full-speed PHY (see
+               dwc_host_init): no FSLSSUPP, 48MHz frame interval */
+            hcfg = DWC_HCFG_FSLSPCLKSEL_30_60MHZ;
+            hfir = DWC_HFIR_48MHZ_FS_PHY;
         }
         usb_writel(DWC_REG_HCFG, hcfg);
         usb_writel(DWC_REG_HFIR, hfir);
@@ -625,6 +632,21 @@ static int dwc_host_init(void) {
             DWC_GUSBCFG_FORCE_DEV_MODE | DWC_GUSBCFG_USBTRDTIM_MASK);
     reg |= (DWC_USBTRDTIM_UTMI_8BIT << DWC_GUSBCFG_USBTRDTIM_SHIFT);
     reg |= DWC_GUSBCFG_FORCE_HOST_MODE;
+    /*
+     * FS/LS-only mode selects the dedicated full-speed PHY (PhySel), the way
+     * Circle's "usbspeed=full" does on Pi 1-3. Merely setting HCFG.FSLSSUPP
+     * on the UTMI PHY enumerates full-speed devices, but the first PRE'd
+     * low-speed packet to a device behind the (now full-speed) onboard hub
+     * returns TXERR and the core disables the root port -- seen on a Pi 3B
+     * with LAN9514: HPRT 21405 -> 21409 on the very first LS SETUP. PhySel
+     * has to be programmed before the core soft reset below.
+     */
+    if (_force_fs_only) {
+        reg |= DWC_GUSBCFG_PHYSEL;
+    }
+    else {
+        reg &= ~DWC_GUSBCFG_PHYSEL;
+    }
     usb_writel(DWC_REG_GUSBCFG, reg);
     usleep(50000);
 
@@ -643,6 +665,12 @@ static int dwc_host_init(void) {
             DWC_GUSBCFG_FORCE_DEV_MODE | DWC_GUSBCFG_USBTRDTIM_MASK);
     reg |= (DWC_USBTRDTIM_UTMI_8BIT << DWC_GUSBCFG_USBTRDTIM_SHIFT);
     reg |= DWC_GUSBCFG_FORCE_HOST_MODE;
+    if (_force_fs_only) {
+        reg |= DWC_GUSBCFG_PHYSEL;
+    }
+    else {
+        reg &= ~DWC_GUSBCFG_PHYSEL;
+    }
     usb_writel(DWC_REG_GUSBCFG, reg);
     usleep(25000);
 
@@ -655,7 +683,7 @@ static int dwc_host_init(void) {
     }
 
     usb_writel(DWC_REG_HCFG, DWC_HCFG_FSLSPCLKSEL_30_60MHZ);
-    usb_writel(DWC_REG_HFIR, DWC_HFIR_60MHZ_FSLS);
+    usb_writel(DWC_REG_HFIR, _force_fs_only ? DWC_HFIR_48MHZ_FS_PHY : DWC_HFIR_60MHZ_FSLS);
     reg = usb_readl(DWC_REG_GOTGCTL);
     reg &= ~DWC_GOTGCTL_HSTSETHNPEN;
     usb_writel(DWC_REG_GOTGCTL, reg);
@@ -937,6 +965,15 @@ int dwc2_int_in_xfer(uint8_t addr, bool low_speed, uint8_t ep_num,
 
     if (!_ready || toggle == NULL || data == NULL) {
         return -1;
+    }
+    /* one packet per poll. Asking for more makes the real core halt the
+       channel after the first full-size packet with ACK but neither XFRC nor
+       NAK (Pi 3B: hcint=022, HCTSIZ one packet short), which the transfer
+       code reads as a failure -- every mouse/keyboard report that exactly
+       fills the endpoint's max packet was received and then thrown away.
+       A single packet completes with XFRC instead. */
+    if (max_packet != 0 && size > max_packet) {
+        size = max_packet;
     }
     pthread_mutex_lock(&_xfer_lock);
     mark = dma_pool_mark();
