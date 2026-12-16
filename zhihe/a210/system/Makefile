@@ -57,11 +57,22 @@ uartd: basic $(UARTD_OBJS)
 	@mkdir -p $(dir $(UARTD))
 	$(LD_BIN) -Ttext=100 $(UARTD_OBJS) -o $(UARTD) -L$(BUILD_DIR)/lib $(EWOK_LIBC)
 
-TORQ_TILE_SUBMODULE := $(EWOKOS_ROOT_DIR)/third_party/torq-tile
+TORQ_AUTO_FETCH ?= 0
+TORQ_LOCAL_DIR := $(EWOKOS_ROOT_DIR)/third_party/torq-tile
+ifeq ($(origin TORQ_TILE_DIR),undefined)
 ifneq ($(origin TOQR_TILE_DIR),undefined)
-TORQ_TILE_DIR ?= $(TOQR_TILE_DIR)
-else ifneq ($(wildcard $(TORQ_TILE_SUBMODULE)/src/common/tqt_common.h),)
-TORQ_TILE_DIR ?= $(TORQ_TILE_SUBMODULE)
+TORQ_TILE_DIR := $(TOQR_TILE_DIR)
+else ifneq ($(wildcard $(TORQ_LOCAL_DIR)/src/common/tqt_common.h),)
+TORQ_TILE_DIR := $(TORQ_LOCAL_DIR)
+else ifeq ($(TORQ_AUTO_FETCH),1)
+TORQ_FETCH_BUILD := $(BUILD_DIR)/torq-tile-fetch
+TORQ_TILE_DIR := $(TORQ_FETCH_BUILD)/src
+
+.PHONY: fetch-torq-tile
+torq: fetch-torq-tile
+fetch-torq-tile:
+	cmake -S libs/kuda/fetch-torq-tile -B "$(TORQ_FETCH_BUILD)"
+endif
 endif
 
 TORQ_MODEL ?= $(TOQR_MODEL)
@@ -70,6 +81,8 @@ TORQ_MODEL ?= $(TOQR_MODEL)
 toqr: torq
 ifneq ($(strip $(TORQ_TILE_DIR)),)
 torq: basic
+	@test -f "$(TORQ_TILE_DIR)/src/common/tqt_common.h" || \
+		{ echo "Invalid TORQ_TILE_DIR: $(TORQ_TILE_DIR)" >&2; exit 1; }
 	CC="$(CC)" LD_BIN="$(LD_BIN)" LIBGCC="$(LIBGCC)" python3 libs/kuda/compile_torq.py \
 		"$(EWOKOS_ROOT_DIR)" "$(BUILD_DIR)" "$(TORQ_TILE_DIR)"
 stage: torq
@@ -80,7 +93,7 @@ model-rootfs: stage
 		"$(BUILD_DIR)/a210-model.ext2" "$(MKE2FS)"
 else
 torq model-rootfs:
-	@echo "Initialize third_party/torq-tile with git submodule update --init or set TORQ_TILE_DIR" >&2
+	@echo "Set TORQ_TILE_DIR to a TORQ-Tile checkout or use TORQ_AUTO_FETCH=1" >&2
 	@exit 1
 endif
 
