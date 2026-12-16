@@ -32,6 +32,7 @@
 #include "util/format/u_format.h"   /* enum pipe_format + PIPE_FORMAT_* */
 
 #include "compiler/v3d_compiler.h"
+#include "compiler/nir/nir_builder.h"
 #include "common/v3d_device_info.h"
 #include "common/v3d_limits.h"
 
@@ -428,6 +429,67 @@ done:
    return ok;
 }
 
+/* The kudacc codegen emits fma()/mad() as __intrinsic_ffma and exp() as
+ * __intrinsic_expf; glsl_to_nir keeps them as nir_intrinsic_ffma / _expf,
+ * which ntq_emit_intrinsic cannot codegen ("Unknown intrinsic" abort).
+ * Lower them here the way the Adreno backend does, with one V3D difference:
+ * the QPU has separate ADD and MUL pipes and no fused multiply-add
+ * (float_mul_add32 = 0 in v3d_pglc.cpp), so ffma expands to fmul+fadd
+ * instead of the nir_op_ffma ALU op ir3 emits.  expf becomes the native
+ * exp2 SFU op scaled by log2(e), same identity as the Adreno lowering. */
+static bool
+v3d_lower_ffma(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   (void)data;
+   if (intr->intrinsic != nir_intrinsic_ffma)
+      return false;
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *mul = nir_fmul(b, intr->src[0].ssa, intr->src[1].ssa);
+   nir_def_replace(&intr->def, nir_fadd(b, mul, intr->src[2].ssa));
+   return true;
+}
+
+static bool
+v3d_lower_expf(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   (void)data;
+   if (intr->intrinsic != nir_intrinsic_expf)
+      return false;
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *e = nir_fexp2(b, nir_fmul_imm(b, intr->src[0].ssa,
+                                          1.4426950408889634));
+   nir_def_replace(&intr->def, e);
+   return true;
+}
+
+/* fp16 pack/unpack: ntq_emit_alu has pack_half_2x16_split (VFPACK) and f2f32
+ * from a 16-bit source (FMOV + UNPACK_L) but neither combined half opcode.
+ * kudacc's __half2float / __float2half reach NIR as the combined forms, so
+ * split them here.  The u2u16 result feeds f2f32 as a raw bit pattern: this
+ * mesa pin treats bitcasts as type-relaxed movs (glsl_to_nir's bitcast_*
+ * cases) and ntq_emit_alu's f2f32 only checks the source bit size, so the
+ * UNPACK_L hardware decode reads exactly the half bits we extracted. */
+static bool
+v3d_lower_half_pack(nir_builder *b, nir_alu_instr *alu, void *data)
+{
+   (void)data;
+   b->cursor = nir_before_instr(&alu->instr);
+   if (alu->op == nir_op_pack_half_2x16) {
+      nir_def *x = nir_channel(b, alu->src[0].src.ssa, alu->src[0].swizzle[0]);
+      nir_def *y = nir_channel(b, alu->src[0].src.ssa, alu->src[0].swizzle[1]);
+      nir_def_replace(&alu->def, nir_pack_half_2x16_split(b, x, y));
+      return true;
+   }
+   if (alu->op == nir_op_unpack_half_2x16) {
+      nir_def *bits = alu->src[0].src.ssa;
+      nir_def *lo = nir_f2f32(b, nir_u2u16(b, bits));
+      nir_def *hi = nir_f2f32(b, nir_u2u16(b, nir_ushr_imm(b, bits, 16)));
+      nir_def_replace(&alu->def, nir_vec2(b, lo, hi));
+      return true;
+   }
+   return false;
+}
+
 bool
 v3d_be_compile_compute(nir_shader *cs,
                        struct v3d_be_result *res,
@@ -498,6 +560,12 @@ v3d_be_compile_compute(nir_shader *cs,
        * identical minus the un-linkable print/validate scaffolding. */
       (void)nir_lower_system_values(cs);
       (void)nir_lower_compute_system_values(cs, &cs_sysval_opts);
+      (void)nir_shader_intrinsics_pass(cs, v3d_lower_ffma,
+                                       nir_metadata_control_flow, NULL);
+      (void)nir_shader_intrinsics_pass(cs, v3d_lower_expf,
+                                       nir_metadata_control_flow, NULL);
+      (void)nir_shader_alu_pass(cs, v3d_lower_half_pack,
+                                nir_metadata_control_flow, NULL);
       (void)nir_opt_constant_folding(cs);
       (void)nir_opt_dce(cs);
    }

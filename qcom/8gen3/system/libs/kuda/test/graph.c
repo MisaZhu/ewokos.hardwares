@@ -1,5 +1,5 @@
 /*
- * graph.c - 8gen3 q8b KUDA BSP on-board graph test: the Adreno backend
+ * graph.c - 8gen3 Adreno KUDA BSP on-board graph test: the Adreno backend
  * fills the graph callbacks, so kuGraphInstantiate/kuGraphLaunch must
  * succeed (no NOT_SUPPORTED degradation).  Covers explicit build with a
  * dependency chain, cycle refusal, an empty join node, replay, SetParams

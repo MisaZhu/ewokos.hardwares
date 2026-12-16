@@ -77,6 +77,7 @@
 #define DSI_REG_DMA_LEN    (0x048U + DSI_6G_REG_SHIFT)
 #define DSI_REG_LANE_STATUS (0x0a4U + DSI_6G_REG_SHIFT)
 #define DSI_REG_TRIG_DMA   (0x08cU + DSI_6G_REG_SHIFT)
+#define DSI_REG_CMD_DMA_CTRL (0x038U + DSI_6G_REG_SHIFT)
 #define DSI_REG_INTR_CTRL  (0x10cU + DSI_6G_REG_SHIFT)
 #define DSI_REG_CLK_CTRL   (0x118U + DSI_6G_REG_SHIFT)
 
@@ -89,6 +90,10 @@
 #define DSI_IRQ_VIDEO_DONE             0x00010000U
 #define DSI_CLK_CTRL_ALL_CLOCKS        0x0000003fU
 #define DSI_LANE_STATUS_ULPS_ACTIVE_NOT 0x00001f00U
+/* CMD_DMA_CTRL bits (dsi.xml): bit28 FROM_FRAME_BUFFER, bit26 LOW_POWER.
+ * Clearing LOW_POWER switches the command DMA to HS transfer mode. */
+#define DSI_CMD_DMA_CTRL_FROM_FRAME_BUFFER 0x10000000U
+#define DSI_CMD_DMA_CTRL_LOW_POWER         0x04000000U
 
 /* DCS commands (mipi_display.h). */
 #define DCS_NOP            0x00U
@@ -96,6 +101,21 @@
 #define DCS_SLEEP_IN       0x10U
 #define DCS_SLEEP_OUT      0x11U
 #define DCS_DISPLAY_ON     0x29U
+#define DCS_WRCTRLD        0x53U   /* write CTRL display */
+#define DCS_WRDISBV        0x51U   /* set display brightness */
+
+/* WRCTRLD bits: BCTRL (bit5) enables the WRDISBV brightness block, DD
+ * (bit3) enables display dimming.  The upstream RM69380 driver
+ * (panel-raydium-rm69380.c) writes 0x28 = BCTRL|DD in its init sequence. */
+#define DCS_CTRL_BCTRL     0x20U
+#define DCS_CTRL_DD        0x08U
+#define DCS_WRCTRLD_VALUE  (DCS_CTRL_BCTRL | DCS_CTRL_DD)
+
+/* RM69380 DBV is 11-bit (0-2047) sent MSB-first as a 2-byte DCS long write:
+ * the upstream driver calls mipi_dsi_dcs_set_display_brightness_large() and
+ * registers max_brightness = 2047.  The dev.cmd surface takes 0-255 and
+ * scales it onto that range. */
+#define DCS_BRIGHTNESS_MAX 2047U
 
 #define DSI_TX_BUF_SIZE    64U
 /* Linux dsi_wait4video_done() caps at 70 ms; dsi_cmd_dma_tx() at 200 ms. */
@@ -127,6 +147,10 @@ static bool _pipe_failed[DSI_PIPES];
 static bool _panel_sleeping;
 static bool _dsi_failed;
 static bool _dsi_ready;
+static int _brightness = -1;   /* last 0-255 level set via dev.cmd, -1 = unset */
+static bool _bctrl_enabled;    /* WRCTRLD BCTRL already sent to the panel */
+
+static int panel_set_brightness(int level);
 
 static inline void dsi_wr(int p, uint32_t reg, uint32_t val) {
     _dsi[p][reg / 4U] = val;
@@ -138,6 +162,21 @@ static inline uint32_t dsi_rd(int p, uint32_t reg) {
 
 static inline void dsi_dsb(void) {
     __asm__ volatile("dsb sy" ::: "memory");
+}
+
+/* msm dsi_set_tx_power_mode(): mode 0 clears CMD_DMA_CTRL.LOW_POWER (HS
+ * transfer), mode 1 sets it (LP).  Read-modify-write so FROM_FRAME_BUFFER
+ * and BROADCAST_EN are preserved.  The RM69380 driver sends WRDISBV in HS
+ * (it clears MIPI_DSI_MODE_LPM around set_display_brightness_large). */
+static void dsi_set_tx_power_mode(int p, int mode) {
+    uint32_t data = dsi_rd(p, DSI_REG_CMD_DMA_CTRL);
+
+    if (mode == 0)
+        data &= ~DSI_CMD_DMA_CTRL_LOW_POWER;
+    else
+        data |= DSI_CMD_DMA_CTRL_LOW_POWER;
+    dsi_wr(p, DSI_REG_CMD_DMA_CTRL, data);
+    dsi_dsb();
 }
 
 /* Monotonic microseconds since t0, clamped at 0.  Returns 0 if the clock is
@@ -346,28 +385,53 @@ static void dsi_wait4video_eng_busy(int p) {
     usleep(3000);     /* upstream: 2-4 ms to skip BLLP */
 }
 
-/* Send one DCS short-write (no parameter) packet via the command DMA
- * engine.  Returns 0 on CMD_DMA_DONE, -1 on timeout.  Unlike the previous
+/* Send one DCS write packet via the command DMA engine.  Returns 0 on
+ * CMD_DMA_DONE, -1 on timeout or an oversized payload.  Unlike the previous
  * revision this really waits for the transfer to complete, so a failure is
- * reported instead of being masked by a permanently-set status bit. */
-static int dsi_dcs_short(int p, uint8_t cmd) {
+ * reported instead of being masked by a permanently-set status bit.
+ *
+ * MSM in-memory command format (dsi_cmd_dma_add), header bytes swapped:
+ *   nparams == 0: short write no-param  DI=0x05, {cmd, 0x00, DI, 0x80}
+ *   nparams == 1: short write 1-param   DI=0x15, {cmd, param, DI, 0x80}
+ *   nparams >= 2: DCS long write        DI=0x39, {wc_lo, wc_hi, DI, 0xC0}
+ *                 followed by {cmd, params...} padded with 0xff to a 4-byte
+ *                 boundary; wc counts cmd + params.  Byte 3 MUST carry BIT(6)
+ *                 (long packet) in addition to BIT(7) (last packet): without
+ *                 it the DMA engine parses the buffer as short packets and
+ *                 the long write never reaches the panel - the exact bug that
+ *                 made every WRDISBV after the first a silent no-op. */
+static int dsi_dcs_write(int p, uint8_t cmd, const uint8_t* params,
+        uint32_t nparams) {
+    uint32_t len;
     int i;
+
+    if (nparams >= 2) {
+        uint32_t wc = nparams + 1U;
+        if (wc + 4U > DSI_TX_BUF_SIZE)
+            return -1;
+        _tx[p][0] = (uint8_t)(wc & 0xffU);
+        _tx[p][1] = (uint8_t)(wc >> 8);
+        _tx[p][2] = 0x39;
+        _tx[p][3] = 0xC0;   /* BIT(7) last + BIT(6) long packet */
+        _tx[p][4] = cmd;
+        memcpy(_tx[p] + 5, params, nparams);
+        len = (wc + 4U + 3U) & ~3U;   /* header + payload, 4-byte aligned */
+        memset(_tx[p] + 4U + wc, 0xff, len - (4U + wc));
+    } else {
+        _tx[p][0] = cmd;
+        _tx[p][1] = (nparams == 1) ? params[0] : 0x00;
+        _tx[p][2] = (nparams == 1) ? 0x15 : 0x05;
+        _tx[p][3] = 0x80;   /* BIT(7) last, BIT(6) clear = short write */
+        len = 4U;
+    }
+    dsi_dsb();
 
     dsi_wait4video_eng_busy(p);
     dsi_intr_ack(p);
 
-    /* MSM in-memory command format (dsi_cmd_dma_add): header bytes swapped,
-     * bit7 = last packet, bit6 clear = short write, bit5 clear = no readback.
-     * DCS short write no-param DI=0x05. */
-    _tx[p][0] = cmd;
-    _tx[p][1] = 0x00;
-    _tx[p][2] = 0x05;
-    _tx[p][3] = 0x80;
-    dsi_dsb();
-
     /* msm_dsi_host_cmd_xfer_commit(): base, len, trigger, barrier. */
     dsi_wr(p, DSI_REG_DMA_BASE, (uint32_t)_tx_pa[p]);
-    dsi_wr(p, DSI_REG_DMA_LEN, 4U);
+    dsi_wr(p, DSI_REG_DMA_LEN, len);
     dsi_wr(p, DSI_REG_TRIG_DMA, 1U);
     dsi_dsb();
 
@@ -387,15 +451,20 @@ static int dsi_dcs_short(int p, uint8_t cmd) {
 /* A bonded panel needs the same command on both links.  Send to both even if
  * the first fails, so a single failure cannot leave the two halves in
  * different DCS states. */
-static int panel_cmd_both(uint8_t cmd) {
+static int panel_write_both(uint8_t cmd, const uint8_t* params,
+        uint32_t nparams) {
     unsigned p;
     int rc = 0;
 
     for (p = 0; p < DSI_PIPES; p++) {
-        if (dsi_dcs_short((int)p, cmd) != 0)
+        if (dsi_dcs_write((int)p, cmd, params, nparams) != 0)
             rc = -1;
     }
     return rc;
+}
+
+static int panel_cmd_both(uint8_t cmd) {
+    return panel_write_both(cmd, NULL, 0);
 }
 
 static int panel_sleep(void) {
@@ -410,6 +479,7 @@ static int panel_sleep(void) {
         return -1;
     usleep(120000);
     _panel_sleeping = true;
+    _bctrl_enabled = false;   /* sleep-in can reset the panel's control block */
     slog("qcom8gen3 dsi: panel sleep-in\n");
     return 0;
 }
@@ -431,6 +501,53 @@ static int panel_wake(void) {
     usleep(20000);
     _panel_sleeping = false;
     slog("qcom8gen3 dsi: panel sleep-out\n");
+    /* DCS sleep-out can restore panel defaults, so a previously requested
+     * brightness must be re-sent or the wake comes back at the firmware
+     * default level.  Best-effort: a failure here does not undo the wake. */
+    if (_brightness >= 0 && panel_set_brightness(_brightness) != 0)
+        slog("qcom8gen3 dsi: brightness re-apply after wake failed\n");
+    return 0;
+}
+
+/* DCS brightness: WRCTRLD(0x53)=BCTRL|DD enables the WRDISBV(0x51) block,
+ * then the 11-bit value goes out MSB-first as a 2-param DCS long write (the
+ * upstream RM69380 driver uses set_display_brightness_large).  WRCTRLD only
+ * needs sending once per power session; _bctrl_enabled is cleared on
+ * sleep-in so the wake path re-enables it along with the level. */
+static int panel_set_brightness(int level) {
+    uint32_t v;
+    uint8_t params[2];
+    unsigned p;
+    int rc;
+
+    if (level < 0 || level > 255)
+        return -1;
+    if (dsi_init() != 0)
+        return -1;
+
+    if (!_bctrl_enabled) {
+        uint8_t ctrl = DCS_WRCTRLD_VALUE;
+        if (panel_write_both(DCS_WRCTRLD, &ctrl, 1) != 0)
+            return -1;
+        _bctrl_enabled = true;
+    }
+
+    v = ((uint32_t)level * DCS_BRIGHTNESS_MAX + 127U) / 255U;
+    params[0] = (uint8_t)(v >> 8);
+    params[1] = (uint8_t)(v & 0xffU);
+    /* WRDISBV goes out in HS mode: the upstream RM69380 driver clears
+     * MIPI_DSI_MODE_LPM around set_display_brightness_large. */
+    for (p = 0; p < DSI_PIPES; p++)
+        if (_dsi[p] != NULL)
+            dsi_set_tx_power_mode((int)p, 0);
+    rc = panel_write_both(DCS_WRDISBV, params, 2);
+    for (p = 0; p < DSI_PIPES; p++)
+        if (_dsi[p] != NULL)
+            dsi_set_tx_power_mode((int)p, 1);
+    if (rc != 0)
+        return -1;
+    _brightness = level;
+    slog("qcom8gen3 dsi: brightness %d (0x%03x)\n", level, (unsigned)v);
     return 0;
 }
 
@@ -464,7 +581,7 @@ static char* panel_nop_mask(unsigned mask) {
 
         if (!(mask & (1U << p)))
             continue;
-        rc = dsi_dcs_short((int)p, DCS_NOP);
+        rc = dsi_dcs_write((int)p, DCS_NOP, NULL, 0);
         n += snprintf(buf + n, sizeof(buf) - (size_t)n,
                 "dsi%u: nop %s dma_base=0x%08x(wrote 0x%08x) dma_len=%u"
                 "(wrote 4) intr=0x%08x status0=0x%08x\n", p,
@@ -521,6 +638,16 @@ char* dsi_panel_dev_cmd(int from_pid, int argc, char** argv) {
     if (argc <= 0 || argv == NULL || argv[0] == NULL)
         return NULL;
 
+    if (strcmp(argv[0], "help") == 0)
+        return strdup(
+            "commands:\n"
+            "  sleep             DCS display-off + sleep-in (panel low power)\n"
+            "  wake              DCS sleep-out + display-on (re-applies brightness)\n"
+            "  brightness [N]    query, or set AMOLED level 0-255\n"
+            "  panel             panel/dsi/brightness status line\n"
+            "  probe             read-only DSI register-layout gate report\n"
+            "  nop / nop0 / nop1 DCS NOP to both / pipe0 / pipe1 (DMA path test)\n"
+            "  help              this list\n");
     if (strcmp(argv[0], "sleep") == 0)
         return strdup(panel_sleep() == 0 ? "sleeping\n" : "sleep failed\n");
     if (strcmp(argv[0], "wake") == 0)
@@ -533,11 +660,37 @@ char* dsi_panel_dev_cmd(int from_pid, int argc, char** argv) {
         return panel_nop_mask(0x1U);
     if (strcmp(argv[0], "nop1") == 0)
         return panel_nop_mask(0x2U);
-    if (strcmp(argv[0], "panel") == 0) {
+    if (strcmp(argv[0], "brightness") == 0) {
         char buf[96];
-        snprintf(buf, sizeof(buf), "panel=%s dsi=%s\n",
+        int level;
+
+        if (argc < 2) {
+            if (_brightness < 0)
+                return strdup("brightness=unset\n");
+            snprintf(buf, sizeof(buf), "brightness=%d\n", _brightness);
+            return strdup(buf);
+        }
+        level = atoi(argv[1]);
+        if (level < 0 || level > 255)
+            return strdup("brightness: level must be 0-255\n");
+        if (_panel_sleeping)
+            return strdup("brightness: panel sleeping\n");
+        if (panel_set_brightness(level) != 0)
+            return strdup("brightness failed\n");
+        snprintf(buf, sizeof(buf), "brightness=%d\n", level);
+        return strdup(buf);
+    }
+    if (strcmp(argv[0], "panel") == 0) {
+        char buf[128];
+        char bl[16];
+        if (_brightness < 0)
+            snprintf(bl, sizeof(bl), "unset");
+        else
+            snprintf(bl, sizeof(bl), "%d", _brightness);
+        snprintf(buf, sizeof(buf), "panel=%s dsi=%s brightness=%s\n",
                 _panel_sleeping ? "sleeping" : "on",
-                _dsi_failed ? "unavailable" : (_dsi_ready ? "mapped" : "idle"));
+                _dsi_failed ? "unavailable" : (_dsi_ready ? "mapped" : "idle"),
+                bl);
         return strdup(buf);
     }
     return NULL;
