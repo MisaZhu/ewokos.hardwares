@@ -27,20 +27,27 @@ device if RVV is unavailable.
 
 ## Build the board image
 
-Run from the EwokOS checkout containing the accompanying RV64 context support
-and this hardware revision. Use Python 3, a host C compiler, an RV64 bare-metal
+Run from the EwokOS checkout. Use Python 3.8+, a host C compiler, an RV64 bare-metal
 compiler with RVV 1.0 intrinsics (the `__riscv_` names), its C++17 frontend,
 binutils and mke2fs. TORQ-Tile builds freestanding without the C++ runtime.
 
+Set `TORQ_AUTO_FETCH=1` to let CMake 3.18+ and Git fetch
+[TORQ-Tile v1.0.0](https://github.com/XUANTIE-RV/torq-tile/tree/e3fccdf5464c91ba0e2a59bc29b6b912247a81f2).
+Repeat the flag on subsequent builds to reuse the checkout under
+`system/build_riscv/a210/torq-tile-fetch/src` offline. The system's
+`clean` target removes that cache.
+
 ```sh
-git submodule update --init projects hardwares third_party/torq-tile
-make -C hardwares/zhihe/a210/system rootfs
+git submodule update --init projects hardwares
+make -C hardwares/zhihe/a210/system rootfs TORQ_AUTO_FETCH=1
 make -C hardwares/zhihe/a210/kernel ROOTFS="$PWD/system/build_riscv/a210/rootfs.ext2"
 ```
 
-The build uses the TORQ-Tile revision pinned at `third_party/torq-tile`.
-Set `TORQ_TILE_DIR` to use a different local source directory. The two
-user programs disable RISC-V relaxation to keep symbol access independent
+For an offline first build, set `TORQ_TILE_DIR=/absolute/path/to/torq-tile`.
+The build prefers this directory, then an existing `third_party/torq-tile`
+checkout, before trying CMake. With no local source and automatic fetching
+disabled (the default), `rootfs` builds the base system without the RVV tools.
+The RVV programs disable RISC-V relaxation to keep symbol access independent
 of the global pointer at program entry.
 
 The image is `hardwares/zhihe/a210/kernel/a210-ewokos.img`. It includes
@@ -50,11 +57,13 @@ serial login prompt enter `guest`, then run the following commands.
 
 ```sh
 /bin/a210-rvv-check
+/bin/a210-rvv-graph
 /bin/a210-rvv-bench --check
 ```
 
 The first command checks 259 TORQ-Tile vector adds, including the tail
-and rejection of a short buffer. The second checks both GEMV formats
+and rejection of a short buffer. The graph test checks dependencies,
+replay, parameter changes and stream capture. The benchmark checks both GEMV formats
 against GGUF dequantization and an independent double-precision dot
 product using independently reconstructed INT8 activations. It then
 checks sampled logits and the top token at three positions of a
@@ -63,6 +72,7 @@ reference. It also checks the RVV dispatch counts.
 
 ```text
 TORQ_VEC_ADD_OK vec_add count=259 launches=2
+TORQ_GRAPH_OK
 TORQ_QUANT_GEMV_OK formats=2 cases=4 rows=17
 TORQ_LLAMA_FIXTURE_OK positions=3 vocab=256
 ```
@@ -79,7 +89,7 @@ and check SHA-256 `6f85a640a97cf2bf5b8e764087b1e83da0fdb51d7c9fab7d0fece9385611d
 The SDK requires Python 3.8 or later for `model-rootfs`. From the EwokOS root:
 
 ```sh
-make -C hardwares/zhihe/a210/system rootfs model-rootfs \
+make -C hardwares/zhihe/a210/system rootfs model-rootfs TORQ_AUTO_FETCH=1 \
     TORQ_MODEL="/absolute/path/Llama-3.2-1B-Instruct-Q4_K_M.gguf"
 make -C hardwares/zhihe/a210/kernel ROOTFS="$PWD/system/build_riscv/a210/rootfs.ext2"
 ```
