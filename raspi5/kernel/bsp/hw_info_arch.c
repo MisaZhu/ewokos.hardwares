@@ -126,7 +126,7 @@ void sys_info_init_arch(void) {
     /*
      * Publish the SoC stepping to user space (sys_info.platform_data) so the
      * WiFi driver can pick the C or D0 pinctrl layout without probing:
-     * 1GB/4GB/8GB Pi 5 rev 1.0 boards are C, the rest of the BCM2712 family
+     * 4GB/8GB Pi 5 rev 1.0 boards are C, the rest of the BCM2712 family
      * is D0 (see bcm2712_stepping()).
      */
     {

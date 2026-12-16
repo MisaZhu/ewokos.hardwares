@@ -98,8 +98,9 @@ uint32_t bcm2712_board(void) {
  * combination of PCB revision (bits 0-3), board type (bits 4-11) and memory
  * size (bits 20-22) separates the steppings (Raspberry Pi revision-code
  * table + PCN "Raspberry Pi 5B Rev 4 PCB": model 1.1 / PCB rev >= 1 supports
- * D0; the 2GB and 16GB Pi 5, CM5, CM5 Lite and Pi 500 shipped on D0; the
- * 1GB/4GB/8GB Pi 5 rev 1.0 boards are C (C0/C1)).
+ * D0; the 1GB/2GB/16GB Pi 5, CM5, CM5 Lite and Pi 500 shipped on D0 (the
+ * 1GB model uses D0 per the official 2025-12 announcement); only the
+ * 4GB/8GB Pi 5 rev 1.0 boards are C (C0/C1)).
  */
 uint32_t bcm2712_stepping(void) {
     uint32_t revision = bcm2712_revision();
@@ -115,9 +116,9 @@ uint32_t bcm2712_stepping(void) {
     if(type == 0x18 || type == 0x1a || type == 0x19) /* CM5, CM5 Lite, Pi 500 */
         return BCM2712_STEP_D0;
     if(type == 0x17) {                                 /* Pi 5 */
-        if(mem == 3 || mem == 6)                       /* 2GB, 16GB */
+        if(mem == 2 || mem == 3 || mem == 6)           /* 1GB, 2GB, 16GB */
             return BCM2712_STEP_D0;
-        if(mem == 2 || mem == 4 || mem == 5)           /* 1GB, 4GB, 8GB */
+        if(mem == 4 || mem == 5)                       /* 4GB, 8GB */
             return BCM2712_STEP_C;
     }
     return BCM2712_STEP_UNKNOWN;
