@@ -15,7 +15,8 @@
     } \
 } while (0)
 
-enum { rows = 17, block_cols = 256, max_cols = 768, max_block_size = 210 };
+/* A full 16-block GEMV window followed by a one-block tail. */
+enum { rows = 17, block_cols = 256, max_cols = 17 * block_cols, max_block_size = 210 };
 
 struct gemv_case {
     uint32_t type;
@@ -73,7 +74,8 @@ static int check_gemm(CUmodule mod, const struct gemv_case *test, CUfunction gem
     const char *name = test->type == GGML_TYPE_Q4_K ? "q4k_gemm" : "q6k_gemm";
     CUfunction gemm;
     CUdeviceptr dx, dy;
-    float x[max_cols], reference[max_tokens][rows], result[max_tokens][rows];
+    static float x[max_cols];
+    float reference[max_tokens][rows], result[max_tokens][rows];
     CHECK_CALL(kuModuleGetFunction(&gemm, mod, name));
     CHECK_CALL(kuMemAlloc(&dx, max_tokens * stride));
     CHECK_CALL(kuMemAlloc(&dy, sizeof(result)));
@@ -153,8 +155,9 @@ static int check_readback(CUdeviceptr dw, const uint8_t *expected, size_t size)
 
 static int check_case(const struct gemv_case *test, CUmodule rvv_mod)
 {
-    uint8_t weights[rows * (max_cols / block_cols) * max_block_size];
-    float x[max_cols], decoded[max_cols], quant_input[max_cols], rvv[rows];
+    static uint8_t weights[rows * (max_cols / block_cols) * max_block_size];
+    static float x[max_cols], decoded[max_cols], quant_input[max_cols];
+    float rvv[rows];
     int k = test->cols;
     size_t block_size = ggml_type_size(test->type);
     size_t blocks_per_row = (size_t)k / block_cols;
@@ -278,6 +281,8 @@ static int check_case(const struct gemv_case *test, CUmodule rvv_mod)
     CHECK_CALL(kuMemcpyDtoH(decoded, dy, sizeof(rvv)));
     struct torq_pack_stats after = torq_pack_stats();
     if (memcmp(decoded, rvv, sizeof(rvv)) || after.matrices != before.matrices + 1 ||
+        after.streamed_tiles - before.streamed_tiles !=
+            (blocks_per_row > 1 ? after.reused_tiles - before.reused_tiles : 0) ||
         after.scale_bytes <= before.scale_bytes ||
         after.reused_tiles <= before.reused_tiles || after.online_tiles != before.online_tiles ||
         after.reused_tiles - before.reused_tiles != after.prepacked_tiles - before.prepacked_tiles) {

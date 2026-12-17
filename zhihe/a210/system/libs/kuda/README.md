@@ -28,8 +28,10 @@ For prefill, libllm launches `q4k_gemm` or `q6k_gemm` with contiguous
 `X[T,K]`, `W[N,K]` and `Y[T,N]`. TORQ processes up to eight tokens per
 panel, including short tails. Each token has its own INT8 scale and sums
 per 256 activation values. The panel shares the weight codes and expanded
-scales, including Q4_K minima. Single-token decode uses GEMV with the same
-FP32 accumulation order.
+scales, including Q4_K minima. Single-token GEMV quantizes up to 16 input blocks at a time, then
+walks contiguous packed weights within each row group. Each 256-column
+block keeps its original FP32 accumulation order. `--no-gemv-stream`
+restores the block-first traversal for comparison.
 
 The conversion scratch limit is 256 KiB. Suballocations, oversized groups
 and scratch allocation failures keep the per-tile RVV packing path.
@@ -97,20 +99,23 @@ TORQ_QUANT_GEMV_OK formats=2 cases=4 rows=17
 TORQ_LLAMA_FIXTURE_OK positions=3 vocab=256
 ```
 
-## Boot the article-model workload from RAM
+## Boot a GGUF from RAM
 
 Use the 4 GiB A210 EVB layout. The separate, read-only ext2 filesystem
 carries both the boot files and the GGUF. An Image booted without a ramdisk
 still uses the embedded filesystem and the original 128 MiB RAM limit.
 
-Download the [Llama-3.2-1B-Instruct Q4_K_M GGUF](https://huggingface.co/bartowski/Llama-3.2-1B-Instruct-GGUF/blob/main/Llama-3.2-1B-Instruct-Q4_K_M.gguf)
+Set `TORQ_MODEL` to a local Qwen3-0.6B Q4_K_M GGUF for the 256+1 test.
+Record its SHA-256 digest and use the same file for all runs.
+
+For the original chat workload, use the [Llama-3.2-1B-Instruct Q4_K_M GGUF](https://huggingface.co/bartowski/Llama-3.2-1B-Instruct-GGUF/blob/main/Llama-3.2-1B-Instruct-Q4_K_M.gguf)
 or the [ModelScope mirror](https://www.modelscope.cn/models/bartowski/Llama-3.2-1B-Instruct-GGUF/files),
 and check SHA-256 `6f85a640a97cf2bf5b8e764087b1e83da0fdb51d7c9fab7d0fece9385611df83`.
 The SDK requires Python 3.8 or later for `model-rootfs`. From the EwokOS root:
 
 ```sh
-make -C hardwares/zhihe/a210/system rootfs model-rootfs TORQ_AUTO_FETCH=1 \
-    TORQ_MODEL="/absolute/path/Llama-3.2-1B-Instruct-Q4_K_M.gguf"
+export TORQ_MODEL="/absolute/path/Qwen3-0.6B-Q4_K_M.gguf"
+make -C hardwares/zhihe/a210/system rootfs model-rootfs TORQ_AUTO_FETCH=1
 make -C hardwares/zhihe/a210/kernel ROOTFS="$PWD/system/build_riscv/a210/rootfs.ext2"
 ```
 
@@ -139,6 +144,36 @@ reserved-memory ranges in the DTB. It keeps the firmware, DTB and ramdisk
 out of the allocator. Look for `a210: model bootfs` followed by the
 `guest` login.
 
+## Measure Qwen3-0.6B Q4_K_M with 256 prompt tokens and one decode step
+
+The `256+1` mode calls `llm_generate_ids` with IDs 0 through 255 in order.
+This avoids the chat template and tokenizer. The first sampled ID comes
+from prefill. Generating a second ID times one actual decode step.
+Expect `TORQ_CASE workload=pp256-tg1 arch=qwen3`, zero cached prompt
+tokens and `prompt=256 gen=2 decode_steps=1`. Use `decode_ms` for that
+single step. Repeat each configuration before comparing medians.
+
+```sh
+/bin/a210-rvv-bench /models/model.gguf torq-tile 256+1 --no-gemm --no-scale-cache --no-gemv-stream
+/bin/a210-rvv-bench /models/model.gguf torq-tile 256+1 --no-scale-cache --no-gemv-stream
+/bin/a210-rvv-bench /models/model.gguf torq-tile 256+1 --no-gemv-stream
+/bin/a210-rvv-bench /models/model.gguf torq-tile 256+1
+```
+
+Each run enables one more optimization, starting with prepacked GEMV,
+then batched GEMM, cross-call scale reuse and finally contiguous GEMV
+reads. Verify identical `TORQ_IDS` and check `TORQ_GEMM` for batched
+launches and cache hits. `TORQ_GEMV streamed_tiles` counts weight tiles
+visited by the single-token traversal, including the last prompt token.
+The Llama matrix counts below apply only to that model.
+
+For a small functional test, the host utility can generate a two-layer
+Qwen3 fixture after the RVV build. Use it as the input to `model-rootfs`.
+
+```sh
+system/build_riscv/a210/toqr-obj/gen-fixture --qwen3 ./tiny-qwen3.gguf
+```
+
 ## Measure Llama-3.2-1B on A210
 
 Begin with two generated tokens to check model load, prefill and decode.
@@ -147,17 +182,18 @@ a 512-token context and the article's English sky prompt.
 
 ```sh
 /bin/a210-rvv-bench /models/model.gguf torq-tile 2
-/bin/a210-rvv-bench /models/model.gguf torq-tile 96 --no-gemm --no-scale-cache
-/bin/a210-rvv-bench /models/model.gguf torq-tile 96 --no-scale-cache
+/bin/a210-rvv-bench /models/model.gguf torq-tile 96 --no-gemm --no-scale-cache --no-gemv-stream
+/bin/a210-rvv-bench /models/model.gguf torq-tile 96 --no-scale-cache --no-gemv-stream
+/bin/a210-rvv-bench /models/model.gguf torq-tile 96 --no-gemv-stream
 /bin/a210-rvv-bench /models/model.gguf torq-tile 96
 ```
 
-The three 96-token runs keep weight prepacking enabled. The first uses
+The four 96-token runs keep weight prepacking enabled. The first uses
 one GEMV per token, the second shares scales within each GEMM panel,
-and the third also reuses cached scales across calls. For a separate
+the third caches scales across calls, and the fourth streams GEMV weights. For a separate
 packing test, `--no-prepack` disables weight prepacking and the persistent
 scale cache. Compare `TORQ_IDS` for exact agreement before comparing speed.
-Save `TORQ_PACK`, `TORQ_GEMM` and `TORQ_BENCH` from each run.
+Save `TORQ_PACK`, `TORQ_GEMM`, `TORQ_GEMV` and `TORQ_BENCH` from each run.
 
 | `TORQ_PACK` field | Meaning |
 | --- | --- |

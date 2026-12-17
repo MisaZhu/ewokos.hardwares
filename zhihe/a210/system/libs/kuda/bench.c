@@ -39,13 +39,13 @@ static unsigned long total_calls(struct dispatch_counts calls)
 }
 
 struct options {
-    int prepack, gemm, cache;
+    int prepack, gemm, cache, stream;
 };
 
 static llm_engine *bench_load(const char *path, int context, struct options opts, double *load_ms)
 {
     /* Reset counters here so standalone GEMV checks do not affect the model. */
-    torq_configure(opts.prepack, opts.cache);
+    torq_configure(opts.prepack, opts.cache, opts.stream);
     if (setenv("LLM_PB", "8", 1) || setenv("LLM_MX", opts.gemm ? "1" : "0", 1))
         return NULL;
     struct timespec start, end;
@@ -69,6 +69,7 @@ static struct torq_pack_stats report_pack(struct options opts, double load_ms,
            "scale_bytes=%lu scale_hits=%lu scale_expansions=%lu\n",
            opts.gemm, opts.cache, calls.count[TORQ_Q4_GEMM], calls.count[TORQ_Q6_GEMM],
            s.batch_reuses, s.scale_bytes, s.scale_hits, s.scale_expansions);
+    printf("TORQ_GEMV stream=%d streamed_tiles=%lu\n", opts.stream, s.streamed_tiles);
     return s;
 }
 
@@ -161,15 +162,17 @@ static int check_fixture(struct options opts)
 
 int main(int argc, char **argv)
 {
-    struct options opts = {1, 1, 1};
+    struct options opts = {1, 1, 1, 1};
     while (argc > 1) {
         const char *arg = argv[argc - 1];
         if (!strcmp(arg, "--no-prepack"))
-            opts.prepack = opts.cache = 0;
+            opts.prepack = opts.cache = opts.stream = 0;
         else if (!strcmp(arg, "--no-gemm"))
             opts.gemm = 0;
         else if (!strcmp(arg, "--no-scale-cache"))
             opts.cache = 0;
+        else if (!strcmp(arg, "--no-gemv-stream"))
+            opts.stream = 0;
         else
             break;
         --argc;
@@ -177,18 +180,21 @@ int main(int argc, char **argv)
     if (argc == 2 && !strcmp(argv[1], "--check"))
         return toqr_check_quant_gemv() || check_fixture(opts);
     if ((argc != 3 && argc != 4) || (strcmp(argv[2], "torq-tile") && strcmp(argv[2], "rvv"))) {
-        puts("usage: a210-rvv-bench model.gguf torq-tile [2-96 tokens] [options]");
+        puts("usage: a210-rvv-bench model.gguf torq-tile [2-96 tokens | 256+1] [options]");
         puts("       a210-rvv-bench --check [options]");
-        puts("options: --no-gemm --no-scale-cache --no-prepack");
+        puts("options: --no-gemm --no-scale-cache --no-gemv-stream --no-prepack");
         return 1;
     }
-    enum { max_tokens = 96 };
-    int tokens = max_tokens;
-    if (argc == 4) {
+    enum { max_tokens = 96, prompt_len = 256 };
+    const int fixed = argc == 4 && !strcmp(argv[3], "256+1");
+    /* The first sampled ID comes from prefill. Request two IDs so libllm
+     * performs exactly one timed decode forward pass. */
+    int tokens = fixed ? 2 : max_tokens;
+    if (argc == 4 && !fixed) {
         char *end;
         long count = strtol(argv[3], &end, 10);
         if (*end != '\0' || count < 2 || count > max_tokens) {
-            puts("TORQ: token count must be between 2 and 96");
+            puts("TORQ: use 2 to 96 output tokens or 256+1");
             return 1;
         }
         tokens = (int)count;
@@ -205,10 +211,29 @@ int main(int argc, char **argv)
                          .n_out_ids = &nids, .out_ids_cap = max_tokens};
     llm_stats stats = {0};
     struct dispatch_counts start = dispatch_counts();
-    int rc = llm_chat(engine, &turn, 1, &params, NULL, NULL, &stats);
+    int rc;
+    if (fixed) {
+        const llm_cfg *cfg = llm_config(engine);
+        printf("TORQ_CASE workload=pp256-tg1 arch=%s layers=%d embd=%d vocab=%d\n",
+               llm_arch(engine), cfg->n_layers, cfg->n_embd, cfg->n_vocab);
+        if (cfg->n_vocab < prompt_len || llm_ctx(engine) < prompt_len + tokens) {
+            puts("TORQ: 256+1 requires at least 256 vocabulary entries and 258 context slots");
+            llm_free(engine);
+            return 1;
+        }
+        int prompt[prompt_len];
+        for (int i = 0; i < prompt_len; ++i)
+            prompt[i] = i;
+        rc = llm_generate_ids(engine, prompt, prompt_len, &params, &stats);
+    } else {
+        rc = llm_chat(engine, &turn, 1, &params, NULL, NULL, &stats);
+    }
     struct dispatch_counts calls = dispatch_delta(start);
     report_pack(opts, load_ms, calls);
     if (rc || nids != tokens || stats.gen_tokens != tokens || !stats.decode_steps ||
+        (fixed && (stats.prompt_tokens != prompt_len || stats.prompt_cached ||
+                   stats.decode_steps != 1 || (opts.gemm &&
+                   !calls.count[TORQ_Q4_GEMM] && !calls.count[TORQ_Q6_GEMM]))) ||
         stats.prefill_ms <= 0 || stats.decode_ms <= 0 || !calls.count[TOQR_ADD]) {
         printf("TORQ bench incomplete rc=%d tokens=%d tile_launches=%lu q4k=%lu q6k=%lu\n",
                rc, nids, total_calls(calls), calls.count[TOQR_Q4_GEMV], calls.count[TOQR_Q6_GEMV]);

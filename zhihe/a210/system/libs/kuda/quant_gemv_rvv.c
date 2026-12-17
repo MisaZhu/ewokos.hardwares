@@ -16,6 +16,7 @@
 enum {
     TILE_ROWS = 32,
     TOKEN_BATCH = 8,
+    GEMV_BLOCKS = 16,
     SCALE_LIMIT = 64 * 1024 * 1024,
     FREE_RESERVE = 32 * 1024 * 1024,
     Q4_GROUP = 32,
@@ -144,14 +145,15 @@ static void pack_q6(const uint8_t *src, size_t stride, size_t nr, uint8_t *packe
     }
 }
 
-static int prepack_enabled = 1, cache_enabled = 1;
+static int prepack_enabled = 1, cache_enabled = 1, stream_enabled = 1;
 static size_t live_scale_bytes;
 static struct torq_pack_stats stats;
 
-void torq_configure(int prepack, int cache_scales)
+void torq_configure(int prepack, int cache_scales, int stream_gemv)
 {
     prepack_enabled = prepack;
     cache_enabled = cache_scales;
+    stream_enabled = stream_gemv;
     stats = (struct torq_pack_stats){0};
 }
 
@@ -353,9 +355,11 @@ void torq_rvv_quant_gemm(const void *weights, const float *x, float *y,
     const float *cache = layout->scales;
     if (cache)
         cache += (offset / block_bytes) * Q6_GROUPS;
-    int8_t a[TOKEN_BATCH * TOQR_K_BLOCK], packed_a[TOKEN_BATCH * TOQR_K_BLOCK];
-    float sa[TOKEN_BATCH], sb[TILE_ROWS * Q6_GROUPS];
-    int16_t sums[TOKEN_BATCH * Q6_GROUPS];
+    /* One K-block per token for GEMM, or a window of K-blocks for GEMV. */
+    enum { slots = GEMV_BLOCKS > TOKEN_BATCH ? GEMV_BLOCKS : TOKEN_BATCH };
+    int8_t a[slots * TOQR_K_BLOCK], packed_a[TOKEN_BATCH * TOQR_K_BLOCK];
+    float sa[slots], sb[TILE_ROWS * Q6_GROUPS];
+    int16_t sums[slots * Q6_GROUPS];
     uint8_t packed_b[TILE_ROWS * Q6_GROUPS * Q6_GROUP_BYTES];
 
     for (size_t t = 0; t < (size_t)tokens; t += TOKEN_BATCH) {
@@ -363,61 +367,72 @@ void torq_rvv_quant_gemm(const void *weights, const float *x, float *y,
         if (m > TOKEN_BATCH)
             m = TOKEN_BATCH;
         count_tiles(tiles, m, layout);
-        for (size_t b = 0; b < blocks; ++b) {
-            for (size_t i = 0; i < m; ++i)
-                quantize_activation(x + (t + i) * cols + b * TOQR_K_BLOCK,
-                                    a + i * TOQR_K_BLOCK, sums + i * Q6_GROUPS, sa + i);
+        /* Packed weights are contiguous along K within a row group.
+         * For one token, quantize several blocks first and consume each
+         * group in order. Keep each 256-column FP32 epilogue unchanged. */
+        const int stream = stream_enabled && layout->rows && m == 1 && blocks > 1;
+        const size_t step = stream ? GEMV_BLOCKS : 1;
+        if (stream)
+            stats.streamed_tiles += tiles;
+        for (size_t first = 0; first < blocks; first += step) {
+            size_t width = blocks - first < step ? blocks - first : step;
+            for (size_t i = 0; i < m * width; ++i) {
+                size_t pos = t * cols + first * TOQR_K_BLOCK + i * (m == 1 ? TOQR_K_BLOCK : cols);
+                quantize_activation(x + pos, a + i * TOQR_K_BLOCK, sums + i * Q6_GROUPS, sa + i);
+            }
 
-            /* Both TORQ-Tile kernels use the same qsi8d256p A layout.
-             * A single row is already in packed order. */
-            const int8_t *activation = a;
-            if (m > 1) {
+            /* Both TORQ-Tile kernels use the same qsi8d256p A layout. */
+            if (m > 1)
                 tqt_run_a_pack_gemm_1xnbias_clamp_f32_qsi8d256p_qau4c32p_4x1vl_rvv(
                     m, TOQR_K_BLOCK, TOQR_K_BLOCK, TOQR_K_BLOCK, 0, a, packed_a);
-                activation = packed_a;
-            }
             for (size_t r = 0; r < (size_t)rows; r += lanes) {
                 const size_t left = (size_t)rows - r;
                 const size_t nr = left < lanes ? left : lanes;
                 const uint8_t *group = (const uint8_t *)weights + r * stride;
-                const uint8_t *codes;
-                const float *scale = sb;
-                if (layout->rows) {
-                    codes = group + b * nr * block_bytes;
-                    if (cache)
-                        scale = cache + (r * blocks + b * nr) * Q6_GROUPS;
-                    else if (q4)
-                        scales_q4(codes + nr * 128, 16, nr, sb, sb + nr * Q4_GROUPS);
-                    else
-                        scales_q6(codes + nr * 192, 18, nr, sb);
-                } else {
-                    const uint8_t *src = group + b * block_bytes;
-                    if (q4) {
-                        scales_q4(src, stride, nr, sb, sb + nr * Q4_GROUPS);
-                        pack_q4(src, stride, nr, packed_b);
+                for (size_t j = 0; j < width; ++j) {
+                    const size_t b = first + j;
+                    const int8_t *activation = m > 1 ? packed_a : a + j * TOQR_K_BLOCK;
+                    const uint8_t *codes;
+                    const float *scale = sb;
+                    if (layout->rows) {
+                        codes = group + b * nr * block_bytes;
+                        if (cache)
+                            scale = cache + (r * blocks + b * nr) * Q6_GROUPS;
+                        else if (q4)
+                            scales_q4(codes + nr * 128, 16, nr, sb, sb + nr * Q4_GROUPS);
+                        else
+                            scales_q6(codes + nr * 192, 18, nr, sb);
                     } else {
-                        scales_q6(src + 192, stride, nr, sb);
-                        pack_q6(src, stride, nr, packed_b);
+                        const uint8_t *src = group + b * block_bytes;
+                        if (q4) {
+                            scales_q4(src, stride, nr, sb, sb + nr * Q4_GROUPS);
+                            pack_q4(src, stride, nr, packed_b);
+                        } else {
+                            scales_q6(src + 192, stride, nr, sb);
+                            pack_q6(src, stride, nr, packed_b);
+                        }
+                        codes = packed_b;
                     }
-                    codes = packed_b;
-                }
-                float *out = y + t * rows + r;
-                if (q4) {
-                    const struct tqt_qsi8d256_qau4c32_params params = {
-                        .scale_a = sa, .ldsa = 1, .bsums_a = sums, .ldbsuma = Q6_GROUPS,
-                        .scale_b = scale, .real_zero_b = scale + nr * Q4_GROUPS, .ldsb = Q4_GROUPS,
-                    };
-                    tqt_run_gemm_1xnbias_clamp_f32_qsi8d256p_qau4c32p_4x1vl_rvv(
-                        m, nr, TOQR_K_BLOCK, activation, TOQR_K_BLOCK, 0, codes, TOQR_K_BLOCK, 0,
-                        b ? out : NULL, rows, out, rows, NULL, -inf, inf, &params);
-                } else {
-                    const struct tqt_qsi8d256_qsi6c16_params params = {
-                        .scale_a = sa, .ldsa = 1, .bsums_a = sums, .ldbsuma = Q6_GROUPS,
-                        .scale_b = scale, .ldsb = Q6_GROUPS,
-                    };
-                    tqt_run_gemm_1xnbias_clamp_f32_qsi8d256p_qsi6c16p_4x1vl_rvv(
-                        m, nr, TOQR_K_BLOCK, activation, TOQR_K_BLOCK, 0, codes, TOQR_K_BLOCK, 0,
-                        b ? out : NULL, rows, out, rows, NULL, -inf, inf, &params);
+                    float *out = y + t * rows + r;
+                    if (q4) {
+                        const struct tqt_qsi8d256_qau4c32_params params = {
+                            .scale_a = sa + j, .ldsa = 1,
+                            .bsums_a = sums + j * Q6_GROUPS, .ldbsuma = Q6_GROUPS,
+                            .scale_b = scale, .real_zero_b = scale + nr * Q4_GROUPS, .ldsb = Q4_GROUPS,
+                        };
+                        tqt_run_gemm_1xnbias_clamp_f32_qsi8d256p_qau4c32p_4x1vl_rvv(
+                            m, nr, TOQR_K_BLOCK, activation, TOQR_K_BLOCK, 0, codes, TOQR_K_BLOCK, 0,
+                            b ? out : NULL, rows, out, rows, NULL, -inf, inf, &params);
+                    } else {
+                        const struct tqt_qsi8d256_qsi6c16_params params = {
+                            .scale_a = sa + j, .ldsa = 1,
+                            .bsums_a = sums + j * Q6_GROUPS, .ldbsuma = Q6_GROUPS,
+                            .scale_b = scale, .ldsb = Q6_GROUPS,
+                        };
+                        tqt_run_gemm_1xnbias_clamp_f32_qsi8d256p_qsi6c16p_4x1vl_rvv(
+                            m, nr, TOQR_K_BLOCK, activation, TOQR_K_BLOCK, 0, codes, TOQR_K_BLOCK, 0,
+                            b ? out : NULL, rows, out, rows, NULL, -inf, inf, &params);
+                    }
                 }
             }
         }

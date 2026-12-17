@@ -32,9 +32,10 @@ struct torq_pack_stats {
     unsigned long matrices, prepacked_tiles, reused_tiles, online_tiles;
     unsigned long scratch_bytes, prepack_us;
     unsigned long scale_bytes, scale_hits, scale_expansions, batch_reuses;
+    unsigned long streamed_tiles;
 };
 
-void torq_configure(int prepack, int cache_scales);
+void torq_configure(int prepack, int cache_scales, int stream_gemv);
 struct torq_pack_stats torq_pack_stats(void);
 void torq_prepack(void *data, struct torq_layout *layout, size_t rows,
                   size_t stride, size_t block_bytes, size_t available);
