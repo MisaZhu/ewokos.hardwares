@@ -236,6 +236,19 @@ int v3d_g2d_run_csd(const v3d_g2d_csd_job_t *job, unsigned flags);
 void v3d_g2d_set_csd_wgs_per_sg(uint32_t n);
 uint32_t v3d_g2d_csd_wgs_per_sg(void);
 
+/* CL compute supergroup issuance window (`devcmd /dev/g2d csdsgid <0|1>`):
+ * 1 (default) programs CFG3 MAX_SG_ID = num_supergroups-1 for CL jobs whose
+ * supergroup count fits the 6-bit field (<= 64), letting the CSD front end
+ * issue all of a dispatch's supergroups concurrently across cores instead of
+ * one at a time (the shipped MAX_SG_ID=0).  Measured on Pi 5: q4k_gemv ~1.46x
+ * (1.02 -> 1.48 GB/s), vec_add reaches the ~11.5 GB/s bus ceiling (was 9.4);
+ * correctness unchanged (kuda_vec_add all PASS, llm selftest 504/0, timeout
+ * 0).  0 restores the serialized issuance for A/B / field fallback.  Larger
+ * dispatches (> 64 supergroups) keep MAX_SG_ID=0 regardless.  The 3D/GLES
+ * compute routes are unaffected. */
+void v3d_g2d_set_csd_max_sg_id(uint32_t on);
+uint32_t v3d_g2d_csd_max_sg_id(void);
+
 /* Op bracket for banded / tiled operations: holds the dispatch lock
  * across every v3d_g2d_run of one op so another worker's op cannot
  * interleave between its bands (the lock is owner-recursive; the runs
