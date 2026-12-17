@@ -864,10 +864,13 @@ static int run_gemv_cols(CUmodule mod, int kind, int cols, const char *name)
 
 static int run_gemv2(CUmodule mod)
 {
-	if (run_gemv_cols(mod, 0, 2, "q4k_gemv2") ||
+	CUfunction fn;
+	if (kuModuleGetFunction(&fn, mod, "q4k_gemv2") == KUDA_SUCCESS &&
+	    run_gemv_cols(mod, 0, 2, "q4k_gemv2"))
+		return 1;
+	if (kuModuleGetFunction(&fn, mod, "q6k_gemv2") == KUDA_SUCCESS &&
 	    run_gemv_cols(mod, 1, 2, "q6k_gemv2"))
 		return 1;
-	CUfunction fn;
 	if (kuModuleGetFunction(&fn, mod, "q4k_gemvc3") == KUDA_SUCCESS &&
 	    run_gemv_cols(mod, 0, 3, "q4k_gemvc3"))
 		return 1;
