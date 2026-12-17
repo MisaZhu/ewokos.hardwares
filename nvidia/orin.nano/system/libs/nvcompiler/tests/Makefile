@@ -10,15 +10,23 @@
 CC ?= cc
 CFLAGS = -std=c99 -Wall -Wextra -Werror -I..
 
-TESTS = test_sass_golden test_asm
+TESTS = test_sass_golden test_asm test_i2fp test_lea
 
 .PHONY: all roundtrip clean
 all: $(TESTS)
 	@./test_sass_golden
 	@./test_asm
+	@./test_i2fp
+	@./test_lea
 
 test_sass_golden: test_sass_golden.c ../nv_sass.c ../nv_sass.h
 	$(CC) $(CFLAGS) test_sass_golden.c ../nv_sass.c -o $@
+
+test_i2fp: test_i2fp.c ../nv_sass.c ../nv_sass.h
+	$(CC) $(CFLAGS) test_i2fp.c ../nv_sass.c -o $@
+
+test_lea: test_lea.c ../nv_sass.c ../nv_sass.h
+	$(CC) $(CFLAGS) test_lea.c ../nv_sass.c -o $@
 
 test_asm: test_asm.c ../nv_sass.c ../nv_sass.h host/nv_emu.c host/nv_emu.h host/nv_ref_math.h
 	$(CC) $(CFLAGS) -ffp-contract=off test_asm.c ../nv_sass.c host/nv_emu.c -lm -o $@

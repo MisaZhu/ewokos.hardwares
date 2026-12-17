@@ -281,6 +281,17 @@ static void e_mov(nv_ctx* c, int dst, nv_src s) {
 
 /* GPRs a def occupies: an fp64 scalar is a pair, not one component */
 static unsigned nreg_of(const nir_def* d) {
+    nir_instr* instr = nir_def_instr(d);
+    if (d->bit_size == 32 && d->num_components == 3 &&
+        instr->type == nir_instr_type_intrinsic) {
+        nir_intrinsic_instr* intr = nir_instr_as_intrinsic(instr);
+        if (intr->intrinsic == nir_intrinsic_load_local_invocation_id ||
+            intr->intrinsic == nir_intrinsic_load_workgroup_id) {
+            unsigned mask = nir_def_components_read(d);
+            if (mask)
+                return 32u - (unsigned)__builtin_clz(mask);
+        }
+    }
     return d->bit_size == 64 ? 2u : d->num_components;
 }
 
@@ -597,6 +608,83 @@ static void emit_mufu(nv_ctx* c, int dr, nv_src s, uint8_t op) {
     emit(c, w);
 }
 
+static nir_alu_instr* imad_multiply(nir_alu_instr* add, unsigned* operand) {
+    if (add->op != nir_op_iadd || add->def.num_components != 1 ||
+        add->def.bit_size != 32)
+        return NULL;
+    for (unsigned i = 0; i < 2; i++) {
+        nir_instr* instr = nir_def_instr(add->src[i].src.ssa);
+        if (instr->type != nir_instr_type_alu)
+            continue;
+        nir_alu_instr* mul = nir_instr_as_alu(instr);
+        if (mul->op != nir_op_imul || mul->def.num_components != 1 ||
+            mul->def.bit_size != 32 || !list_is_singular(&mul->def.uses))
+            continue;
+        nir_src* use = list_first_entry(&mul->def.uses, nir_src, use_link);
+        if (nir_src_is_if(use) || nir_src_use_instr(use) != &add->instr)
+            continue;
+        uint32_t value;
+        if (def_const(add->src[1 - i].src.ssa, add->src[1 - i].swizzle[0], &value) &&
+            (def_const(mul->src[0].src.ssa, mul->src[0].swizzle[0], &value) ||
+             def_const(mul->src[1].src.ssa, mul->src[1].swizzle[0], &value)))
+            continue;
+        *operand = i;
+        return mul;
+    }
+    return NULL;
+}
+
+static nir_alu_instr* half_extract(nir_def* d, unsigned* operand, int* high) {
+    if (d->num_components != 1 || d->bit_size != 32 ||
+        !list_is_singular(&d->uses))
+        return NULL;
+    nir_src* use = list_first_entry(&d->uses, nir_src, use_link);
+    if (nir_src_is_if(use))
+        return NULL;
+    nir_instr* consumer = nir_src_use_instr(use);
+    if (consumer->type != nir_instr_type_intrinsic ||
+        nir_instr_as_intrinsic(consumer)->intrinsic != nir_intrinsic_h2f)
+        return NULL;
+    nir_instr* instr = nir_def_instr(d);
+    if (instr->type != nir_instr_type_alu)
+        return NULL;
+    nir_alu_instr* alu = nir_instr_as_alu(instr);
+    uint32_t k;
+    if (alu->op == nir_op_iand) {
+        for (unsigned i = 0; i < 2; i++) {
+            if (def_const(alu->src[i].src.ssa, alu->src[i].swizzle[0], &k) &&
+                k == 0xffffu && alu->src[1 - i].src.ssa->bit_size == 32) {
+                *operand = 1 - i;
+                *high = 0;
+                return alu;
+            }
+        }
+    }
+    if ((alu->op == nir_op_ushr || alu->op == nir_op_ishr) &&
+        def_const(alu->src[1].src.ssa, alu->src[1].swizzle[0], &k) && k == 16 &&
+        alu->src[0].src.ssa->bit_size == 32) {
+        *operand = 0;
+        *high = 1;
+        return alu;
+    }
+    return NULL;
+}
+
+static bool independent_imma_pair(nir_intrinsic_instr* first,
+                                  nir_intrinsic_instr* second) {
+    if (first->intrinsic != nir_intrinsic_imma ||
+        second->intrinsic != nir_intrinsic_imma ||
+        !zero_through_casts(first->src[6].ssa, 0) ||
+        !zero_through_casts(second->src[6].ssa, 0) ||
+        first->src[4].ssa != second->src[4].ssa ||
+        first->src[5].ssa != second->src[5].ssa)
+        return false;
+    for (unsigned i = 0; i < 7; i++)
+        if (second->src[i].ssa == &first->def)
+            return false;
+    return true;
+}
+
 static void emit_alu(nv_ctx* c, nir_alu_instr* alu) {
     nir_def* def = &alu->def;
     unsigned nin = nir_op_infos[alu->op].num_inputs;
@@ -637,6 +725,17 @@ static void emit_alu(nv_ctx* c, nir_alu_instr* alu) {
     if (def->num_components != 1) {
         fail(c, "vector ALU op %s survived scalarization",
              nir_op_infos[alu->op].name);
+        return;
+    }
+
+    unsigned operand = 0;
+    nir_alu_instr* mul = imad_multiply(alu, &operand);
+    if (mul && c->peel_dead[mul->def.index] == 2) {
+        opnd a = alu_opnd(c, mul, 0), b = alu_opnd(c, mul, 1);
+        opnd addend = alu_opnd(c, alu, 1 - operand);
+        commute(&a, &b);
+        nv_imad(w, d8, s_reg(c, a), s_any(b), s_any(addend), 0, ct);
+        emit(c, w);
         return;
     }
 
@@ -967,11 +1066,21 @@ static void emit_alu(nv_ctx* c, nir_alu_instr* alu) {
         nv_f2i(w, d8, s_any(A), 0, 32, 32, NV_RND_ZERO, 0, ct_mio());
         emit(c, w); return;
     case nir_op_i2f32:
-        nv_i2f(w, d8, s_any(A), 1, 32, 32, NV_RND_NEAREST, ct_mio());
-        emit(c, w); return;
-    case nir_op_u2f32:
-        nv_i2f(w, d8, s_any(A), 0, 32, 32, NV_RND_NEAREST, ct_mio());
-        emit(c, w); return;
+    case nir_op_u2f32: {
+        /* I2FP is the integer-pipe conversion nvcc emits here and carries no
+         * scoreboard; only its register form is implemented, so an immediate or
+         * cbuf source keeps the MIO I2F. */
+        nv_src src = s_any(A);
+        int is_signed = alu->op == nir_op_i2f32;
+        if (src.kind == NV_SRC_GPR || src.kind == NV_SRC_ZERO) {
+            nv_i2fp(w, d8, src, is_signed, ct_alu());
+            emit(c, w);
+            return;
+        }
+        nv_i2f(w, d8, src, is_signed, 32, 32, NV_RND_NEAREST, ct_mio());
+        emit(c, w);
+        return;
+    }
     /* int32 bools are canonical 0 / ~0, so b2f/b2i are a mask */
     case nir_op_b2f32:
         nv_lop3(w, d8, s_reg(c, A), nv_imm(0x3f800000u), nv_zero(), 0xc0,
@@ -1009,6 +1118,16 @@ static void emit_alu(nv_ctx* c, nir_alu_instr* alu) {
         commute(&A, &B);
         nv_imad(w, d8, s_reg(c, A), s_any(B), nv_zero(), 0, ct);
         break;
+    case nir_op_umul_high: {
+        /* IMAD.WIDE writes the 64-bit product into (t, t+1); the high half is
+         * the result.  A scratch pair keeps the def's own register free. */
+        int t = tmp_reg(c), t1 = tmp_reg(c);
+        nv_imad_wide(w, (uint8_t)t, s_reg(c, A), s_reg(c, B), nv_zero(), 0,
+                     ct_alu());
+        emit(c, w);
+        e_mov(c, dr, nv_gpr((uint8_t)t1));
+        return;
+    }
     case nir_op_imin: case nir_op_umin:
         commute(&A, &B);
         nv_imnmx(w, d8, s_reg(c, A), s_any(B), nv_pt(),
@@ -1227,9 +1346,9 @@ static int ssbo_addr_pair(nv_ctx* c, int block, opnd off) {
     return ssbo_addr_pair_at(c, block, off, 0);
 }
 
-static void emit_s2r3(nv_ctx* c, int dr, uint8_t sr) {
+static void emit_s2r_components(nv_ctx* c, int dr, uint8_t sr, unsigned count) {
     uint32_t w[4];
-    for (int i = 0; i < 3; i++) {
+    for (unsigned i = 0; i < count; i++) {
         /* S2R is variable-latency like a load: nvcc gives it a write barrier
          * and makes the consumer wait.  Without one the index arithmetic reads
          * the destination's previous occupant, so lanes compute a bogus global
@@ -1247,17 +1366,17 @@ static void emit_intrinsic(nv_ctx* c, nir_intrinsic_instr* intr) {
 
     switch (intr->intrinsic) {
     case nir_intrinsic_clock: {
-        /* S2R is variable-latency: same write-barrier discipline as emit_s2r3 */
+        /* S2R is variable-latency: same write-barrier discipline as emit_s2r_components */
         uint32_t w[4];
         nv_s2r(w, (uint8_t)dr, NV_SR_CLOCK_LO, ct_mem());
         emit(c, w);
         return;
     }
     case nir_intrinsic_load_local_invocation_id:
-        emit_s2r3(c, dr, NV_SR_TID_X);
+        emit_s2r_components(c, dr, NV_SR_TID_X, nreg_of(&intr->def));
         return;
     case nir_intrinsic_load_workgroup_id:
-        emit_s2r3(c, dr, NV_SR_CTAID_X);
+        emit_s2r_components(c, dr, NV_SR_CTAID_X, nreg_of(&intr->def));
         return;
     case nir_intrinsic_load_base_workgroup_id:
     case nir_intrinsic_load_base_global_invocation_id:
@@ -1309,12 +1428,10 @@ static void emit_intrinsic(nv_ctx* c, nir_intrinsic_instr* intr) {
             /* round-robin eviction: a FIFO that never evicts lets cold prologue
              * bases fill the cache so the hot loop falls back to scratch */
             int t = -1;
-            if (c->bp_n < c->bp_cap) t = c->bp_n++;
-            else {
-                for (int u = 0; u < 8; u++)
-                    if (!c->bp_def[u]) { t = u; break; }
-                if (t < 0) t = (int)(c->bp_rr++ % (unsigned)c->bp_cap);
-            }
+            for (int u = 0; u < c->bp_n; u++)
+                if (!c->bp_def[u]) { t = u; break; }
+            if (t < 0 && c->bp_n < c->bp_cap) t = c->bp_n++;
+            if (t < 0) t = (int)(c->bp_rr++ % (unsigned)c->bp_cap);
             unsigned r = ((unsigned)c->max_reg + 1) & ~1u;
             if (c->bp_reg[t]) r = (unsigned)c->bp_reg[t];
             /* the pair occupies r and r+1 only */
@@ -1592,10 +1709,14 @@ static void emit_intrinsic(nv_ctx* c, nir_intrinsic_instr* intr) {
         return;
     }
     case nir_intrinsic_h2f: {
-        /* half is carried as a 32-bit bit pattern, so the source must live in
-         * a GPR; the upper half is selected by shifting it down beforehand. */
-        nv_src s = s_reg(c, get_opnd(c, intr->src[0].ssa, 0));
-        nv_hadd2_f32(w, (uint8_t)dr, s.reg, 0, ct_alu());
+        unsigned operand = 0;
+        int high = 0;
+        nir_alu_instr* extract = half_extract(intr->src[0].ssa, &operand, &high);
+        bool fused = extract && c->peel_dead[extract->def.index] == 3;
+        opnd value = fused ? alu_opnd(c, extract, operand)
+                           : get_opnd(c, intr->src[0].ssa, 0);
+        nv_src s = s_reg(c, value);
+        nv_hadd2_f32(w, (uint8_t)dr, s.reg, fused ? high : 0, ct_alu());
         emit(c, w);
         return;
     }
@@ -1653,9 +1774,6 @@ static void emit_intrinsic(nv_ctx* c, nir_intrinsic_instr* intr) {
             nv_src cr = s_reg(c, get_opnd(c, intr->src[6].ssa, 0));
             for (int i = 0; i < 4; i++) e_mov(c, cw + i, cr);
         }
-        /* nvcc uses a SEPARATE D window (Rd != Ra) even when C is zero, with
-         * Rc = RZ.  The in-place form Rd==Ra measured D reading back as A
-         * unchanged on GA10B. */
         uint32_t w[4];
         nv_ctrl ic = ct_alu();
         /* nvcc's IMMA carries a wait mask (wt=0x04 on its B2 loads): it waits
@@ -1682,7 +1800,14 @@ static void emit_intrinsic(nv_ctx* c, nir_intrinsic_instr* intr) {
          * 4 bits (max 15).  Its result latency exceeds that, so pad with NOPs
          * before any consumer reads the D window. */
         {
-            int npad = 5;
+            nir_instr* next = nir_instr_next(&intr->instr);
+            nir_instr* prev = nir_instr_prev(&intr->instr);
+            bool second = prev && prev->type == nir_instr_type_intrinsic &&
+                          independent_imma_pair(nir_instr_as_intrinsic(prev), intr);
+            bool paired = !second && a_direct && b_direct && next &&
+                          next->type == nir_instr_type_intrinsic &&
+                          independent_imma_pair(intr, nir_instr_as_intrinsic(next));
+            int npad = paired ? 0 : 5;
             for (int i = 0; i < npad; i++) {
                 uint32_t nw[4];
                 nv_ctrl nc = ct_alu();
@@ -1932,6 +2057,33 @@ static void mark_peeled_dead(nv_ctx* c, nir_function_impl* impl) {
             }
             if (all)
                 c->peel_dead[off->index] = 1;
+        }
+    }
+    nir_foreach_block(blk, impl) {
+        nir_foreach_instr(instr, blk) {
+            if (instr->type != nir_instr_type_alu)
+                continue;
+            nir_alu_instr* add = nir_instr_as_alu(instr);
+            if (c->peel_dead[add->def.index])
+                continue;
+            unsigned operand;
+            nir_alu_instr* mul = imad_multiply(add, &operand);
+            if (mul)
+                c->peel_dead[mul->def.index] = 2;
+        }
+    }
+    nir_foreach_block(blk, impl) {
+        nir_foreach_instr(instr, blk) {
+            if (instr->type != nir_instr_type_intrinsic)
+                continue;
+            nir_intrinsic_instr* intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_h2f)
+                continue;
+            unsigned operand;
+            int high;
+            nir_alu_instr* extract = half_extract(intr->src[0].ssa, &operand, &high);
+            if (extract)
+                c->peel_dead[extract->def.index] = 3;
         }
     }
 }
@@ -2690,7 +2842,7 @@ static void touch(nv_ctx* c, nir_def* d, uint32_t pos) {
     if (!iv->ncomp) {
         nir_instr* di = nir_def_instr(d);
         /* an fp64 scalar occupies two consecutive even-aligned GPRs */
-        iv->ncomp = d->bit_size == 64 ? 2 : d->num_components;
+        iv->ncomp = nreg_of(d);
         if (d->bit_size == 64)
             iv->align = 2;
         iv->def = d->index;
@@ -2732,6 +2884,20 @@ struct use_state { nv_ctx* c; uint32_t pos; };
 static bool use_cb(nir_src* src, void* state) {
     struct use_state* u = (struct use_state*)state;
     nir_def* d = src->ssa;
+    if (u->c->peel_dead[d->index] == 2) {
+        /* The multiply's operands stay live until its fused consumer. */
+        nir_alu_instr* mul = nir_instr_as_alu(nir_def_instr(d));
+        touch(u->c, mul->src[0].src.ssa, u->pos);
+        touch(u->c, mul->src[1].src.ssa, u->pos);
+        return true;
+    }
+    if (u->c->peel_dead[d->index] == 3) {
+        unsigned operand;
+        int high;
+        nir_alu_instr* extract = half_extract(d, &operand, &high);
+        touch(u->c, extract->src[operand].src.ssa, u->pos);
+        return true;
+    }
     /* a folded modifier is read as its operand, at the user's position */
     if (u->c->fold[d->index])
         d = nir_instr_as_alu(nir_def_instr(d))->src[0].src.ssa;
@@ -3159,6 +3325,27 @@ static nir_op invert_cmp(nir_op op) {
     }
 }
 
+static bool expose_aligned_offset(nir_builder* b, nir_alu_instr* alu, void* data) {
+    (void)data;
+    if (alu->op != nir_op_iand || alu->def.num_components != 1 ||
+        alu->def.bit_size != 32)
+        return false;
+    uint32_t mask, offset;
+    int mi = src_const(alu, 1, &mask) ? 1 : src_const(alu, 0, &mask) ? 0 : -1;
+    if (mi < 0 || mask != 0xfffffffcu)
+        return false;
+    nir_alu_instr* add = src_alu(alu, 1 - mi, nir_op_iadd);
+    if (!add || add->def.num_components != 1 || add->def.bit_size != 32)
+        return false;
+    int ci = src_const(add, 1, &offset) ? 1 : src_const(add, 0, &offset) ? 0 : -1;
+    if (ci < 0 || (offset & 3u) || offset > 0xffffffu)
+        return false;
+    b->cursor = nir_before_instr(&alu->instr);
+    nir_def* base = nir_iand_imm(b, nir_ssa_for_alu_src(b, add, 1 - ci), mask);
+    nir_def_replace(&alu->def, nir_iadd_imm(b, base, offset));
+    return true;
+}
+
 static bool peephole_alu(nir_builder* b, nir_alu_instr* alu) {
     if (alu->def.num_components != 1 || alu->def.bit_size != 32 ||
         (alu->fp_math_ctrl & nir_fp_no_transform))
@@ -3206,26 +3393,6 @@ static bool peephole_alu(nir_builder* b, nir_alu_instr* alu) {
                                      : nir_ishl_imm(b, x, k2);
                     repl = nir_iadd_imm(b, m, (uint32_t)((uint64_t)c2 * scale));
                 }
-            }
-        }
-    }
-    /* (X + c) & ~3 == (X & ~3) + c when c is a multiple of 4.  The word-index
-     * round trip leaves the align mask OUTSIDE the constant addend, which
-     * hides it from peel_const_offset, so every element of a consecutive run
-     * built its own 64-bit address pair.  Pushing the mask inward exposes the
-     * addend and lets the whole run share one base pair plus LDG immediates. */
-    if (alu->op == nir_op_iand && src_const(alu, 1, &k) && k == 0xfffffffcu) {
-        nir_def* x = nir_ssa_for_alu_src(b, alu, 0);
-        nir_instr* xi = nir_def_instr(x);
-        if (xi && xi->type == nir_instr_type_alu) {
-            nir_alu_instr* ad = nir_instr_as_alu(xi);
-            uint32_t c;
-            if (ad->op == nir_op_iadd && ad->def.bit_size == 32 &&
-                ad->def.num_components == 1 && src_const(ad, 1, &c) &&
-                (c & 3u) == 0 && c <= 0xffffffu) {
-                nir_def* m = nir_iand_imm(b, nir_ssa_for_alu_src(b, ad, 0),
-                                          0xfffffffcu);
-                repl = nir_iadd_imm(b, m, c);
             }
         }
     }
@@ -3470,127 +3637,6 @@ static bool fold_byte_load(nir_builder* b, nir_alu_instr* alu) {
     return true;
 }
 
-/* Pack shared allocations whose access ranges are disjoint.  The three
- * gqa3_run<G> instantiations sit in mutually exclusive branches, but each got
- * its own promoted per-thread slice and together they pushed the kernel past
- * the 48KB cap, so the whole kernel was declined. */
-struct spk { unsigned loc, size, nu; long first, last; };
-static void pack_shared(nir_shader* nir) {
-    struct spk v[256];
-    unsigned nv = 0;
-    nir_foreach_variable_with_modes(sv, nir, nir_var_mem_shared) {
-        if (nv >= 256)
-            return;
-        unsigned sz = 0, al = 0;
-        glsl_get_natural_size_align_bytes(sv->type, &sz, &al);
-        v[nv].loc = (unsigned)sv->data.location;
-        v[nv].size = sz;
-        v[nv].nu = 0;
-        v[nv].first = 0;
-        v[nv].last = -1;
-        nv++;
-    }
-    if (!nv)
-        return;
-    long pos = 0;
-    nir_foreach_function_impl(impl, nir) {
-        nir_foreach_block(blk, impl) {
-            nir_foreach_instr(in, blk) {
-                pos++;
-                if (in->type != nir_instr_type_intrinsic)
-                    continue;
-                nir_intrinsic_instr* ii = nir_instr_as_intrinsic(in);
-                if (ii->intrinsic != nir_intrinsic_load_shared &&
-                    ii->intrinsic != nir_intrinsic_store_shared)
-                    continue;
-                unsigned b = nir_intrinsic_base(ii);
-                for (unsigned k = 0; k < nv; k++) {
-                    if (v[k].loc != b)
-                        continue;
-                    if (!v[k].nu)
-                        v[k].first = pos;
-                    v[k].nu++;
-                    v[k].last = pos;
-                    break;
-                }
-            }
-        }
-    }
-    /* vars with no accesses keep their place; order the rest by first use */
-    unsigned ord[256], no = 0;
-    for (unsigned k = 0; k < nv; k++)
-        if (v[k].nu)
-            ord[no++] = k;
-    for (unsigned a = 0; a < no; a++)
-        for (unsigned b = a + 1; b < no; b++)
-            if (v[ord[b]].first < v[ord[a]].first) {
-                unsigned t = ord[a]; ord[a] = ord[b]; ord[b] = t;
-            }
-    unsigned po[256], pi = 0;
-    unsigned top = 0;
-    for (unsigned a = 0; a < no; a++) {
-        unsigned k = ord[a];
-        unsigned cand = 0;
-        for (;;) {
-            bool ok = true;
-            for (unsigned q = 0; q < pi && ok; q++) {
-                unsigned j = po[q];
-                if (v[j].last < v[k].first || v[k].last < v[j].first)
-                    continue;           /* disjoint lifetimes: may overlap */
-                if (cand < v[j].loc + v[j].size && v[j].loc < cand + v[k].size)
-                    ok = false;
-            }
-            if (ok)
-                break;
-            cand += 16;
-            if (cand > 49152)
-                return;                 /* cannot pack safely, leave as is */
-        }
-        v[k].loc = cand;                /* provisional, applied below */
-        po[pi++] = k;
-        if (cand + v[k].size > top)
-            top = cand + v[k].size;
-    }
-    /* rewrite: old locations are needed to match accesses, so map first */
-    unsigned oldloc[256];
-    for (unsigned k = 0; k < nv; k++)
-        oldloc[k] = 0;
-    /* recover originals from the variables (v[].loc was overwritten) */
-    unsigned idx = 0;
-    nir_foreach_variable_with_modes(sv, nir, nir_var_mem_shared) {
-        if (idx >= nv)
-            break;
-        oldloc[idx++] = (unsigned)sv->data.location;
-    }
-    nir_foreach_function_impl(impl, nir) {
-        nir_foreach_block(blk, impl) {
-            nir_foreach_instr(in, blk) {
-                if (in->type != nir_instr_type_intrinsic)
-                    continue;
-                nir_intrinsic_instr* ii = nir_instr_as_intrinsic(in);
-                if (ii->intrinsic != nir_intrinsic_load_shared &&
-                    ii->intrinsic != nir_intrinsic_store_shared)
-                    continue;
-                unsigned b = nir_intrinsic_base(ii);
-                for (unsigned k = 0; k < nv; k++)
-                    if (oldloc[k] == b) {
-                        nir_intrinsic_set_base(ii, v[k].loc);
-                        break;
-                    }
-            }
-        }
-    }
-    idx = 0;
-    nir_foreach_variable_with_modes(sv, nir, nir_var_mem_shared) {
-        if (idx >= nv)
-            break;
-        sv->data.location = (int)v[idx].loc;
-        idx++;
-    }
-    if (top < nir->info.shared_size)
-        nir->info.shared_size = top;
-}
-
 /* Guaranteed trailing-zero bits of a byte offset relative to the SSBO base
  * (device allocations are page-aligned).  4 means 16-byte aligned. */
 static unsigned off_align_bits(nir_def* d, int depth) {
@@ -3735,6 +3781,112 @@ static bool merge_word_loads(nir_shader* nir) {
  * narrow LDS carries its own address arithmetic, so merging them removes both
  * the loads and the address work.  shared_vec_mt already emits .64/.128 once
  * the load is 2- or 4-component and the allocator honours iv->align. */
+static uint32_t shared_load_constant(nir_def* d, unsigned depth) {
+    if (depth > 12 || d->bit_size != 32 || d->num_components != 1)
+        return 0;
+    uint32_t k;
+    if (def_const(d, 0, &k))
+        return k;
+    nir_instr* instr = nir_def_instr(d);
+    if (instr->type != nir_instr_type_alu)
+        return 0;
+    nir_alu_instr* alu = nir_instr_as_alu(instr);
+    if (alu->op == nir_op_iadd) {
+        uint32_t a, c;
+        if (!src_const(alu, 0, &a))
+            a = shared_load_constant(alu->src[0].src.ssa, depth + 1);
+        if (!src_const(alu, 1, &c))
+            c = shared_load_constant(alu->src[1].src.ssa, depth + 1);
+        return a + c;
+    }
+    if (alu->op == nir_op_imul) {
+        int ci = src_const(alu, 1, &k) ? 1 : src_const(alu, 0, &k) ? 0 : -1;
+        if (ci >= 0) {
+            uint32_t a;
+            if (!src_const(alu, 1 - ci, &a))
+                a = shared_load_constant(alu->src[1 - ci].src.ssa, depth + 1);
+            return a * k;
+        }
+    }
+    if (alu->op == nir_op_ishl && src_const(alu, 1, &k) && k < 32) {
+        uint32_t a;
+        if (!src_const(alu, 0, &a))
+            a = shared_load_constant(alu->src[0].src.ssa, depth + 1);
+        return a << k;
+    }
+    return 0;
+}
+
+static nir_def* shared_load_variable(nir_builder* b, nir_def* d, unsigned depth);
+
+static nir_def* shared_load_source(nir_builder* b, nir_alu_instr* alu,
+                                  unsigned src, unsigned depth) {
+    uint32_t k;
+    if (src_const(alu, src, &k))
+        return NULL;
+    return shared_load_variable(b, nir_ssa_for_alu_src(b, alu, src), depth + 1);
+}
+
+static nir_def* shared_load_variable(nir_builder* b, nir_def* d, unsigned depth) {
+    if (depth > 12 || d->bit_size != 32 || d->num_components != 1)
+        return d;
+    uint32_t k;
+    if (def_const(d, 0, &k))
+        return NULL;
+    nir_instr* instr = nir_def_instr(d);
+    if (instr->type != nir_instr_type_alu)
+        return d;
+    nir_alu_instr* alu = nir_instr_as_alu(instr);
+    if (alu->op == nir_op_iadd) {
+        nir_def* a = shared_load_source(b, alu, 0, depth);
+        nir_def* c = shared_load_source(b, alu, 1, depth);
+        return a ? (c ? nir_iadd(b, a, c) : a) : c;
+    }
+    if (alu->op == nir_op_imul) {
+        int ci = src_const(alu, 1, &k) ? 1 : src_const(alu, 0, &k) ? 0 : -1;
+        if (ci >= 0) {
+            nir_def* a = shared_load_source(b, alu, 1 - ci, depth);
+            return !a || !k ? NULL : k == 1 ? a : nir_imul_imm(b, a, k);
+        }
+    }
+    if (alu->op == nir_op_ishl && src_const(alu, 1, &k) && k < 32) {
+        nir_def* a = shared_load_source(b, alu, 0, depth);
+        return !a ? NULL : !k ? a : nir_ishl_imm(b, a, k);
+    }
+    return d;
+}
+
+static bool expose_shared_load_offsets(nir_shader* nir) {
+    bool progress = false;
+    nir_foreach_function_impl(impl, nir) {
+        nir_builder b = nir_builder_create(impl);
+        bool changed = false;
+        nir_foreach_block(block, impl) {
+            nir_foreach_instr_safe(instr, block) {
+                if (instr->type != nir_instr_type_intrinsic)
+                    continue;
+                nir_intrinsic_instr* intr = nir_instr_as_intrinsic(instr);
+                if (intr->intrinsic != nir_intrinsic_load_shared)
+                    continue;
+                nir_def* address = intr->src[0].ssa;
+                uint32_t offset = shared_load_constant(address, 0);
+                if (!offset)
+                    continue;
+                int64_t base = (int64_t)(int32_t)nir_intrinsic_base(intr) + (int32_t)offset;
+                if (base < 0 || base > 0x7fffff || (base & 3))
+                    continue;
+                b.cursor = nir_before_instr(instr);
+                nir_def* variable = shared_load_variable(&b, address, 0);
+                nir_src_rewrite(&intr->src[0], variable ? variable : nir_imm_int(&b, 0));
+                nir_intrinsic_set_base(intr, (uint32_t)base);
+                changed = true;
+            }
+        }
+        progress |= nir_progress(changed, impl, nir_metadata_control_flow);
+    }
+    return progress;
+}
+
 static bool merge_shared_loads(nir_shader* nir) {
     bool progress = false;
     nir_foreach_function_impl(impl, nir) {
@@ -3998,10 +4150,156 @@ static bool fuse_f2i_rtne(nir_shader *nir)
 }
 
 
+/* Magic-number division.  With m = ceil(2^32 / y), q0 = mulhi(x, m) satisfies
+ * q0 >= floor(x/y) (m >= 2^32/y) and q0 <= floor(x/y) + 1 (m < 2^32/y + 1 and
+ * x < 2^32), so one conditional step makes it exact.  That is ~8 instructions
+ * against the ~256 of divmod_seq's 32-step restoring loop, and the magic is
+ * computed once per divisor instead of once per site.
+ *
+ * Two cases need care.  y == 1 is the one divisor whose magic does not fit in
+ * 32 bits: it wraps to 0, which the fixup detects.  And when y > 2^31 the
+ * wrapped negative remainder can fall below y, so the correction test misses
+ * it; there q is only ever 0 or 1, so that case is handled directly. */
+static void divmod_magic(nir_builder* b, nir_def* x, nir_def* y, nir_def* m,
+                         nir_def* big, nir_def** qout, nir_def** rout) {
+    nir_def* q0 = nir_umul_high(b, x, m);
+    nir_def* r0 = nir_isub(b, x, nir_imul(b, q0, y));
+    nir_def* ge = nir_uge(b, r0, y);
+    /* q0 one too large means r0 is a wrapped negative: add the divisor back */
+    nir_def* q = nir_bcsel(b, ge, nir_isub(b, q0, nir_imm_int(b, 1)), q0);
+    nir_def* r = nir_bcsel(b, ge, nir_iadd(b, r0, y), r0);
+    uint32_t mk;
+    if (!def_const(m, 0, &mk)) {
+        nir_def* y1 = nir_ieq(b, m, nir_imm_int(b, 0));
+        q = nir_bcsel(b, y1, x, q);
+        r = nir_bcsel(b, y1, nir_imm_int(b, 0), r);
+    }
+    if (big) {
+        nir_def* qb = nir_bcsel(b, nir_uge(b, x, y), nir_imm_int(b, 1),
+                                nir_imm_int(b, 0));
+        nir_def* rb = nir_isub(b, x, nir_imul(b, qb, y));
+        q = nir_bcsel(b, big, qb, q);
+        r = nir_bcsel(b, big, rb, r);
+    }
+    *qout = q;
+    *rout = r;
+}
+
+static nir_def* magic_quotient(nir_builder* b, nir_def* y) {
+    unsigned fp_math_ctrl = b->fp_math_ctrl;
+    b->fp_math_ctrl |= nir_fp_exact;
+    /* Bias below 2^32 before exact integer refinement. */
+    nir_def* reciprocal = nir_f2u32(b, nir_fmul_imm(b,
+        nir_frcp(b, nir_u2f32(b, y)), 4294966784.0));
+    b->fp_math_ctrl = fp_math_ctrl;
+    nir_def* error = nir_imul(b, reciprocal, nir_ineg(b, y));
+    reciprocal = nir_iadd(b, reciprocal, nir_umul_high(b, reciprocal, error));
+    nir_def* numerator = nir_imm_int(b, (int)0xffffffffu);
+    nir_def* quotient = nir_umul_high(b, numerator, reciprocal);
+    nir_def* remainder = nir_isub(b, numerator, nir_imul(b, quotient, y));
+    for (unsigned i = 0; i < 2; i++) {
+        nir_def* correct = nir_uge(b, remainder, y);
+        quotient = nir_bcsel(b, correct, nir_iadd_imm(b, quotient, 1), quotient);
+        remainder = nir_bcsel(b, correct, nir_isub(b, remainder, y), remainder);
+    }
+    return quotient;
+}
+
+/* Share divisor setup without entering loops that do not define the divisor. */
+#define NV_MAGIC_CACHE 64
+static nir_block* magic_block(nir_def* key, nir_block* block) {
+    if (!block) return nir_def_instr(key)->block;
+    for (nir_cf_node* parent = block->cf_node.parent; parent; parent = parent->parent) {
+        if (parent->type != nir_cf_node_loop)
+            continue;
+        bool defined_inside = false;
+        for (nir_cf_node* p = nir_def_instr(key)->block->cf_node.parent; p; p = p->parent)
+            if (p == parent) defined_inside = true;
+        if (!defined_inside)
+            block = nir_cf_node_as_block(nir_cf_node_prev(parent));
+    }
+    return block;
+}
+
+static nir_def* magic_of(nir_builder* b, nir_def* key, nir_def* y, bool is_signed,
+                         nir_block* placement, nir_def** big_out, nir_def** ys,
+                         nir_def** ms, nir_def** bs, bool* signs, int* n) {
+    /* keyed on the original divisor: the absolute value a signed site builds
+     * is a fresh def per site, which would defeat the sharing */
+    for (int i = 0; i < *n; i++)
+        if (ys[i] == key && signs[i] == is_signed) {
+            *big_out = bs[i];
+            return ms[i];
+        }
+    nir_instr* yi = nir_def_instr(key);
+    placement = magic_block(key, placement);
+    b->cursor = placement != yi->block || yi->type == nir_instr_type_phi
+                    ? nir_after_phis(placement) : nir_after_instr(yi);
+    uint32_t k;
+    nir_def* m;
+    nir_def* big = NULL;
+    if (def_const(y, 0, &k)) {
+        if (k == 0) {
+            *big_out = NULL;
+            return NULL;
+        }
+        m = nir_imm_int(b, (uint32_t)(0xffffffffu / k) + 1u);
+        if (k > 0x80000000u)
+            big = nir_imm_int(b, 1);
+    } else {
+        y = key;
+        if (is_signed) {
+            nir_def* negative = nir_ilt(b, key, nir_imm_int(b, 0));
+            y = nir_bcsel(b, negative, nir_ineg(b, key), key);
+        }
+        m = nir_iadd_imm(b, magic_quotient(b, y), 1);
+        big = nir_ult(b, nir_imm_int(b, (int)0x80000000u), y);   /* y > 2^31 */
+    }
+    if (*n < NV_MAGIC_CACHE) {
+        ys[*n] = key;
+        ms[*n] = m;
+        bs[*n] = big;
+        signs[*n] = is_signed;
+        (*n)++;
+    }
+    *big_out = big;
+    return m;
+}
+
 static bool lower_int_div(nir_shader* nir) {
     bool progress = false;
     nir_foreach_function_impl(impl, nir) {
         nir_builder b = nir_builder_create(impl);
+        nir_def* mys[NV_MAGIC_CACHE], *mms[NV_MAGIC_CACHE], *mbs[NV_MAGIC_CACHE];
+        bool signs[NV_MAGIC_CACHE];
+        nir_def* keys[NV_MAGIC_CACHE];
+        nir_block* blocks[NV_MAGIC_CACHE];
+        bool key_signs[NV_MAGIC_CACHE];
+        int nkeys = 0;
+        nir_metadata_require(impl, nir_metadata_dominance_lca);
+        nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+                if (instr->type != nir_instr_type_alu)
+                    continue;
+                nir_alu_instr* alu = nir_instr_as_alu(instr);
+                if ((alu->op != nir_op_udiv && alu->op != nir_op_umod &&
+                     alu->op != nir_op_idiv && alu->op != nir_op_imod) ||
+                    alu->def.bit_size != 32 || alu->def.num_components != 1 ||
+                    alu->src[1].src.ssa->num_components != 1)
+                    continue;
+                nir_def* key = alu->src[1].src.ssa;
+                bool sign = alu->op == nir_op_idiv || alu->op == nir_op_imod;
+                int i = 0;
+                while (i < nkeys && (keys[i] != key || key_signs[i] != sign)) i++;
+                if (i == nkeys) {
+                    if (nkeys == NV_MAGIC_CACHE) continue;
+                    keys[i] = key; key_signs[i] = sign; blocks[i] = NULL;
+                    nkeys++;
+                }
+                blocks[i] = nir_dominance_lca(blocks[i], block);
+            }
+        }
+        int nmagic = 0;
         nir_foreach_block(block, impl) {
             nir_foreach_instr_safe(instr, block) {
                 if (instr->type != nir_instr_type_alu)
@@ -4020,14 +4318,27 @@ static bool lower_int_div(nir_shader* nir) {
                 nir_def* x = nir_ssa_for_alu_src(&b, alu, 0);
                 nir_def* y = nir_ssa_for_alu_src(&b, alu, 1);
                 nir_def *q, *r;
-                if (alu->op == nir_op_udiv || alu->op == nir_op_umod) {
-                    divmod_seq(&b, x, y, &q, &r);
-                } else {
-                    nir_def* sx = nir_ilt(&b, x, nir_imm_int(&b, 0));
-                    nir_def* sy = nir_ilt(&b, y, nir_imm_int(&b, 0));
-                    nir_def* ax = nir_bcsel(&b, sx, nir_ineg(&b, x), x);
-                    nir_def* ay = nir_bcsel(&b, sy, nir_ineg(&b, y), y);
+                nir_def* ax = x, *ay = y;
+                bool is_signed = alu->op == nir_op_idiv || alu->op == nir_op_imod;
+                nir_def *sx = NULL, *sy = NULL;
+                if (is_signed) {
+                    sx = nir_ilt(&b, x, nir_imm_int(&b, 0));
+                    sy = nir_ilt(&b, y, nir_imm_int(&b, 0));
+                    ax = nir_bcsel(&b, sx, nir_ineg(&b, x), x);
+                    ay = nir_bcsel(&b, sy, nir_ineg(&b, y), y);
+                }
+                nir_def* big = NULL;
+                nir_block* placement = NULL;
+                for (int i = 0; i < nkeys; i++)
+                    if (keys[i] == y && key_signs[i] == is_signed) placement = blocks[i];
+                nir_def* m = magic_of(&b, y, ay, is_signed, placement, &big,
+                                      mys, mms, mbs, signs, &nmagic);
+                b.cursor = nir_before_instr(instr);
+                if (m)
+                    divmod_magic(&b, ax, ay, m, big, &q, &r);
+                else
                     divmod_seq(&b, ax, ay, &q, &r);
+                if (is_signed) {
                     q = nir_bcsel(&b, nir_ine(&b, sx, sy), nir_ineg(&b, q), q);
                     r = nir_bcsel(&b, sx, nir_ineg(&b, r), r);
                 }
@@ -4351,17 +4662,134 @@ static void lower_cuda_math(nir_shader *nir) {
     }
 }
 
+static bool pair_independent_imma(nir_shader* nir) {
+    bool progress = false;
+    nir_foreach_function_impl(impl, nir) {
+        bool changed = false;
+        nir_foreach_block(block, impl) {
+            nir_foreach_instr_safe(instr, block) {
+                if (instr->type != nir_instr_type_intrinsic)
+                    continue;
+                nir_intrinsic_instr* first = nir_instr_as_intrinsic(instr);
+                if (first->intrinsic != nir_intrinsic_imma)
+                    continue;
+                nir_instr* next = nir_instr_next(instr);
+                nir_instr* second_instr = next;
+                unsigned gap = 0;
+                while (second_instr && gap < 24 &&
+                       (second_instr->type == nir_instr_type_alu ||
+                        second_instr->type == nir_instr_type_load_const)) {
+                    second_instr = nir_instr_next(second_instr);
+                    gap++;
+                }
+                if (!gap || !second_instr ||
+                    second_instr->type != nir_instr_type_intrinsic)
+                    continue;
+                nir_intrinsic_instr* second = nir_instr_as_intrinsic(second_instr);
+                if (!independent_imma_pair(first, second))
+                    continue;
+                bool ready = true;
+                for (nir_instr* p = next; p != second_instr; p = nir_instr_next(p)) {
+                    nir_def* d = nir_instr_def(p);
+                    for (unsigned i = 0; i < 7; i++)
+                        if (second->src[i].ssa == d)
+                            ready = false;
+                }
+                if (!ready)
+                    continue;
+                nir_instr_remove(second_instr);
+                nir_instr_insert_after(instr, second_instr);
+                changed = true;
+            }
+        }
+        progress |= nir_progress(changed, impl, nir_metadata_control_flow);
+    }
+    return progress;
+}
+
+static bool hoist_imma8_independent_alu(nir_shader* nir) {
+    bool progress = false;
+    nir_foreach_function_impl(impl, nir) {
+        nir_metadata_require(impl, nir_metadata_dominance);
+        bool changed = false;
+        nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+                if (instr->type != nir_instr_type_intrinsic ||
+                    nir_instr_as_intrinsic(instr)->intrinsic != nir_intrinsic_imma8)
+                    continue;
+                nir_intrinsic_instr* mma = nir_instr_as_intrinsic(instr);
+                uint32_t variant;
+                if (!def_const(mma->src[7].ssa, 0, &variant) || variant != 1 ||
+                    !zero_through_casts(mma->src[6].ssa, 0))
+                    continue;
+                nir_instr* selected[5];
+                unsigned count = 0, scanned = 0;
+                for (nir_instr* candidate = nir_instr_next(instr);
+                     candidate && scanned < 32 && count < 5;
+                     candidate = nir_instr_next(candidate), scanned++) {
+                    if (candidate->type == nir_instr_type_load_const)
+                        continue;
+                    if (candidate->type != nir_instr_type_alu)
+                        break;
+                    nir_alu_instr* alu = nir_instr_as_alu(candidate);
+                    switch (alu->op) {
+                    case nir_op_iand: case nir_op_ior: case nir_op_ixor:
+                    case nir_op_ishl: case nir_op_ishr: case nir_op_ushr:
+                        break;
+                    default:
+                        continue;
+                    }
+                    if (alu->def.num_components != 1 || alu->def.bit_size != 32)
+                        continue;
+                    bool ready = true;
+                    for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs && ready; i++) {
+                        nir_def* src = alu->src[i].src.ssa;
+                        if (!src || src->num_components != 1 || src->bit_size != 32 ||
+                            alu->src[i].swizzle[0] != 0) {
+                            ready = false;
+                            break;
+                        }
+                        nir_instr* def = nir_def_instr(src);
+                        bool available = false;
+                        if (def->block == block) {
+                            for (nir_instr* p = nir_instr_prev(instr); p && !available;
+                                 p = nir_instr_prev(p))
+                                available = p == def;
+                            for (unsigned j = 0; j < count && !available; j++)
+                                available = selected[j] == def;
+                        } else {
+                            available = nir_block_dominates(def->block, block);
+                        }
+                        ready = available;
+                    }
+                    if (ready)
+                        selected[count++] = candidate;
+                }
+                nir_instr* cursor = instr;
+                for (unsigned i = 0; i < count; i++) {
+                    changed |= nir_instr_move(nir_after_instr(cursor), selected[i]);
+                    cursor = selected[i];
+                }
+            }
+        }
+        progress |= nir_progress(changed, impl, nir_metadata_control_flow);
+    }
+    return progress;
+}
+
 static bool lower(nir_shader* nir) {
     /* shared variables: assign byte offsets (info.shared_size) and turn
      * derefs into load_shared/store_shared; private locals become SSA where
      * the indexing allows it */
     unroll_private_array_loops(nir);
+    nir_lower_indirect_derefs_to_if_else_trees(nir, nir_var_function_temp, 4);
+    nir_lower_vars_to_ssa(nir);
+    nir_opt_dce(nir);
     lower_private_arrays(nir);
     nir_lower_vars_to_explicit_types(nir, nir_var_mem_shared,
                                      glsl_get_natural_size_align_bytes);
     nir_lower_explicit_io(nir, nir_var_mem_shared,
                           nir_address_format_32bit_offset);
-    pack_shared(nir);
     /* sm_87 caps static shared at 48KB; a private array promoted to a
      * per-thread shared slice can silently push a kernel past it, and the
      * resulting cubin traps at launch instead of failing to build. */
@@ -4375,6 +4803,8 @@ static bool lower(nir_shader* nir) {
     nir_lower_alu_to_scalar(nir, NULL, NULL);
     nir_lower_load_const_to_scalar(nir);
     nir_lower_phis_to_scalar(nir, NULL, NULL);
+    /* MUFU.RCP flushes denormals even when the final quotient is normal. */
+    nir_scale_fdiv(nir);
     lower_int_div(nir);
     for (int i = 0; i < 16; i++) {
         bool progress = false;
@@ -4389,6 +4819,8 @@ static bool lower(nir_shader* nir) {
         progress |= nir_opt_access(nir, &ao);
         progress |= nir_opt_cse(nir);
         progress |= nir_opt_constant_folding(nir);
+        progress |= nir_shader_alu_pass(nir, expose_aligned_offset,
+                                        nir_metadata_control_flow, NULL);
         progress |= nv_peephole(nir);
         if (!progress)
             break;
@@ -4400,6 +4832,10 @@ static bool lower(nir_shader* nir) {
         progress |= nir_opt_copy_prop(nir);
         progress |= merge_word_loads(nir);
         progress |= merge_shared_loads(nir);
+        progress |= expose_shared_load_offsets(nir);
+        /* Wide-load merging introduces aligned offsets after boolean lowering. */
+        progress |= nir_shader_alu_pass(nir, expose_aligned_offset,
+                                        nir_metadata_control_flow, NULL);
         progress |= nv_invert_not(nir);
         progress |= nv_fold_const_select(nir);
         progress |= fuse_f2i_rtne(nir);
@@ -4409,6 +4845,8 @@ static bool lower(nir_shader* nir) {
         if (!progress)
             break;
     }
+    pair_independent_imma(nir);
+    hoist_imma8_independent_alu(nir);
     return true;
 }
 
@@ -4498,6 +4936,46 @@ static void compile_impl(nv_ctx* c, nir_function_impl* impl) {
     assign_registers(c);
     if (c->failed)
         return;
+    bool direct_imma = has_imma && c->imma_win >= 0;
+    nir_foreach_block(block, impl) {
+        nir_foreach_instr(instr, block) {
+            if (!direct_imma || instr->type != nir_instr_type_intrinsic)
+                continue;
+            nir_intrinsic_instr* intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_imma &&
+                intr->intrinsic != nir_intrinsic_imma8)
+                continue;
+            if (!zero_through_casts(intr->src[6].ssa, 0)) {
+                direct_imma = false;
+                continue;
+            }
+            for (unsigned part = 0; part < 2; part++) {
+                unsigned start = part ? 4 : 0, count = part ? 2 : 4;
+                int base = -1;
+                for (unsigned j = 0; j < count; j++) {
+                    opnd source = get_opnd(c, intr->src[start + j].ssa, 0);
+                    if (source.is_const || (j && source.reg != base + (int)j) ||
+                        (!j && (source.reg & (int)(count - 1)))) {
+                        direct_imma = false;
+                        break;
+                    }
+                    if (!j) base = source.reg;
+                }
+            }
+        }
+    }
+    if (c->failed)
+        return;
+    if (direct_imma) {
+        /* Removing four unused slots preserves every fragment's alignment. */
+        for (unsigned i = 0; i < c->ndefs; i++)
+            if (c->def_reg[i] >= c->first_alloc)
+                c->def_reg[i] -= 4;
+        c->first_alloc -= 4;
+        c->max_reg -= 4;
+        c->bp_n = 1;
+        c->bp_reg[0] = c->imma_win;
+    }
 
     /* Constant prologue.  Only take registers that fit inside the slack the
      * GPR granule already rounds up to, so the declaration -- and therefore
@@ -4584,6 +5062,7 @@ static int sched_cf(unsigned op) {
     return op == 0x147 || op == 0x14d || op == 0x141 || op == 0x142 ||
            op == 0x145 || op == 0x11d || op == 0x148 || op == 0x192;
 }
+#define SCHED_MAX_SRC 16
 static void sched_srcs(const uint32_t w[4], unsigned op, unsigned form,
                        int* out, int* nout) {
     int n = 0;
@@ -4596,7 +5075,24 @@ static void sched_srcs(const uint32_t w[4], unsigned op, unsigned form,
              * lets a store issue against a stale address half -> MMU trap. */
             if (nv_get_field(w, 90, 91) && r + 1 < 255) out[n++] = (int)r + 1;
         }
-        r = (unsigned)nv_get_field(w, 32, 40); if (r != 255) out[n++] = (int)r;
+        r = (unsigned)nv_get_field(w, 32, 40);
+        unsigned mt = (unsigned)nv_get_field(w, 73, 76);
+        unsigned count = mt == 6 ? 4 : mt == 5 ? 2 : 1;
+        if (r != 255)
+            for (unsigned i = 0; i < count && r + i < 255; i++) out[n++] = (int)(r + i);
+        *nout = n;
+        return;
+    }
+    if (op == 0x184 || op == 0x188) {
+        r = (unsigned)nv_get_field(w, 24, 32);
+        if (r != 255) out[n++] = (int)r;
+        if (op == 0x188) {
+            r = (unsigned)nv_get_field(w, 32, 40);
+            unsigned mt = (unsigned)nv_get_field(w, 73, 76);
+            unsigned count = mt == 6 ? 4 : mt == 5 ? 2 : 1;
+            if (r != 255)
+                for (unsigned i = 0; i < count && r + i < 255; i++) out[n++] = (int)(r + i);
+        }
         *nout = n;
         return;
     }
@@ -4658,6 +5154,8 @@ static void sched_scoreboards(nv_asm* a) {
     memset(reg_bar, 0, sizeof reg_bar);
     memset(wr_wait, 0, sizeof wr_wait);
     unsigned outstanding = 0;
+    unsigned pending_stores = 0;
+    unsigned pending_reads = 0;
     unsigned cnt[8] = {0};
     for (unsigned k = 0; k < a->n; k++) {
         uint32_t* w = a->w[k];
@@ -4667,65 +5165,64 @@ static void sched_scoreboards(nv_asm* a) {
             continue;
         unsigned wr = (unsigned)nv_get_field(w, 110, 113);
         unsigned rd = (unsigned)nv_get_field(w, 113, 116);
-        int srcs[8], ns = 0;
+        int srcs[SCHED_MAX_SRC], ns = 0;
         sched_srcs(w, op, form, srcs, &ns);
         unsigned need = (unsigned)nv_get_field(w, 116, 122);
         for (int t = 0; t < ns; t++)
             if (srcs[t] >= 0 && srcs[t] < 256)
                 need |= reg_bar[srcs[t]];
         int dst = (int)nv_get_field(w, 16, 24);
-        bool wide = op == 0x025 || op == 0x181 || op == 0x0b9 || op == 0x184;
-        if (dst >= 0 && dst < 256) {
-            need |= wr_wait[dst];
-            if (wide && dst + 1 < 256)
-                need |= wr_wait[dst + 1];
+        if (op == 0x186 || op == 0x187) dst = -1;
+        unsigned dw = 1;
+        if (op == 0x025 || op == 0x0b9) dw = 2;
+        if (op == 0x181 || op == 0x184) {
+            unsigned mt = (unsigned)nv_get_field(w, 73, 76);
+            dw = mt == 6 ? 4 : mt == 5 ? 2 : 1;
         }
+        if (op == 0x037 || op == 0x038) dw = 4;         /* IMMA D window */
+        if (dst >= 0 && dst < 256)
+            for (unsigned e = 0; e < dw && dst + (int)e < 256; e++)
+                need |= wr_wait[dst + (int)e] | reg_bar[dst + (int)e];
         bool prod = wr != 7;
         bool store = wr == 7 && rd != 7;
-        bool drain = sched_cf(op) || store || op == 0x184 || op == 0x1a8;
+        if (op == 0x184) need |= pending_stores;
+        bool drain = sched_cf(op) || store || op == 0x1a8;
         if (drain) {
             need |= outstanding;
             outstanding = 0;
             memset(cnt, 0, sizeof cnt);
             memset(reg_bar, 0, sizeof reg_bar);
         }
+        if (prod && wr < 8) need |= pending_reads & (1u << wr);
         if (prod && wr < 8 && cnt[wr] >= SB_BATCH)
             need |= 1u << wr;
+        if (rd != 7 && rd < 8 && cnt[rd] >= SB_BATCH)
+            need |= 1u << rd;
         for (int b = 0; b < 8; b++)
             if ((need >> b) & 1) cnt[b] = 0;
+        for (unsigned r = 0; r < 256; r++) {
+            reg_bar[r] &= ~need;
+            wr_wait[r] &= ~need;
+        }
+        outstanding &= ~need;
+        pending_stores &= ~need;
+        pending_reads &= ~need;
         if (rd != 7) {
-            if (rd < 8 && cnt[rd] >= SB_BATCH) {
-                need |= 1u << rd;
-                cnt[rd] = 0;
-            }
             for (int t = 0; t < ns; t++)
                 if (srcs[t] >= 0 && srcs[t] < 256)
                     wr_wait[srcs[t]] |= 1u << rd;
             outstanding |= 1u << rd;
+            pending_reads |= 1u << rd;
             if (rd < 8) cnt[rd]++;
         }
         nv_set_field(w, 116, 122, need);
+        if (store && rd < 8) pending_stores |= 1u << rd;
         if (prod) {
-            if (dst >= 0 && dst < 256) {
-                reg_bar[dst] |= 1u << wr;
-                if (wide && dst + 1 < 256)
-                    reg_bar[dst + 1] |= 1u << wr;
-            }
+            if (dst >= 0 && dst < 256)
+                for (unsigned e = 0; e < dw && dst + (int)e < 256; e++)
+                    reg_bar[dst + (int)e] |= 1u << wr;
             outstanding |= 1u << wr;
             if (wr < 8) cnt[wr]++;
-        }
-        for (int t = 0; t < ns; t++)
-            if (srcs[t] >= 0 && srcs[t] < 256)
-                reg_bar[srcs[t]] = 0;
-        if (dst >= 0 && dst < 256) {
-            wr_wait[dst] = 0;
-            if (!prod)
-                reg_bar[dst] = 0;
-            if (wide && dst + 1 < 256) {
-                wr_wait[dst + 1] = 0;
-                if (!prod)
-                    reg_bar[dst + 1] = 0;
-            }
         }
     }
 }
@@ -4770,8 +5267,10 @@ bool nv_be_compile_compute(nir_shader* cs, struct nv_be_result* res,
     if (!c->failed && nv_asm_finish(asmb) != 0)
         fail(c, "assembler: unbound label %d at instr %u (%u instrs, %u labels)",
              asmb->bad_label, asmb->bad_instr, asmb->n, asmb->nlabel);
-    if (!c->failed)
+    if (!c->failed) {
         sched_scoreboards(asmb);
+        nv_fill_imma_slots(asmb);
+    }
 
     bool ok = !c->failed;
     if (ok) {

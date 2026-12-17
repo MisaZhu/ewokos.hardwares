@@ -144,6 +144,9 @@ void nv_set_guard(uint32_t w[4], nv_pred p);
 
 /* MOV / UMOV */
 void nv_mov(uint32_t out[4], uint8_t dst, nv_src src, nv_ctrl c);
+/* LEA Rd, Ra, Rb, shift: Rd = (Ra << shift) + Rb, src2 = RZ */
+void nv_lea(uint32_t out[4], uint8_t dst, nv_src a, nv_src b, int shift,
+            nv_ctrl c);
 void nv_umov(uint32_t out[4], uint8_t udst, nv_src src, nv_ctrl c);
 
 /* float ALU */
@@ -207,6 +210,10 @@ void nv_f2i(uint32_t out[4], uint8_t dst, nv_src src, int is_signed,
             int dst_bits, int src_bits, enum nv_rnd rnd, int ftz, nv_ctrl c);
 void nv_i2f(uint32_t out[4], uint8_t dst, nv_src src, int is_signed,
             int dst_bits, int src_bits, enum nv_rnd rnd, nv_ctrl c);
+/* I2FP.F32.{S32,U32} Rd, Rb: the integer-pipe conversion nvcc emits for 32-bit
+ * int->float, with no scoreboard.  Register source only. */
+void nv_i2fp(uint32_t out[4], uint8_t dst, nv_src src, int is_signed,
+             nv_ctrl c);
 /* FRND: round a float to an integral float (floor/ceil/trunc/round-even) */
 void nv_frnd(uint32_t out[4], uint8_t dst, nv_src src, int bits,
              enum nv_rnd rnd, int ftz, nv_ctrl c);
@@ -324,6 +331,7 @@ void nv_asm_bssy(nv_asm* a, uint8_t bar, int label, nv_pred cond, nv_ctrl c);
 int nv_asm_finish(nv_asm* a);
 void nv_schedule_runs(nv_asm* a);
 void nv_retime_straight(nv_asm* a);
+unsigned nv_fill_imma_slots(nv_asm* a);
 /* total bytes of assembled code */
 static inline unsigned nv_asm_bytes(const nv_asm* a) { return a->n * 16; }
 
