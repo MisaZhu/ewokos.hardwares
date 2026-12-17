@@ -13,30 +13,35 @@
 enum toqr_op {
     TOQR_ADD, TOQR_MUL, TOQR_SILU, TOQR_RMS, TOQR_FP32_GEMV,
     TOQR_Q4_GEMV, TOQR_Q6_GEMV, TOQR_Q4_ROW, TOQR_Q6_ROW,
-    TOQR_ROPE, TOQR_NEOX, TOQR_NEOX_SCALE, TOQR_GQA, TORQ_PREPACK, TOQR_OP_COUNT
+    TOQR_ROPE, TOQR_NEOX, TOQR_NEOX_SCALE, TOQR_GQA, TORQ_PREPACK,
+    TORQ_Q4_GEMM, TORQ_Q6_GEMM, TOQR_OP_COUNT
 };
 
 enum { TOQR_K_BLOCK = 256, TOQR_Q4_K_BYTES = 144, TOQR_Q6_K_BYTES = 210 };
 
 int toqr_rvv_available(void);
-void toqr_rvv_q4k_gemv(const void *weights, const float *x, float *y, int rows, int cols, int prepacked);
-void toqr_rvv_q6k_gemv(const void *weights, const float *x, float *y, int rows, int cols, int prepacked);
 unsigned long toqr_launches(enum toqr_op op);
 
 /* An empty layout denotes ordinary GGUF bytes. */
 struct torq_layout {
     size_t rows, stride, block_bytes, lanes;
+    float *scales;
 };
 
 struct torq_pack_stats {
     unsigned long matrices, prepacked_tiles, reused_tiles, online_tiles;
     unsigned long scratch_bytes, prepack_us;
+    unsigned long scale_bytes, scale_hits, scale_expansions, batch_reuses;
 };
 
-void torq_set_prepack(int enabled);
+void torq_configure(int prepack, int cache_scales);
 struct torq_pack_stats torq_pack_stats(void);
 void torq_prepack(void *data, struct torq_layout *layout, size_t rows,
-                  size_t stride, size_t block_bytes);
+                  size_t stride, size_t block_bytes, size_t available);
+void torq_drop_layout(struct torq_layout *layout);
+void torq_rvv_quant_gemm(const void *weights, const float *x, float *y,
+                         int tokens, int rows, int cols, size_t block_bytes,
+                         const struct torq_layout *layout, size_t offset);
 int torq_restore(void *data, struct torq_layout *layout);
 void torq_read_gguf(const void *data, const struct torq_layout *layout,
                     size_t offset, void *out, size_t bytes);

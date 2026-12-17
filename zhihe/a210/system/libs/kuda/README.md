@@ -24,12 +24,22 @@ the original byte count and leaves the GGUF file unchanged. Reads of a
 tied embedding recover just the requested bytes. A write or an incompatible
 matrix view restores the allocation's GGUF layout.
 
-Conversion uses one group of rows as scratch, capped at 256 KiB.
-Suballocations, oversized groups and allocation failures keep the original
-per-tile RVV packing path. Both paths expand scales for the current tile,
-quantize each 256-value activation block to INT8 and accumulate in FP32.
-Prefill calls GEMV for each input vector. The executables report no compute
-device if RVV is unavailable.
+For prefill, libllm launches `q4k_gemm` or `q6k_gemm` with contiguous
+`X[T,K]`, `W[N,K]` and `Y[T,N]`. TORQ processes up to eight tokens per
+panel, including short tails. Each token has its own INT8 scale and sums
+per 256 activation values. The panel shares the weight codes and expanded
+scales, including Q4_K minima. Single-token decode uses GEMV with the same
+FP32 accumulation order.
+
+The conversion scratch limit is 256 KiB. Suballocations, oversized groups
+and scratch allocation failures keep the per-tile RVV packing path.
+TORQ also caches FP32 scale data for whole prepacked matrices in upload
+order, up to 64 MiB per process. It skips a cache allocation if it would
+leave less than 32 MiB of reported free RAM. Uncached tiles expand scales
+once per panel. Writes and allocation teardown release the cached scales.
+The current libllm reserves batch buffers for 128 tokens when both GEMM
+operators are available, even at a prefill width of eight. For this 1B
+model that adds about 33 MiB independently of the scale cache.
 
 ## Build the board image
 
@@ -65,7 +75,7 @@ serial login prompt enter `guest`, then run the following commands.
 /bin/a210-rvv-check
 /bin/a210-rvv-graph
 /bin/a210-rvv-bench --check
-/bin/a210-rvv-bench --check --no-prepack
+/bin/a210-rvv-bench --check --no-gemm --no-scale-cache
 ```
 
 The first command checks 259 TORQ-Tile vector adds, including the tail
@@ -75,8 +85,10 @@ against GGUF dequantization and an independent double-precision dot
 product using independently reconstructed INT8 activations. It then
 checks sampled logits and the top token at three positions of a
 two-layer Llama fixture against an independent INT8-activation
-reference. Both commands check the two layouts, embedding reads and partial
-writes. The flag selects the original layout for the Llama fixture.
+reference. Both commands exercise raw and prepacked GEMM, tails, embedding
+reads and cache invalidation. They compare all 768 logits from three
+single-token steps against one three-token call. Flags select the fixture's
+execution mode. The standalone operator checks always exercise both paths.
 
 ```text
 TORQ_VEC_ADD_OK vec_add count=259 launches=2
@@ -135,23 +147,33 @@ a 512-token context and the article's English sky prompt.
 
 ```sh
 /bin/a210-rvv-bench /models/model.gguf torq-tile 2
-/bin/a210-rvv-bench /models/model.gguf torq-tile 96 --no-prepack
+/bin/a210-rvv-bench /models/model.gguf torq-tile 96 --no-gemm --no-scale-cache
+/bin/a210-rvv-bench /models/model.gguf torq-tile 96 --no-scale-cache
 /bin/a210-rvv-bench /models/model.gguf torq-tile 96
 ```
 
-Compare `TORQ_IDS` for the two 96-token runs before comparing speed. The
-IDs should match exactly. Save `TORQ_PACK` and `TORQ_BENCH` from each run.
+The three 96-token runs keep weight prepacking enabled. The first uses
+one GEMV per token, the second shares scales within each GEMM panel,
+and the third also reuses cached scales across calls. For a separate
+packing test, `--no-prepack` disables weight prepacking and the persistent
+scale cache. Compare `TORQ_IDS` for exact agreement before comparing speed.
+Save `TORQ_PACK`, `TORQ_GEMM` and `TORQ_BENCH` from each run.
 
 | `TORQ_PACK` field | Meaning |
 | --- | --- |
 | `load_ms`, `prepack_us` | Total model load time in ms, including the one-time conversion measured in µs |
 | `matrices`, `prepacked_tiles` | Matrices and tiles converted at load time |
-| `reused_tiles`, `online_tiles` | GEMV tiles read directly and tiles repacked during inference |
+| `reused_tiles`, `online_tiles` | Weight tiles read directly and tiles repacked during inference |
 | `scratch_bytes` | Largest temporary row group used during conversion |
 
 With the model above, expect 113 matrices and zero online tiles when
-prepacking succeeds. With `--no-prepack`, all GEMV tiles are packed online.
-The two runs should exchange `reused_tiles` and `online_tiles` counts.
+prepacking succeeds. In `TORQ_GEMM`, `q4k_gemm` and `q6k_gemm` count
+multi-token launches. `scale_bytes` measures the live cache. Each panel
+visit either hits that cache (`scale_hits`) or expands a tile's metadata
+(`scale_expansions`). `batch_reuses` counts the remaining tokens served
+by those visits. The three counts sum to the same number of single-token
+tile uses across runs at a fixed vector length.
+
 `TORQ_BENCH` reports separate
 prefill and decode tokens/s. `tile_launches`, `q4k_rvv_launches` and
 `q6k_rvv_launches` should all be positive for this GGUF. Dynamic INT8

@@ -10,7 +10,7 @@
 #define CHECK_CALL(call) do { \
     CUresult rc_ = (call); \
     if (rc_ != KUDA_SUCCESS) { \
-        printf("TORQ quant GEMV: %s returned %d\n", #call, (int)rc_); \
+        printf("TORQ quant: %s returned %d\n", #call, (int)rc_); \
         return 1; \
     } \
 } while (0)
@@ -54,6 +54,81 @@ static CUresult launch(CUfunction fn, CUdeviceptr dw, CUdeviceptr dx,
 {
     void *args[] = {&dw, &dx, &dy, &n, &k};
     return kuLaunchKernel(fn, 1, 1, 1, 32, 1, 1, 0, NULL, args, NULL);
+}
+
+static CUresult launch_gemm(CUfunction fn, CUdeviceptr dw, CUdeviceptr dx,
+                            CUdeviceptr dy, int t, int n, int k)
+{
+    void *args[] = {&dw, &dx, &dy, &t, &n, &k};
+    return kuLaunchKernel(fn, 1, 1, 1, 256, 1, 1, 0, NULL, args, NULL);
+}
+
+static int check_gemm(CUmodule mod, const struct gemv_case *test, CUfunction gemv,
+                      CUdeviceptr raw, CUdeviceptr packed, unsigned long tiles)
+{
+    enum { max_tokens = 9 };
+    const int batches[] = {2, 3, 4, 7, 8, max_tokens};
+    const int k = test->cols;
+    const size_t stride = (size_t)k * sizeof(float);
+    const char *name = test->type == GGML_TYPE_Q4_K ? "q4k_gemm" : "q6k_gemm";
+    CUfunction gemm;
+    CUdeviceptr dx, dy;
+    float x[max_cols], reference[max_tokens][rows], result[max_tokens][rows];
+    CHECK_CALL(kuModuleGetFunction(&gemm, mod, name));
+    CHECK_CALL(kuMemAlloc(&dx, max_tokens * stride));
+    CHECK_CALL(kuMemAlloc(&dy, sizeof(result)));
+
+    /* Different activation scales per token, including an all-zero row.
+     * Use the unconverted weights for every single-token reference. */
+    uint32_t state = 937;
+    for (int i = 0; i < max_tokens; ++i) {
+        for (int j = 0; j < k; ++j)
+            x[j] = ((int)next_random(&state) - 128) * i / 129.0f;
+        CHECK_CALL(kuMemcpyHtoD(dx + i * stride, x, stride));
+        CHECK_CALL(launch(gemv, raw, dx + i * stride, dy + i * sizeof(result[0]), rows, k));
+    }
+    CHECK_CALL(kuMemcpyDtoH(reference, dy, sizeof(reference)));
+
+    for (int cached = 0; cached <= 1; ++cached) {
+        CUdeviceptr dw = cached ? packed : raw;
+        for (size_t i = 0; i < sizeof(batches) / sizeof(*batches); ++i) {
+            int t = batches[i];
+            unsigned long visits = tiles * ((t + 7) / 8);
+            CHECK_CALL(kuMemsetD8(dy, 0xff, sizeof(result)));
+            struct torq_pack_stats before = torq_pack_stats();
+            CHECK_CALL(launch_gemm(gemm, dw, dx, dy, t, rows, k));
+            CHECK_CALL(kuMemcpyDtoH(result, dy, sizeof(result)));
+            struct torq_pack_stats after = torq_pack_stats();
+            if (memcmp(result, reference, t * sizeof(result[0])) ||
+                after.batch_reuses - before.batch_reuses != tiles * t - visits ||
+                after.scale_hits - before.scale_hits != (cached ? visits : 0) ||
+                after.scale_expansions - before.scale_expansions != (cached ? 0 : visits)) {
+                printf("TORQ %s output or scale reuse mismatch T=%d K=%d cached=%d\n",
+                       name, t, k, cached);
+                return 1;
+            }
+            for (size_t j = t * sizeof(result[0]); j < sizeof(result); ++j) {
+                if (((const uint8_t *)result)[j] != 0xff) {
+                    printf("TORQ %s wrote past token batch T=%d K=%d\n", name, t, k);
+                    return 1;
+                }
+            }
+        }
+    }
+    if (launch_gemm(gemm, raw, dx, dy, 0, rows, k) != KUDA_ERROR_INVALID_VALUE ||
+        launch_gemm(gemm, raw, dx, dy, 2, -1, k) != KUDA_ERROR_INVALID_VALUE ||
+        launch_gemm(gemm, raw, dx, dy, 2, rows, k - 1) != KUDA_ERROR_INVALID_VALUE ||
+        launch_gemm(gemm, raw + 1, dx, dy, 2, rows, k) != KUDA_ERROR_INVALID_VALUE ||
+        launch_gemm(gemm, raw, dx + sizeof(float), dy, max_tokens, rows, k) != KUDA_ERROR_INVALID_VALUE ||
+        launch_gemm(gemm, raw, dx, dy + sizeof(float), max_tokens, rows, k) != KUDA_ERROR_INVALID_VALUE ||
+        launch_gemm(gemm, raw, dx, dx + stride, 2, rows, k) != KUDA_ERROR_INVALID_VALUE ||
+        launch_gemm(gemm, raw, dx, raw + 2, 2, rows, k) != KUDA_ERROR_INVALID_VALUE) {
+        printf("TORQ %s accepted invalid dimensions, short buffers or an overlap\n", name);
+        return 1;
+    }
+    CHECK_CALL(kuMemFree(dy));
+    CHECK_CALL(kuMemFree(dx));
+    return 0;
 }
 
 static int within(double diff, double tolerance)
@@ -164,7 +239,6 @@ static int check_case(const struct gemv_case *test, CUmodule rvv_mod)
         printf("TORQ %s accepted a malformed K or short buffer\n", test->kernel_name);
         return 1;
     }
-    CHECK_CALL(kuMemFree(weight_base));
 
     /* libllm prepacks whole tensors. A tied output matrix is also read
      * as individual embedding rows, directly or through a device copy. */
@@ -204,19 +278,29 @@ static int check_case(const struct gemv_case *test, CUmodule rvv_mod)
     CHECK_CALL(kuMemcpyDtoH(decoded, dy, sizeof(rvv)));
     struct torq_pack_stats after = torq_pack_stats();
     if (memcmp(decoded, rvv, sizeof(rvv)) || after.matrices != before.matrices + 1 ||
+        after.scale_bytes <= before.scale_bytes ||
         after.reused_tiles <= before.reused_tiles || after.online_tiles != before.online_tiles ||
         after.reused_tiles - before.reused_tiles != after.prepacked_tiles - before.prepacked_tiles) {
         printf("TORQ %s prepack or reuse failed K=%d\n", test->kernel_name, k);
         return 1;
     }
 
-    /* A partial upload must preserve the surrounding GGUF bytes. */
+    if (check_gemm(rvv_mod, test, rvv_fn, weight_base + weight_offset, dw,
+                   after.prepacked_tiles - before.prepacked_tiles))
+        return 1;
+    CHECK_CALL(kuMemFree(weight_base));
+
+    /* A partial upload must invalidate scales and preserve surrounding bytes. */
     if (check_readback(dw, weights, weight_bytes))
         return 1;
     CHECK_CALL(kuLaunchKernel(prepack, 1, 1, 1, 1, 1, 1, 0, NULL, args, NULL));
-    size_t pos = weight_bytes - row_bytes + 17;
+    size_t pos = weight_bytes - row_bytes + (test->type == GGML_TYPE_Q4_K ? 4 : 192);
     weights[pos] ^= 0xff;
     CHECK_CALL(kuMemcpyHtoD(dw + pos, weights + pos, 1));
+    if (torq_pack_stats().scale_bytes != before.scale_bytes) {
+        printf("TORQ %s stale scale cache after partial upload\n", test->kernel_name);
+        return 1;
+    }
     if (check_readback(dw, weights, weight_bytes))
         return 1;
 

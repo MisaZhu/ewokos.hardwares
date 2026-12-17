@@ -68,6 +68,7 @@ static CUresult free_span(CUcontext ctx, CUdeviceptr address)
             CUresult r = toqr_host_services()->mem_free(ctx, address);
             if (r == KUDA_SUCCESS) {
                 *p = s->next;
+                torq_drop_layout(&s->layout);
                 free(s);
             }
             return r;
@@ -82,6 +83,7 @@ static CUresult destroy_ctx(CUcontext ctx)
         struct span *s = *p;
         if (s->owner == ctx) {
             *p = s->next;
+            torq_drop_layout(&s->layout);
             free(s);
         } else {
             p = &s->next;
@@ -117,7 +119,7 @@ static CUresult prepare_write(struct span *s, size_t bytes)
         return KUDA_SUCCESS;
     /* A complete overwrite does not need the previous contents. */
     if (bytes == s->bytes)
-        s->layout = (struct torq_layout){0};
+        torq_drop_layout(&s->layout);
     return raw_span(s);
 }
 
@@ -199,6 +201,8 @@ static const struct operator_abi operators[TOQR_OP_COUNT] = {
     [TOQR_NEOX_SCALE] = {"rope_neox_scaled",     7, {8, 4, 4, 4, 4, 4, 8}},
     [TOQR_GQA]        = {"attention_decode_gqa", 10, {8, 8, 8, 8, 4, 4, 4, 4, 4, 4}},
     [TORQ_PREPACK]    = {"k3_prepack",           4, {8, 4, 4, 4}},
+    [TORQ_Q4_GEMM]    = {"q4k_gemm",             6, {8, 8, 8, 4, 4, 4}},
+    [TORQ_Q6_GEMM]    = {"q6k_gemm",             6, {8, 8, 8, 4, 4, 4}},
 };
 
 static void describe(struct kuda_kernel_info *kernel, const struct operator_abi *op)
@@ -332,7 +336,8 @@ static CUresult launch_rms(CUcontext ctx, const uint8_t *args, uint64_t threads)
 
 static size_t quant_row_bytes(enum toqr_op op, int cols)
 {
-    const size_t bytes = op == TOQR_Q4_GEMV || op == TOQR_Q4_ROW ? TOQR_Q4_K_BYTES : TOQR_Q6_K_BYTES;
+    const int q4 = op == TOQR_Q4_GEMV || op == TORQ_Q4_GEMM || op == TOQR_Q4_ROW;
+    const size_t bytes = q4 ? TOQR_Q4_K_BYTES : TOQR_Q6_K_BYTES;
     return (size_t)(cols / TOQR_K_BLOCK) * bytes;
 }
 
@@ -352,28 +357,35 @@ static CUresult launch_prepack(CUcontext ctx, const uint8_t *args)
     struct span *s = find_span(ctx, w, bytes);
     if (!s)
         return KUDA_ERROR_INVALID_VALUE;
-    if (s->bytes == bytes)
-        torq_prepack((void *)(uintptr_t)w, &s->layout, rows, stride, block);
+    if (s->bytes == bytes && !s->layout.rows) {
+        size_t available = 0, total;
+        memory_info(ctx, &available, &total);
+        torq_prepack((void *)(uintptr_t)w, &s->layout, rows, stride, block, available);
+    }
     return KUDA_SUCCESS;
 }
 
-static CUresult launch_gemv(CUcontext ctx, enum toqr_op op, const uint8_t *args)
+static CUresult launch_projection(CUcontext ctx, enum toqr_op op, const uint8_t *args)
 {
     const int fp32 = op == TOQR_FP32_GEMV;
+    const int batch = op == TORQ_Q4_GEMM || op == TORQ_Q6_GEMM;
     CUdeviceptr w = read_ptr(args, 0), x = read_ptr(args, 8);
     CUdeviceptr y = read_ptr(args, fp32 ? 24 : 16);
-    int rows = read_int(args, fp32 ? 32 : 24), cols = read_int(args, fp32 ? 36 : 28);
-    if (rows < 0 || cols <= 0 || (!fp32 && cols % TOQR_K_BLOCK))
+    /* libllm GEMM passes W, X[T,K], Y[T,N], T, N, K. */
+    int tokens = batch ? read_int(args, 24) : 1;
+    size_t dims = fp32 ? 32 : batch ? 28 : 24;
+    int rows = read_int(args, dims), cols = read_int(args, dims + 4);
+    if (tokens <= 0 || rows < 0 || cols <= 0 || (!fp32 && cols % TOQR_K_BLOCK))
         return KUDA_ERROR_INVALID_VALUE;
     if (!rows)
         return KUDA_SUCCESS;
     size_t row_bytes = fp32 ? (size_t)cols * sizeof(float) : quant_row_bytes(op, cols);
     size_t w_bytes = (size_t)rows * row_bytes;
-    size_t x_bytes = (size_t)cols * sizeof(float);
-    size_t y_bytes = (size_t)rows * sizeof(float);
+    size_t x_count = (size_t)tokens * cols, y_count = (size_t)tokens * rows;
+    size_t x_bytes = x_count * sizeof(float), y_bytes = y_count * sizeof(float);
     struct span *s = find_span(ctx, w, w_bytes);
     if (!s || (fp32 && w % _Alignof(float)) ||
-        !float_span(ctx, x, cols) || !float_span(ctx, y, rows) ||
+        !float_span(ctx, x, x_count) || !float_span(ctx, y, y_count) ||
         overlaps(y, y_bytes, w, w_bytes) || overlaps(y, y_bytes, x, x_bytes))
         return KUDA_ERROR_INVALID_VALUE;
 
@@ -387,17 +399,15 @@ static CUresult launch_gemv(CUcontext ctx, enum toqr_op op, const uint8_t *args)
         if (rc)
             return rc;
     }
-    const int prepacked = layout->rows != 0;
     if (fp32) {
         CUdeviceptr bias = read_ptr(args, 16);
         if (bias && (!float_span(ctx, bias, rows) ||
                      (bias != y && overlaps(y, y_bytes, bias, y_bytes))))
             return KUDA_ERROR_INVALID_VALUE;
         toqr_rvv_gemv(input(w), input(x), input(bias), output(y), rows, cols);
-    } else if (op == TOQR_Q4_GEMV) {
-        toqr_rvv_q4k_gemv((const void *)(uintptr_t)w, input(x), output(y), rows, cols, prepacked);
     } else {
-        toqr_rvv_q6k_gemv((const void *)(uintptr_t)w, input(x), output(y), rows, cols, prepacked);
+        torq_rvv_quant_gemm((const void *)(uintptr_t)w, input(x), output(y), tokens,
+                            rows, cols, quant_row_bytes(op, TOQR_K_BLOCK), layout, w - s->base);
     }
     return KUDA_SUCCESS;
 }
@@ -508,9 +518,11 @@ static CUresult launch(CUcontext ctx, CUfunction f, const struct kuda_launch_cfg
     case TOQR_FP32_GEMV:
     case TOQR_Q4_GEMV:
     case TOQR_Q6_GEMV:
+    case TORQ_Q4_GEMM:
+    case TORQ_Q6_GEMM:
         if (cfg->block[0] % 32)
             return KUDA_ERROR_NOT_SUPPORTED;
-        result = launch_gemv(ctx, op, cfg->params);
+        result = launch_projection(ctx, op, cfg->params);
         break;
     case TOQR_Q4_ROW:
     case TOQR_Q6_ROW:

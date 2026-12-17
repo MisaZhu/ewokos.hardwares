@@ -38,10 +38,16 @@ static unsigned long total_calls(struct dispatch_counts calls)
     return total;
 }
 
-static llm_engine *bench_load(const char *path, int context, int prepack, double *load_ms)
+struct options {
+    int prepack, gemm, cache;
+};
+
+static llm_engine *bench_load(const char *path, int context, struct options opts, double *load_ms)
 {
     /* Reset counters here so standalone GEMV checks do not affect the model. */
-    torq_set_prepack(prepack);
+    torq_configure(opts.prepack, opts.cache);
+    if (setenv("LLM_PB", "8", 1) || setenv("LLM_MX", opts.gemm ? "1" : "0", 1))
+        return NULL;
     struct timespec start, end;
     int timed = clock_gettime(CLOCK_MONOTONIC, &start) == 0;
     llm_engine *engine = llm_load(path, TOQR_LLAMA_PATH, context);
@@ -51,13 +57,18 @@ static llm_engine *bench_load(const char *path, int context, int prepack, double
     return engine;
 }
 
-static struct torq_pack_stats report_pack(int prepack, double load_ms)
+static struct torq_pack_stats report_pack(struct options opts, double load_ms,
+                                          struct dispatch_counts calls)
 {
     struct torq_pack_stats s = torq_pack_stats();
     printf("TORQ_PACK enabled=%d load_ms=%.3f prepack_us=%lu matrices=%lu "
            "prepacked_tiles=%lu reused_tiles=%lu online_tiles=%lu scratch_bytes=%lu\n",
-           prepack, load_ms, s.prepack_us, s.matrices, s.prepacked_tiles,
+           opts.prepack, load_ms, s.prepack_us, s.matrices, s.prepacked_tiles,
            s.reused_tiles, s.online_tiles, s.scratch_bytes);
+    printf("TORQ_GEMM gemm=%d cache=%d q4k_gemm=%lu q6k_gemm=%lu batch_reuses=%lu "
+           "scale_bytes=%lu scale_hits=%lu scale_expansions=%lu\n",
+           opts.gemm, opts.cache, calls.count[TORQ_Q4_GEMM], calls.count[TORQ_Q6_GEMM],
+           s.batch_reuses, s.scale_bytes, s.scale_hits, s.scale_expansions);
     return s;
 }
 
@@ -65,7 +76,7 @@ static struct torq_pack_stats report_pack(int prepack, double load_ms)
  * and FP64 dot products with independently reconstructed activations.
  * Each 256-value activation block uses round-to-nearest-even INT8 and
  * a scale of max(abs(x)) / 127. */
-static int check_fixture(int prepack)
+static int check_fixture(struct options opts)
 {
     const int tokens[] = {1, 5, 9};
     const int positions = sizeof(tokens) / sizeof(*tokens);
@@ -78,15 +89,16 @@ static int check_fixture(int prepack)
         {-28.74943591f, -16.33407371f, 0.29507874f, 0.05501519f, -10.91681616f,
          -2.91223421f, -9.03878644f, 43.58525864f, 0.85831611f, 0.68108409f},
     };
-    static float logits[256];
+    static float single[3][256], triple[3][256];
     double load_ms;
-    llm_engine *engine = bench_load("/etc/toqr/tiny-llama.gguf", 8, prepack, &load_ms);
+    llm_engine *engine = bench_load("/etc/toqr/tiny-llama.gguf", 8, opts, &load_ms);
     if (!engine)
         return 1;
     int ok = llm_config(engine)->n_vocab == 256;
     double max_error = 0.0;
     struct dispatch_counts before = dispatch_counts();
     for (int p = 0; ok && p < positions; ++p) {
+        float *logits = single[p];
         ok = llm_step(engine, tokens[p], p, logits) == 0;
         int best = 0;
         for (int i = 0; ok && i < 256; ++i) {
@@ -109,16 +121,29 @@ static int check_fixture(int prepack)
                        p, indices[i], diff);
         }
     }
+    /* Run the identical positions in one libllm step, including the tied head. */
+    if (ok && (llm_triple(engine, tokens[0], tokens[1], tokens[2], 0, triple[0]) ||
+               memcmp(single, triple, sizeof(single)))) {
+        puts("TORQ batched logits differ from single-token logits");
+        ok = 0;
+    }
     struct dispatch_counts calls = dispatch_delta(before);
-    struct torq_pack_stats s = report_pack(prepack, load_ms);
+    struct torq_pack_stats s = report_pack(opts, load_ms, calls);
     llm_free(engine);
-    /* Each position uses every matrix in this fixture once. */
-    int packing_ok = prepack
+    if (torq_pack_stats().scale_bytes)
+        return 1;
+    const unsigned long visits = s.reused_tiles + s.online_tiles;
+    const unsigned long passes = positions + (opts.gemm ? 1 : positions);
+    int packing_ok = opts.prepack
         ? s.matrices && s.prepacked_tiles && !s.online_tiles &&
-          s.reused_tiles == positions * s.prepacked_tiles
+          s.reused_tiles == passes * s.prepacked_tiles
         : !s.matrices && !s.prepacked_tiles && !s.reused_tiles && s.online_tiles;
-    if (!packing_ok) {
-        puts("TORQ fixture weight packing mismatch");
+    if (!packing_ok || s.scale_expansions + s.scale_hits != visits ||
+        (opts.cache ? (!s.scale_bytes || s.scale_hits != visits) : (s.scale_bytes || s.scale_hits)) ||
+        calls.count[TORQ_Q4_GEMM] != (opts.gemm ? 10 : 0) ||
+        calls.count[TORQ_Q6_GEMM] != (opts.gemm ? 5 : 0) ||
+        s.batch_reuses != (opts.gemm ? 2 * (visits / passes) : 0)) {
+        puts("TORQ fixture packing or GEMM dispatch mismatch");
         ok = 0;
     }
     const enum toqr_op required[] = {TOQR_ADD, TOQR_MUL, TOQR_SILU, TOQR_RMS,
@@ -136,16 +161,25 @@ static int check_fixture(int prepack)
 
 int main(int argc, char **argv)
 {
-    int prepack = 1;
-    if (argc > 1 && !strcmp(argv[argc - 1], "--no-prepack")) {
-        prepack = 0;
+    struct options opts = {1, 1, 1};
+    while (argc > 1) {
+        const char *arg = argv[argc - 1];
+        if (!strcmp(arg, "--no-prepack"))
+            opts.prepack = opts.cache = 0;
+        else if (!strcmp(arg, "--no-gemm"))
+            opts.gemm = 0;
+        else if (!strcmp(arg, "--no-scale-cache"))
+            opts.cache = 0;
+        else
+            break;
         --argc;
     }
     if (argc == 2 && !strcmp(argv[1], "--check"))
-        return toqr_check_quant_gemv() || check_fixture(prepack);
+        return toqr_check_quant_gemv() || check_fixture(opts);
     if ((argc != 3 && argc != 4) || (strcmp(argv[2], "torq-tile") && strcmp(argv[2], "rvv"))) {
-        puts("usage: a210-rvv-bench model.gguf torq-tile [2-96 tokens] [--no-prepack]");
-        puts("       a210-rvv-bench --check [--no-prepack]");
+        puts("usage: a210-rvv-bench model.gguf torq-tile [2-96 tokens] [options]");
+        puts("       a210-rvv-bench --check [options]");
+        puts("options: --no-gemm --no-scale-cache --no-prepack");
         return 1;
     }
     enum { max_tokens = 96 };
@@ -160,10 +194,9 @@ int main(int argc, char **argv)
         tokens = (int)count;
     }
     double load_ms;
-    llm_engine *engine = bench_load(argv[1], 512, prepack, &load_ms);
+    llm_engine *engine = bench_load(argv[1], 512, opts, &load_ms);
     if (!engine)
         return 1;
-    setenv("LLM_PB", "8", 1);
     llm_set_ignore_eos(1);
     /* Match llm --gen's one user turn and greedy sampling. */
     const tok_msg turn = {"user", "Explain in one paragraph why the sky appears blue during the day."};
@@ -174,7 +207,7 @@ int main(int argc, char **argv)
     struct dispatch_counts start = dispatch_counts();
     int rc = llm_chat(engine, &turn, 1, &params, NULL, NULL, &stats);
     struct dispatch_counts calls = dispatch_delta(start);
-    report_pack(prepack, load_ms);
+    report_pack(opts, load_ms, calls);
     if (rc || nids != tokens || stats.gen_tokens != tokens || !stats.decode_steps ||
         stats.prefill_ms <= 0 || stats.decode_ms <= 0 || !calls.count[TOQR_ADD]) {
         printf("TORQ bench incomplete rc=%d tokens=%d tile_launches=%lu q4k=%lu q6k=%lu\n",
