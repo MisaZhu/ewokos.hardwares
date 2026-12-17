@@ -2,8 +2,12 @@ export HW=miyoo
 export ARCH=arm
 export ARCH_VER=v7
 
+# Absolute path of this machine's system tree: a literal '~/work/ewokos'
+# fallback breaks '-I$(DIR)/...' flags (no space after -I), since the shell
+# only tilde-expands at word start, so the include path stays literal.
+MAKEINC_DIR := $(dir $(lastword $(MAKEFILE_LIST)))
 ifeq ($(ewokos),)
-ewokos=~/work/ewokos
+ewokos := $(shell cd $(MAKEINC_DIR)/../../.. && pwd)
 endif
 
 SYS_ROOT_DIR = ${ewokos}/system
