@@ -1416,6 +1416,22 @@ static int imma_slot_lsu_hold(const uint32_t* w, unsigned dst) {
     return 0;
 }
 
+static int op_reads_regs(const uint32_t* w, unsigned d, unsigned n) {
+    uint64_t rd[4], wr[4];
+    unsigned rdp, wrp;
+    s2sets(w, rd, wr, &rdp, &wrp);
+    for (unsigned t = 0; t < n && d + t < 255; t++)
+        if (rd[(d + t) >> 6] & (1ull << ((d + t) & 63)))
+            return 1;
+    return 0;
+}
+
+/* GA10B IMMA result needs a long fixed latency before a consumer reads it;
+ * the emitter's five delay-15 NOPs cover 82 cycles, but moving ALU work into
+ * the shadow and collapsing the old stalls must not bring a D consumer below
+ * this floor. */
+#define IMMA_D_MIN_LAT 82
+
 unsigned nv_fill_imma_slots(nv_asm* a) {
     if (a->n < 7) return 0;
     uint8_t* blocked = calloc(a->n, 1);
@@ -1453,6 +1469,17 @@ unsigned nv_fill_imma_slots(nv_asm* a) {
         }
         if (!valid) continue;
         uint8_t forbidden[256] = {0};
+        uint8_t imma_src[256] = {0};
+        {
+            unsigned ra = (unsigned)nv_get_field(mma, 24, 32);
+            unsigned rb = (unsigned)nv_get_field(mma, 32, 40);
+            if (ra > 251 || rb > 253) { valid = 0; }
+            else {
+                for (unsigned t = 0; t < 4; t++) imma_src[ra + t] = 1;
+                for (unsigned t = 0; t < 2; t++) imma_src[rb + t] = 1;
+            }
+        }
+        if (!valid) continue;
         unsigned elapsed = 7;
         for (unsigned j = k;;) {
             if (nv_get_field(a->w[j], 0, 12) == 0x237) {
@@ -1470,7 +1497,8 @@ unsigned nv_fill_imma_slots(nv_asm* a) {
         for (; count < 5 && k + 6 + count < a->n; count++) {
             unsigned dst, src[3], ns;
             uint32_t* w = a->w[k + 6 + count];
-            if (blocked[k + 6 + count] || !imma_slot_alu(w, &dst, src, &ns) || forbidden[dst])
+            if (blocked[k + 6 + count] || !imma_slot_alu(w, &dst, src, &ns) ||
+                forbidden[dst] || imma_src[dst])
                 break;
             for (unsigned t = 0; t < ns; t++)
                 if (forbidden[src[t]]) valid = 0;
@@ -1480,20 +1508,48 @@ unsigned nv_fill_imma_slots(nv_asm* a) {
             if (!valid) break;
             wait |= (unsigned)nv_get_field(w, 116, 122);
         }
-        for (unsigned j = 0; j < count; j++) {
-            uint32_t w[4];
-            memcpy(w, a->w[k + 6 + j], sizeof(w));
-            unsigned original_wait = (unsigned)nv_get_field(w, 116, 122);
-            nv_set_field(w, 105, 109, 15);
-            nv_set_field(w, 109, 110, 1);
-            nv_set_field(w, 116, 122, wait);
-            memcpy(a->w[k + 1 + j], w, sizeof(w));
-            nv_ctrl c = nv_ctrl_none();
-            c.delay = 1; c.yld = 1; c.wt_mask = original_wait;
-            nv_nop(a->w[k + 6 + j], c);
+        if (count) {
+            unsigned cur_d = (unsigned)nv_get_field(mma, 16, 24);
+            unsigned origD = 0;
+            for (unsigned j = 0; j < count; j++)
+                origD += (unsigned)nv_get_field(a->w[k + 6 + j], 105, 109);
+            unsigned save = origD > count ? origD - count : 0;
+            if (save > 0 && cur_d <= 251) {
+                unsigned d0 = ~0u, dcyc = 0;
+                unsigned lim = k + 6 + count + 64;
+                if (lim > a->n) lim = a->n;
+                for (unsigned p = k; p < lim; p++) {
+                    if (p >= k + 6 + count && op_reads_regs(a->w[p], cur_d, 4)) {
+                        d0 = dcyc;
+                        break;
+                    }
+                    dcyc += (unsigned)nv_get_field(a->w[p], 105, 109);
+                }
+                if (d0 != ~0u) {
+                    unsigned maxsave = d0 > IMMA_D_MIN_LAT ? d0 - IMMA_D_MIN_LAT : 0;
+                    if (save > maxsave) save = maxsave;
+                }
+            }
+            if (save > 0) {
+                unsigned total = origD - save;
+                unsigned rem = total - count;
+                for (unsigned j = 0; j < count; j++) {
+                    uint32_t w[4];
+                    memcpy(w, a->w[k + 6 + j], sizeof(w));
+                    unsigned original_wait = (unsigned)nv_get_field(w, 116, 122);
+                    nv_set_field(w, 105, 109, 15);
+                    nv_set_field(w, 116, 122, wait);
+                    memcpy(a->w[k + 1 + j], w, sizeof(w));
+                    unsigned add = rem > 14 ? 14 : rem;
+                    rem -= add;
+                    nv_ctrl c = nv_ctrl_none();
+                    c.delay = (unsigned char)(1 + add); c.yld = 1; c.wt_mask = original_wait;
+                    nv_nop(a->w[k + 6 + j], c);
+                }
+                moved += count;
+                k += 5 + count;
+            }
         }
-        moved += count;
-        k += 5 + count;
     }
     free(blocked);
     return moved;
