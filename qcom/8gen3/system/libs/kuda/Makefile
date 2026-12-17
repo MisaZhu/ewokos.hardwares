@@ -33,6 +33,10 @@ all: $(KUDA_LIB) $(BSP_LIB) $(IMAGE)
 # gui_sys target builds it after gui/libs installs libg2dclient.
 test: $(TEST) $(GRAPH_TEST)
 
+# Always recurse: the core Makefile owns object staleness.  A plain rule
+# here would never fire once libkuda.a exists, leaving a stale archive whose
+# launch-cfg ABI can mismatch freshly compiled BSP objects.
+.PHONY: $(KUDA_LIB)
 $(KUDA_LIB):
 	$(MAKE) -C $(CORE_DIR) ARCH=$(ARCH) HW=$(HW)
 

@@ -22,6 +22,11 @@ enum {
 /* detect the board through the VPU mailbox (revision property) */
 uint32_t bcm2712_board(void);
 
+/* SoC stepping decoded from the board revision (returns BCM2712_STEP_* from
+   <bcm2712_platform.h>): the revision code has no stepping field, but its
+   PCB revision / board type / memory size separate C (C0/C1) from D0. */
+uint32_t bcm2712_stepping(void);
+
 /* UART reference clock in Hz reported by the firmware, 0 on failure */
 uint32_t bcm2712_uart_clock(void);
 

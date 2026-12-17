@@ -5456,8 +5456,22 @@ int brcm_init(void){
     int ret;
     ret = mmc_hw_reset();
     if (ret) {
-        brcm_log("wlan: mmc_hw_reset failed %d\n", ret);
-        return ret;
+        /* The sd2 pad mux layout depends on the SoC stepping (C0 vs D0) and
+           we cannot read the stepping from user space yet. Probe the other
+           layout once instead of giving up on the radio. */
+        brcm_log("wlan: mmc_hw_reset failed %d on %s, retrying on %s\n", ret,
+                pi5_platform_is_d0() ? "D0" : "C0",
+                pi5_platform_is_d0() ? "C0" : "D0");
+        pi5_platform_set_d0(!pi5_platform_is_d0());
+        pi5_platform_pins();
+        pi5_platform_power_cycle();
+        ret = mmc_hw_reset();
+        if (ret) {
+            brcm_log("wlan: mmc_hw_reset failed %d on both layouts\n", ret);
+            return ret;
+        }
+        brcm_log("wlan: enumerated on %s layout\n",
+                pi5_platform_is_d0() ? "D0" : "C0");
     }
     brcmf_sync_init();
     config_init(NULL);

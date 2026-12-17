@@ -29,9 +29,13 @@ LIB_ARCH_BCM2712_OBJS = $(ARCH)/src/mailbox.o \
 
 ARCH_BCM2712 = $(TARGET_DIR)/lib/libarch_bcm2712.a
 
-$(ARCH_BCM2712): $(LIB_ARCH_BCM2712_OBJS)
+$(ARCH_BCM2712): $(LIB_ARCH_BCM2712_OBJS) $(TARGET_DIR)/include/bcm2712_platform.h
 	$(AR) rs $(ARCH_BCM2712) $(LIB_ARCH_BCM2712_OBJS)
 	cp -r include/* $(TARGET_DIR)/include
+
+$(TARGET_DIR)/include/bcm2712_platform.h: ../../../include/bcm2712_platform.h
+	@mkdir -p $(TARGET_DIR)/include
+	@cp -p $< $@
 
 clean:
 	rm -f $(LIB_ARCH_BCM2712_OBJS)

@@ -116,7 +116,6 @@ static uint32_t tp_check_poll_events(vdevice_t* dev, int fd, int from_pid, fsinf
  */
 static int tp_loop(vdevice_t* dev, void* p) {
     (void)p;
-
     uint16_t press, x, y;
     bsp_gpio_write(8, 1);
     int res = xpt2046_read(&press, &x, &y);

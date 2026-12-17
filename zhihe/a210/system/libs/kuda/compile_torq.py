@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Build the two A210 test executables in an initialized EwokOS SDK."""
+"""Build the A210 RVV test executables in an initialized EwokOS SDK."""
 import os
 from pathlib import Path
 import shlex
@@ -86,7 +86,7 @@ math_names = ("e_exp", "e_expf", "e_pow", "e_powf", "s_copysign", "s_copysignf",
 math_flags = ["-I" + str(math / "include"), "-I" + str(math / "src")]
 math_objs = [obj(n, math / "src" / (n + ".c"), math_flags) for n in math_names]
 link("a210-rvv-check", common + math_objs + [obj("check", here / "check.c")])
-link("a210-rvv-graph", common + math_objs + [obj("graph", here / "graph.c")])
+link("a210-rvv-graph", common + math_objs + [obj("check_graph", here / "graph.c")])
 bench = [obj(n, here / (n + ".c")) for n in ("bench", "check_quant_gemv")]
 link("a210-rvv-bench", common + engine + math_objs + bench)
 for obsolete in ("toqr-check", "toqr-bench"):
