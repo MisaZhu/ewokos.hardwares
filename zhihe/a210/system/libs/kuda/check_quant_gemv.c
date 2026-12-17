@@ -3,6 +3,7 @@
 #include <kuda.h>
 #include <stdint.h>
 #include <math.h>
+#include <string.h>
 #include "toqr.h"
 #include <stdio.h>
 
@@ -58,6 +59,21 @@ static CUresult launch(CUfunction fn, CUdeviceptr dw, CUdeviceptr dx,
 static int within(double diff, double tolerance)
 {
     return diff >= -tolerance && diff <= tolerance;
+}
+
+static int check_readback(CUdeviceptr dw, const uint8_t *expected, size_t size)
+{
+    /* Deliberately cross GGUF block and row boundaries. */
+    uint8_t bytes[512];
+    for (size_t off = 0; off < size; off += sizeof(bytes)) {
+        size_t n = size - off < sizeof(bytes) ? size - off : sizeof(bytes);
+        CHECK_CALL(kuMemcpyDtoH(bytes, dw + off, n));
+        if (memcmp(bytes, expected + off, n)) {
+            printf("TORQ GGUF readback mismatch at offset %lu\n", (unsigned long)off);
+            return 1;
+        }
+    }
+    return 0;
 }
 
 static int check_case(const struct gemv_case *test, CUmodule rvv_mod)
@@ -148,9 +164,77 @@ static int check_case(const struct gemv_case *test, CUmodule rvv_mod)
         printf("TORQ %s accepted a malformed K or short buffer\n", test->kernel_name);
         return 1;
     }
+    CHECK_CALL(kuMemFree(weight_base));
+
+    /* libllm prepacks whole tensors. A tied output matrix is also read
+     * as individual embedding rows, directly or through a device copy. */
+    CUfunction prepack, row_fn;
+    CHECK_CALL(kuModuleGetFunction(&prepack, rvv_mod, "k3_prepack"));
+    CHECK_CALL(kuModuleGetFunction(&row_fn, rvv_mod,
+                                   test->type == GGML_TYPE_Q4_K ? "q4k_row" : "q6k_row"));
+    CHECK_CALL(kuMemAlloc(&dw, weight_bytes));
+    CHECK_CALL(kuMemcpyHtoD(dw, weights, weight_bytes));
+    int n = rows, type = (int)test->type;
+    void *args[] = {&dw, &n, &k, &type};
+    struct torq_pack_stats before = torq_pack_stats();
+    for (int i = 0; i < 2; ++i)
+        CHECK_CALL(kuLaunchKernel(prepack, 1, 1, 1, 1, 1, 1, 0, NULL, args, NULL));
+    CHECK_CALL(kuMemcpyDtoD(dw, dw, weight_bytes));
+    CHECK_CALL(kuMemsetD8(dw, 0, 0));
+    if (kuMemcpyDtoD(dw, dx, weight_bytes) != KUDA_ERROR_INVALID_VALUE)
+        return 1; /* the shorter source must not invalidate packed weights */
+    uint8_t copied[max_block_size * (max_cols / block_cols)];
+    for (int i = 0; i < rows; ++i) {
+        size_t offset = (size_t)i * row_bytes;
+        CHECK_CALL(kuMemcpyDtoD(dx, dw + offset, row_bytes));
+        CHECK_CALL(kuMemcpyDtoH(copied, dx, row_bytes));
+        void *row_args[] = {&dw, &dx, &i, &k};
+        CHECK_CALL(kuLaunchKernel(row_fn, 1, 1, 1, 64, 1, 1, 0, NULL, row_args, NULL));
+        CHECK_CALL(kuMemcpyDtoH(quant_input, dx, input_bytes));
+        if (memcmp(copied, weights + offset, row_bytes) ||
+            ggml_dequantize(test->type, weights + offset, decoded, k) != 0 ||
+            memcmp(decoded, quant_input, input_bytes)) {
+            printf("TORQ %s packed embedding mismatch row=%d K=%d\n", test->kernel_name, i, k);
+            return 1;
+        }
+    }
+    CHECK_CALL(kuMemcpyHtoD(dx, x, input_bytes));
+    CHECK_CALL(kuMemsetD8(dy, 0, sizeof(rvv)));
+    CHECK_CALL(launch(rvv_fn, dw, dx, dy, rows, k));
+    CHECK_CALL(kuMemcpyDtoH(decoded, dy, sizeof(rvv)));
+    struct torq_pack_stats after = torq_pack_stats();
+    if (memcmp(decoded, rvv, sizeof(rvv)) || after.matrices != before.matrices + 1 ||
+        after.reused_tiles <= before.reused_tiles || after.online_tiles != before.online_tiles ||
+        after.reused_tiles - before.reused_tiles != after.prepacked_tiles - before.prepacked_tiles) {
+        printf("TORQ %s prepack or reuse failed K=%d\n", test->kernel_name, k);
+        return 1;
+    }
+
+    /* A partial upload must preserve the surrounding GGUF bytes. */
+    if (check_readback(dw, weights, weight_bytes))
+        return 1;
+    CHECK_CALL(kuLaunchKernel(prepack, 1, 1, 1, 1, 1, 1, 0, NULL, args, NULL));
+    size_t pos = weight_bytes - row_bytes + 17;
+    weights[pos] ^= 0xff;
+    CHECK_CALL(kuMemcpyHtoD(dw + pos, weights + pos, 1));
+    if (check_readback(dw, weights, weight_bytes))
+        return 1;
+
+    /* Exercise overlapping copies and both memset widths on packed data. */
+    CHECK_CALL(kuLaunchKernel(prepack, 1, 1, 1, 1, 1, 1, 0, NULL, args, NULL));
+    CHECK_CALL(kuMemcpyDtoD(dw + 1, dw, row_bytes));
+    memmove(weights + 1, weights, row_bytes);
+    CHECK_CALL(kuLaunchKernel(prepack, 1, 1, 1, 1, 1, 1, 0, NULL, args, NULL));
+    CHECK_CALL(kuMemsetD32(dw + 4, 0xa5a5a5a5, 2));
+    memset(weights + 4, 0xa5, 8);
+    CHECK_CALL(kuLaunchKernel(prepack, 1, 1, 1, 1, 1, 1, 0, NULL, args, NULL));
+    CHECK_CALL(kuMemsetD8(dw + 17, 0x5a, 7));
+    memset(weights + 17, 0x5a, 7);
+    if (check_readback(dw, weights, weight_bytes))
+        return 1;
+    CHECK_CALL(kuMemFree(dw));
     CHECK_CALL(kuMemFree(dy));
     CHECK_CALL(kuMemFree(dx));
-    CHECK_CALL(kuMemFree(weight_base));
     return 0;
 }
 

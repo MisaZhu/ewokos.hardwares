@@ -3,6 +3,9 @@
 #include <riscv_vector.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
 
 /* KUDA_SIM exposes the existing GGML block-layout helpers as C functions. */
 #include "quant.h"
@@ -53,10 +56,8 @@ static void quantize_activation(const float *x, struct activation_tile *tile)
     }
 }
 
-/* GGUF Q4_K shares each byte between two groups. TORQ-Tile stores a pair
- * from the same group in one byte and interleaves output rows. */
-static void pack_q4(const uint8_t *src, size_t stride, size_t nr, uint8_t *packed,
-                    float *scale, float *real_zero)
+static void scales_q4(const uint8_t *src, size_t stride, size_t nr,
+                      float *scale, float *real_zero)
 {
     for (size_t row = 0; row < nr; ++row) {
         const uint8_t *block = src + row * stride;
@@ -69,6 +70,12 @@ static void pack_q4(const uint8_t *src, size_t stride, size_t nr, uint8_t *packe
             real_zero[row * Q4_GROUPS + g] = dmin * qm;
         }
     }
+}
+
+/* GGUF Q4_K shares each byte between two groups. TORQ-Tile stores a pair
+ * from the same group in one byte and interleaves output rows. */
+static void pack_q4(const uint8_t *src, size_t stride, size_t nr, uint8_t *packed)
+{
     for (size_t g = 0; g < Q4_GROUPS; g += 2) {
         const uint8_t *group = src + 16 + (g / 2) * Q4_GROUP;
         uint8_t *dst = packed + g * (Q4_GROUP / 2) * nr;
@@ -91,19 +98,22 @@ static vuint8m1_t high_crumb(vuint8m1_t bits, unsigned shift, size_t nr)
     return __riscv_vand_vx_u8m1(__riscv_vsrl_vx_u8m1(bits, shift, nr), 3, nr);
 }
 
-/* GGUF Q6_K groups lower nibbles and high pairs separately across slots.
- * TORQ-Tile keeps each 16-code group compact as eight low bytes and four
- * high bytes per row. The unsigned codes represent signed values plus 32. */
-static void pack_q6(const uint8_t *src, size_t stride, size_t nr, uint8_t *packed,
-                    float *scale)
+static void scales_q6(const uint8_t *src, size_t stride, size_t nr, float *scale)
 {
     for (size_t row = 0; row < nr; ++row) {
         const uint8_t *block = src + row * stride;
-        const float d = qk_h2f(qk_rd16(block + 208));
-        const int8_t *scales = (const int8_t *)(block + 192);
+        const float d = qk_h2f(qk_rd16(block + 16));
+        const int8_t *scales = (const int8_t *)block;
         for (size_t g = 0; g < Q6_GROUPS; ++g)
             scale[row * Q6_GROUPS + g] = d * (float)scales[g];
     }
+}
+
+/* GGUF Q6_K groups lower nibbles and high pairs separately across slots.
+ * TORQ-Tile keeps each 16-code group compact as eight low bytes and four
+ * high bytes per row. The unsigned codes represent signed values plus 32. */
+static void pack_q6(const uint8_t *src, size_t stride, size_t nr, uint8_t *packed)
+{
     for (size_t g = 0; g < Q6_GROUPS; ++g) {
         const size_t half = g / 8;
         const size_t slot = (g % 8) / 2;
@@ -137,11 +147,167 @@ static void pack_q6(const uint8_t *src, size_t stride, size_t nr, uint8_t *packe
     }
 }
 
-void toqr_rvv_q4k_gemv(const void *weights, const float *x, float *y, int rows, int cols)
+static int prepack_enabled = 1;
+static struct torq_pack_stats stats;
+
+void torq_set_prepack(int enabled)
+{
+    prepack_enabled = enabled;
+    stats = (struct torq_pack_stats){0};
+}
+
+struct torq_pack_stats torq_pack_stats(void)
+{
+    return stats;
+}
+
+static void count_tiles(size_t rows, size_t blocks, size_t lanes, int prepacked)
+{
+    const size_t tiles = ((rows + lanes - 1) / lanes) * blocks;
+    if (prepacked)
+        stats.reused_tiles += tiles;
+    else
+        stats.online_tiles += tiles;
+}
+
+static unsigned long now_us(void)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts))
+        return 0;
+    return (unsigned long)ts.tv_sec * 1000000 + ts.tv_nsec / 1000;
+}
+
+/* Keep each group of up to 'lanes' rows in the original byte range. Each
+ * K-block contains interleaved codes followed by the original per-row
+ * metadata. Expanding scales only for the active tile avoids a second
+ * model-sized allocation and preserves every bit for KUDA copies. */
+void torq_prepack(void *data, struct torq_layout *layout, size_t rows,
+                  size_t stride, size_t block_bytes)
+{
+    if (!prepack_enabled || layout->rows)
+        return;
+    const size_t lanes = __riscv_vsetvl_e8m1(TILE_ROWS);
+    const size_t bytes = (rows < lanes ? rows : lanes) * stride;
+    if (bytes > 256 * 1024)
+        return;
+    unsigned long start = now_us();
+    uint8_t *tmp = malloc(bytes);
+    if (!tmp)
+        return;
+    const int q4 = block_bytes == TOQR_Q4_K_BYTES;
+    const size_t codes = q4 ? 128 : 192;
+    const size_t meta = block_bytes - codes;
+    for (size_t r = 0; r < rows; r += lanes) {
+        size_t nr = rows - r < lanes ? rows - r : lanes;
+        uint8_t *group = (uint8_t *)data + r * stride;
+        for (size_t k = 0; k < stride; k += block_bytes) {
+            const uint8_t *src = group + k;
+            uint8_t *tile = tmp + k * nr;
+            if (q4)
+                pack_q4(src, stride, nr, tile);
+            else
+                pack_q6(src, stride, nr, tile);
+            for (size_t i = 0; i < nr; ++i)
+                memcpy(tile + codes * nr + i * meta, src + i * stride + (q4 ? 0 : 192), meta);
+            ++stats.prepacked_tiles;
+        }
+        memcpy(group, tmp, nr * stride);
+    }
+    free(tmp);
+    *layout = (struct torq_layout){rows, stride, block_bytes, lanes};
+    ++stats.matrices;
+    if (stats.scratch_bytes < bytes)
+        stats.scratch_bytes = bytes;
+    unsigned long end = now_us();
+    if (start && end >= start)
+        stats.prepack_us += end - start;
+}
+
+/* Reverse the code permutation for a single GGUF block. In particular,
+ * libllm copies one embedding row from a tied output matrix per token. */
+static void unpack_block(const uint8_t *src, size_t nr, size_t lane,
+                         size_t block_bytes, uint8_t *dst)
+{
+    if (block_bytes == TOQR_Q4_K_BYTES) {
+        memcpy(dst, src + nr * 128 + lane * 16, 16);
+        for (size_t g = 0; g < 4; ++g) {
+            const uint8_t *pair = src + g * 32 * nr + lane;
+            for (size_t p = 0; p < 16; ++p) {
+                uint8_t lo = pair[p * nr], hi = pair[(16 + p) * nr];
+                dst[16 + g * 32 + 2 * p] = (lo & 15) | (hi << 4);
+                dst[17 + g * 32 + 2 * p] = (lo >> 4) | (hi & 240);
+            }
+        }
+        return;
+    }
+    memset(dst, 0, 192);
+    memcpy(dst + 192, src + nr * 192 + lane * 18, 18);
+    for (size_t g = 0; g < Q6_GROUPS; ++g) {
+        const size_t slot = (g % 8) / 2;
+        const size_t offset = (g % 2) * Q6_GROUP;
+        uint8_t *low = dst + (g / 8) * 64 + (slot % 2) * 32 + offset;
+        uint8_t *high = dst + 128 + (g / 8) * 32 + offset;
+        const uint8_t *codes = src + g * Q6_GROUP_BYTES * nr + lane;
+        for (size_t i = 0; i < Q6_GROUP; ++i) {
+            uint8_t lo = codes[(i / 2) * nr] >> (4 * (i % 2));
+            uint8_t hi = codes[(8 + i / 4) * nr] >> (2 * (i % 4));
+            low[i] |= (lo & 15) << (4 * (slot / 2));
+            high[i] |= (hi & 3) << (2 * slot);
+        }
+    }
+}
+
+void torq_read_gguf(const void *data, const struct torq_layout *layout,
+                    size_t offset, void *out, size_t bytes)
+{
+    const size_t stride = layout->stride, lanes = layout->lanes;
+    const size_t block = layout->block_bytes;
+    uint8_t raw[TOQR_Q6_K_BYTES];
+    uint8_t *dst = out;
+    while (bytes) {
+        const size_t row = offset / stride;
+        const size_t first = row - row % lanes;
+        const size_t left = layout->rows - first;
+        const size_t nr = left < lanes ? left : lanes;
+        const size_t skip = offset % block;
+        const size_t k = offset % stride - skip;
+        const uint8_t *tile = (const uint8_t *)data + first * stride + k * nr;
+        unpack_block(tile, nr, row - first, block, raw);
+        size_t n = bytes < block - skip ? bytes : block - skip;
+        memcpy(dst, raw + skip, n);
+        dst += n;
+        bytes -= n;
+        offset += n;
+    }
+}
+
+/* A write or an incompatible view ends reuse. Allocate before changing
+ * any bytes, so even a failed restore leaves a valid packed allocation. */
+int torq_restore(void *data, struct torq_layout *layout)
+{
+    size_t rows = layout->rows, lanes = layout->lanes;
+    uint8_t *tmp = malloc((rows < lanes ? rows : lanes) * layout->stride);
+    if (!tmp)
+        return 0;
+    for (size_t r = 0; r < rows; r += lanes) {
+        size_t nr = rows - r < lanes ? rows - r : lanes;
+        size_t offset = r * layout->stride;
+        torq_read_gguf(data, layout, offset, tmp, nr * layout->stride);
+        memcpy((uint8_t *)data + offset, tmp, nr * layout->stride);
+    }
+    free(tmp);
+    *layout = (struct torq_layout){0};
+    return 1;
+}
+
+void toqr_rvv_q4k_gemv(const void *weights, const float *x, float *y,
+                       int rows, int cols, int prepacked)
 {
     const size_t blocks = (size_t)cols / TOQR_K_BLOCK;
     const size_t stride = blocks * TOQR_Q4_K_BYTES;
     const size_t lanes = __riscv_vsetvl_e8m1(TILE_ROWS);
+    count_tiles(rows, blocks, lanes, prepacked);
     const float inf = __builtin_inff();
     struct activation_tile activation;
     uint8_t packed[TILE_ROWS * (TOQR_K_BLOCK / 2)];
@@ -163,21 +329,32 @@ void toqr_rvv_q4k_gemv(const void *weights, const float *x, float *y, int rows, 
         for (size_t r = 0; r < (size_t)rows; r += lanes) {
             size_t left = (size_t)rows - r;
             size_t nr = left < lanes ? left : lanes;
-            const uint8_t *src = (const uint8_t *)weights + r * stride + b * TOQR_Q4_K_BYTES;
-            pack_q4(src, stride, nr, packed, scale, real_zero);
+            const uint8_t *group = (const uint8_t *)weights + r * stride;
+            const uint8_t *codes;
+            if (prepacked) {
+                codes = group + b * nr * TOQR_Q4_K_BYTES;
+                scales_q4(codes + nr * 128, 16, nr, scale, real_zero);
+            } else {
+                const uint8_t *src = group + b * TOQR_Q4_K_BYTES;
+                scales_q4(src, stride, nr, scale, real_zero);
+                pack_q4(src, stride, nr, packed);
+                codes = packed;
+            }
             /* Single-activation GEMV already matches upstream packed A. */
             tqt_run_gemm_1xnbias_clamp_f32_qsi8d256p_qau4c32p_4x1vl_rvv(
-                1, nr, TOQR_K_BLOCK, activation.codes, TOQR_K_BLOCK, 0, packed, TOQR_K_BLOCK, 0,
+                1, nr, TOQR_K_BLOCK, activation.codes, TOQR_K_BLOCK, 0, codes, TOQR_K_BLOCK, 0,
                 b ? y + r : NULL, nr, y + r, nr, NULL, -inf, inf, &params);
         }
     }
 }
 
-void toqr_rvv_q6k_gemv(const void *weights, const float *x, float *y, int rows, int cols)
+void toqr_rvv_q6k_gemv(const void *weights, const float *x, float *y,
+                       int rows, int cols, int prepacked)
 {
     const size_t blocks = (size_t)cols / TOQR_K_BLOCK;
     const size_t stride = blocks * TOQR_Q6_K_BYTES;
     const size_t lanes = __riscv_vsetvl_e8m1(TILE_ROWS);
+    count_tiles(rows, blocks, lanes, prepacked);
     const float inf = __builtin_inff();
     struct activation_tile activation;
     uint8_t packed[TILE_ROWS * Q6_GROUPS * Q6_GROUP_BYTES];
@@ -196,10 +373,19 @@ void toqr_rvv_q6k_gemv(const void *weights, const float *x, float *y, int rows, 
         for (size_t r = 0; r < (size_t)rows; r += lanes) {
             size_t left = (size_t)rows - r;
             size_t nr = left < lanes ? left : lanes;
-            const uint8_t *src = (const uint8_t *)weights + r * stride + b * TOQR_Q6_K_BYTES;
-            pack_q6(src, stride, nr, packed, scale);
+            const uint8_t *group = (const uint8_t *)weights + r * stride;
+            const uint8_t *codes;
+            if (prepacked) {
+                codes = group + b * nr * TOQR_Q6_K_BYTES;
+                scales_q6(codes + nr * 192, 18, nr, scale);
+            } else {
+                const uint8_t *src = group + b * TOQR_Q6_K_BYTES;
+                scales_q6(src + 192, stride, nr, scale);
+                pack_q6(src, stride, nr, packed);
+                codes = packed;
+            }
             tqt_run_gemm_1xnbias_clamp_f32_qsi8d256p_qsi6c16p_4x1vl_rvv(
-                1, nr, TOQR_K_BLOCK, activation.codes, TOQR_K_BLOCK, 0, packed, TOQR_K_BLOCK, 0,
+                1, nr, TOQR_K_BLOCK, activation.codes, TOQR_K_BLOCK, 0, codes, TOQR_K_BLOCK, 0,
                 b ? y + r : NULL, nr, y + r, nr, NULL, -inf, inf, &params);
         }
     }

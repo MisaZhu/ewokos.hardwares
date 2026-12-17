@@ -17,12 +17,18 @@ libllm → kuLaunchKernel → TORQ → TORQ-Tile and RVV operators → A210 CPU
 | GQA | RVV dot products and value accumulation, with TORQ-Tile vector exponential for softmax |
 | RMSNorm, RoPE and Q4_K/Q6_K embedding lookup | RVV kernels for libllm's tensor layouts |
 
-The build compiles the needed TORQ-Tile sources at the pinned revision
-below. The original GGUF weights stay compressed in memory. For GEMV,
-TORQ converts a tile at a time to TORQ-Tile's layout and dynamically
-quantizes activations to INT8 per 256 values. It accumulates the output
-in FP32. Prefill calls GEMV for each input vector. The Llama module
-has no portable C dispatch fallback. The executables report no compute
+After uploading the model, libllm calls `k3_prepack` for fixed weights.
+TORQ interleaves Q4_K and Q6_K codes once in the device allocation.
+The compressed scales and minima stay alongside the codes. This preserves
+the original byte count and leaves the GGUF file unchanged. Reads of a
+tied embedding recover just the requested bytes. A write or an incompatible
+matrix view restores the allocation's GGUF layout.
+
+Conversion uses one group of rows as scratch, capped at 256 KiB.
+Suballocations, oversized groups and allocation failures keep the original
+per-tile RVV packing path. Both paths expand scales for the current tile,
+quantize each 256-value activation block to INT8 and accumulate in FP32.
+Prefill calls GEMV for each input vector. The executables report no compute
 device if RVV is unavailable.
 
 ## Build the board image
@@ -59,6 +65,7 @@ serial login prompt enter `guest`, then run the following commands.
 /bin/a210-rvv-check
 /bin/a210-rvv-graph
 /bin/a210-rvv-bench --check
+/bin/a210-rvv-bench --check --no-prepack
 ```
 
 The first command checks 259 TORQ-Tile vector adds, including the tail
@@ -68,7 +75,8 @@ against GGUF dequantization and an independent double-precision dot
 product using independently reconstructed INT8 activations. It then
 checks sampled logits and the top token at three positions of a
 two-layer Llama fixture against an independent INT8-activation
-reference. It also checks the RVV dispatch counts.
+reference. Both commands check the two layouts, embedding reads and partial
+writes. The flag selects the original layout for the Llama fixture.
 
 ```text
 TORQ_VEC_ADD_OK vec_add count=259 launches=2
@@ -127,10 +135,24 @@ a 512-token context and the article's English sky prompt.
 
 ```sh
 /bin/a210-rvv-bench /models/model.gguf torq-tile 2
-/bin/a210-rvv-bench /models/model.gguf torq-tile
+/bin/a210-rvv-bench /models/model.gguf torq-tile 96 --no-prepack
+/bin/a210-rvv-bench /models/model.gguf torq-tile 96
 ```
 
-Save the `TORQ_IDS` and `TORQ_BENCH` lines. The latter reports separate
+Compare `TORQ_IDS` for the two 96-token runs before comparing speed. The
+IDs should match exactly. Save `TORQ_PACK` and `TORQ_BENCH` from each run.
+
+| `TORQ_PACK` field | Meaning |
+| --- | --- |
+| `load_ms`, `prepack_us` | Total model load time in ms, including the one-time conversion measured in µs |
+| `matrices`, `prepacked_tiles` | Matrices and tiles converted at load time |
+| `reused_tiles`, `online_tiles` | GEMV tiles read directly and tiles repacked during inference |
+| `scratch_bytes` | Largest temporary row group used during conversion |
+
+With the model above, expect 113 matrices and zero online tiles when
+prepacking succeeds. With `--no-prepack`, all GEMV tiles are packed online.
+The two runs should exchange `reused_tiles` and `online_tiles` counts.
+`TORQ_BENCH` reports separate
 prefill and decode tokens/s. `tile_launches`, `q4k_rvv_launches` and
 `q6k_rvv_launches` should all be positive for this GGUF. Dynamic INT8
 activation quantization can change logits and generated tokens. Record

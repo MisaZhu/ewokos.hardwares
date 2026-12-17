@@ -5,18 +5,19 @@
 #include "llama_ops_rvv.h"
 #include <ewoksys/sys.h>
 #include <ewoksys/syscall.h>
+#include <gguf.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
-/* All allocations live in the address space of the invoking process. Keep
- * the core's synchronous host allocator, copies, streams and event timing.
- * Track its extents so a native launch can check the entire tensor range. */
+/* The synchronous host allocator returns process-local addresses. Keep the
+ * physical layout with its owning allocation, including across graph replay. */
 struct span {
     struct span *next;
     CUcontext owner;
     CUdeviceptr base;
     size_t bytes;
+    struct torq_layout layout;
 };
 
 static struct span *spans;
@@ -54,7 +55,7 @@ static CUresult alloc_span(CUcontext ctx, CUdeviceptr *address, size_t bytes)
         free(span);
         return r;
     }
-    *span = (struct span){spans, ctx, *address, bytes};
+    *span = (struct span){spans, ctx, *address, bytes, {0}};
     spans = span;
     return KUDA_SUCCESS;
 }
@@ -89,16 +90,84 @@ static CUresult destroy_ctx(CUcontext ctx)
     return toqr_host_services()->ctx_destroy(ctx);
 }
 
-static int contains(CUcontext ctx, CUdeviceptr address, size_t bytes, size_t alignment)
+static struct span *find_span(CUcontext ctx, CUdeviceptr address, size_t bytes)
 {
-    if (address % alignment)
-        return 0;
-    for (const struct span *s = spans; s; s = s->next) {
+    for (struct span *s = spans; s; s = s->next) {
         if (s->owner == ctx && bytes <= s->bytes && address >= s->base &&
             address - s->base <= s->bytes - bytes)
-            return 1;
+            return s;
     }
-    return 0;
+    return NULL;
+}
+
+static CUresult raw_span(struct span *s)
+{
+    if (!s)
+        return KUDA_ERROR_INVALID_VALUE;
+    if (s->layout.rows && !torq_restore((void *)(uintptr_t)s->base, &s->layout))
+        return KUDA_ERROR_OUT_OF_MEMORY;
+    return KUDA_SUCCESS;
+}
+
+static CUresult prepare_write(struct span *s, size_t bytes)
+{
+    if (!s)
+        return KUDA_ERROR_INVALID_VALUE;
+    if (!bytes)
+        return KUDA_SUCCESS;
+    /* A complete overwrite does not need the previous contents. */
+    if (bytes == s->bytes)
+        s->layout = (struct torq_layout){0};
+    return raw_span(s);
+}
+
+/* Device copies expose the original GGUF byte stream. Reads, including
+ * one-row embedding copies, leave the rest of the matrix packed. */
+static CUresult copy_from(const struct span *s, void *dst, CUdeviceptr src, size_t n)
+{
+    if (!s)
+        return KUDA_ERROR_INVALID_VALUE;
+    if (s->layout.rows)
+        torq_read_gguf((const void *)(uintptr_t)s->base, &s->layout, src - s->base, dst, n);
+    else
+        memmove(dst, (const void *)(uintptr_t)src, n);
+    return KUDA_SUCCESS;
+}
+
+static CUresult copy_d2h(CUcontext ctx, void *dst, CUdeviceptr src, size_t n)
+{
+    return copy_from(find_span(ctx, src, n), dst, src, n);
+}
+
+static CUresult copy_d2d(CUcontext ctx, CUdeviceptr dst, CUdeviceptr src, size_t n)
+{
+    struct span *s = find_span(ctx, src, n);
+    if (!s)
+        return KUDA_ERROR_INVALID_VALUE;
+    if (src == dst)
+        return KUDA_SUCCESS;
+    CUresult rc = prepare_write(find_span(ctx, dst, n), n);
+    return rc ? rc : copy_from(s, (void *)(uintptr_t)dst, src, n);
+}
+
+static CUresult copy_h2d(CUcontext ctx, CUdeviceptr dst, const void *src, size_t n)
+{
+    CUresult rc = prepare_write(find_span(ctx, dst, n), n);
+    return rc ? rc : toqr_host_services()->memcpy_h2d(ctx, dst, src, n);
+}
+
+static CUresult set_d8(CUcontext ctx, CUdeviceptr dst, unsigned char value, size_t n)
+{
+    CUresult rc = prepare_write(find_span(ctx, dst, n), n);
+    return rc ? rc : toqr_host_services()->memset_d8(ctx, dst, value, n);
+}
+
+static CUresult set_d32(CUcontext ctx, CUdeviceptr dst, unsigned int value, size_t n)
+{
+    if (n > SIZE_MAX / 4 || (dst & 3))
+        return KUDA_ERROR_INVALID_VALUE;
+    CUresult rc = prepare_write(find_span(ctx, dst, n * 4), n * 4);
+    return rc ? rc : toqr_host_services()->memset_d32(ctx, dst, value, n);
 }
 
 static CUresult device_name(CUdevice dev, char *dest, int len)
@@ -129,6 +198,7 @@ static const struct operator_abi operators[TOQR_OP_COUNT] = {
     [TOQR_NEOX]       = {"rope_neox",            6, {8, 4, 4, 4, 4, 4}},
     [TOQR_NEOX_SCALE] = {"rope_neox_scaled",     7, {8, 4, 4, 4, 4, 4, 8}},
     [TOQR_GQA]        = {"attention_decode_gqa", 10, {8, 8, 8, 8, 4, 4, 4, 4, 4, 4}},
+    [TORQ_PREPACK]    = {"k3_prepack",           4, {8, 4, 4, 4}},
 };
 
 static void describe(struct kuda_kernel_info *kernel, const struct operator_abi *op)
@@ -195,8 +265,8 @@ static int overlaps(CUdeviceptr a, size_t a_bytes, CUdeviceptr b, size_t b_bytes
 
 static int float_span(CUcontext ctx, CUdeviceptr addr, size_t count)
 {
-    return count <= SIZE_MAX / sizeof(float) &&
-           contains(ctx, addr, count * sizeof(float), _Alignof(float));
+    return !(addr % _Alignof(float)) && count <= SIZE_MAX / sizeof(float) &&
+           raw_span(find_span(ctx, addr, count * sizeof(float))) == KUDA_SUCCESS;
 }
 
 static const float *input(CUdeviceptr address)
@@ -266,6 +336,27 @@ static size_t quant_row_bytes(enum toqr_op op, int cols)
     return (size_t)(cols / TOQR_K_BLOCK) * bytes;
 }
 
+/* libllm issues this optional hint after upload. Shared suballocations and
+ * unsupported formats retain their ordinary layout. */
+static CUresult launch_prepack(CUcontext ctx, const uint8_t *args)
+{
+    CUdeviceptr w = read_ptr(args, 0);
+    int rows = read_int(args, 8), cols = read_int(args, 12), type = read_int(args, 16);
+    if (type != GGML_TYPE_Q4_K && type != GGML_TYPE_Q6_K)
+        return KUDA_SUCCESS;
+    if (rows <= 0 || cols <= 0 || cols % TOQR_K_BLOCK)
+        return KUDA_ERROR_INVALID_VALUE;
+    size_t block = type == GGML_TYPE_Q4_K ? TOQR_Q4_K_BYTES : TOQR_Q6_K_BYTES;
+    size_t stride = (size_t)(cols / TOQR_K_BLOCK) * block;
+    size_t bytes = (size_t)rows * stride;
+    struct span *s = find_span(ctx, w, bytes);
+    if (!s)
+        return KUDA_ERROR_INVALID_VALUE;
+    if (s->bytes == bytes)
+        torq_prepack((void *)(uintptr_t)w, &s->layout, rows, stride, block);
+    return KUDA_SUCCESS;
+}
+
 static CUresult launch_gemv(CUcontext ctx, enum toqr_op op, const uint8_t *args)
 {
     const int fp32 = op == TOQR_FP32_GEMV;
@@ -280,11 +371,23 @@ static CUresult launch_gemv(CUcontext ctx, enum toqr_op op, const uint8_t *args)
     size_t w_bytes = (size_t)rows * row_bytes;
     size_t x_bytes = (size_t)cols * sizeof(float);
     size_t y_bytes = (size_t)rows * sizeof(float);
-    if (!contains(ctx, w, w_bytes, fp32 ? _Alignof(float) : 1) ||
+    struct span *s = find_span(ctx, w, w_bytes);
+    if (!s || (fp32 && w % _Alignof(float)) ||
         !float_span(ctx, x, cols) || !float_span(ctx, y, rows) ||
         overlaps(y, y_bytes, w, w_bytes) || overlaps(y, y_bytes, x, x_bytes))
         return KUDA_ERROR_INVALID_VALUE;
 
+    /* Large projections can be split at whole row-group boundaries. */
+    const struct torq_layout *layout = &s->layout;
+    if (layout->rows && (fp32 || layout->stride != row_bytes ||
+        layout->block_bytes != quant_row_bytes(op, TOQR_K_BLOCK) ||
+        (w - s->base) % (layout->lanes * row_bytes) ||
+        ((size_t)rows % layout->lanes && w - s->base + w_bytes != s->bytes))) {
+        CUresult rc = raw_span(s);
+        if (rc)
+            return rc;
+    }
+    const int prepacked = layout->rows != 0;
     if (fp32) {
         CUdeviceptr bias = read_ptr(args, 16);
         if (bias && (!float_span(ctx, bias, rows) ||
@@ -292,9 +395,9 @@ static CUresult launch_gemv(CUcontext ctx, enum toqr_op op, const uint8_t *args)
             return KUDA_ERROR_INVALID_VALUE;
         toqr_rvv_gemv(input(w), input(x), input(bias), output(y), rows, cols);
     } else if (op == TOQR_Q4_GEMV) {
-        toqr_rvv_q4k_gemv((const void *)(uintptr_t)w, input(x), output(y), rows, cols);
+        toqr_rvv_q4k_gemv((const void *)(uintptr_t)w, input(x), output(y), rows, cols, prepacked);
     } else {
-        toqr_rvv_q6k_gemv((const void *)(uintptr_t)w, input(x), output(y), rows, cols);
+        toqr_rvv_q6k_gemv((const void *)(uintptr_t)w, input(x), output(y), rows, cols, prepacked);
     }
     return KUDA_SUCCESS;
 }
@@ -308,16 +411,26 @@ static CUresult launch_row(CUcontext ctx, enum toqr_op op,
         return KUDA_ERROR_INVALID_VALUE;
     size_t row_bytes = quant_row_bytes(op, cols);
     size_t end = ((size_t)row + 1) * row_bytes;
-    if (!contains(ctx, w, end, 1) || !float_span(ctx, y, cols) ||
+    struct span *s = find_span(ctx, w, end);
+    if (!s || !float_span(ctx, y, cols) ||
         overlaps(y, (size_t)cols * sizeof(float), w + end - row_bytes, row_bytes))
         return KUDA_ERROR_INVALID_VALUE;
     const uint8_t *packed = (const uint8_t *)(uintptr_t)(w + end - row_bytes);
     size_t blocks = (size_t)cols / TOQR_K_BLOCK;
     int active_cols = threads < blocks ? (int)threads * TOQR_K_BLOCK : cols;
-    if (op == TOQR_Q4_ROW)
-        toqr_rvv_q4k_row(packed, output(y), active_cols);
-    else
-        toqr_rvv_q6k_row(packed, output(y), active_cols);
+    void (*decode)(const uint8_t *, float *, int) =
+        op == TOQR_Q4_ROW ? toqr_rvv_q4k_row : toqr_rvv_q6k_row;
+    if (!s->layout.rows) {
+        decode(packed, output(y), active_cols);
+    } else {
+        uint8_t raw[TOQR_Q6_K_BYTES];
+        size_t offset = w - s->base + end - row_bytes;
+        size_t block = quant_row_bytes(op, TOQR_K_BLOCK);
+        for (int i = 0; i < active_cols; i += TOQR_K_BLOCK, offset += block) {
+            torq_read_gguf((const void *)(uintptr_t)s->base, &s->layout, offset, raw, block);
+            decode(raw, output(y) + i, TOQR_K_BLOCK);
+        }
+    }
     return KUDA_SUCCESS;
 }
 
@@ -381,6 +494,9 @@ static CUresult launch(CUcontext ctx, CUfunction f, const struct kuda_launch_cfg
     uint64_t threads = (uint64_t)cfg->grid[0] * cfg->block[0];
     CUresult result;
     switch (op) {
+    case TORQ_PREPACK:
+        result = launch_prepack(ctx, cfg->params);
+        break;
     case TOQR_ADD:
     case TOQR_MUL:
     case TOQR_SILU:
@@ -463,6 +579,11 @@ const struct kuda_backend *kuda_backend_bsp(void)
     ops.module_load = refuse_sim_module;
     ops.mem_alloc = alloc_span;
     ops.mem_free = free_span;
+    ops.memcpy_h2d = copy_h2d;
+    ops.memcpy_d2h = copy_d2h;
+    ops.memcpy_d2d = copy_d2d;
+    ops.memset_d8 = set_d8;
+    ops.memset_d32 = set_d32;
     ops.ctx_destroy = destroy_ctx;
     ops.launch = launch;
     ops.graph_exec = graph_exec;
