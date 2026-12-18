@@ -64,6 +64,17 @@ SECTIONS
 	_svc_stack = .;
 	PROVIDE(_kernel_sp = .);
 
+	/*
+	 * Shared static boot stack for secondary harts. Bring-up is
+	 * serialized by the boot core's actived wait, so one 16K slot is
+	 * enough; each AP switches to its runtime per-core SVC stack
+	 * (kmalloc'd from the actual core count, published in
+	 * _core_svc_stacks) via arch_ap_stack_handoff once the full kernel
+	 * VM is active.
+	 */
+	. = . + 0x4000;
+	_ap_boot_stack = .;
+
 	. = ALIGN(4096);
 	PROVIDE(_kernel_end = .);
 }

@@ -404,8 +404,6 @@ int ga10b_graph_tpl_build(ga10b_chan_t* ch, ga10b_module_t* m, int kernel,
         t->cb0[CB0_GRID_DIM / 4u + i] = grid[i];
     }
     t->cb0[CB0_STACK_PTR / 4u] = (local + 0xfu) & ~0xfu;
-    if (k->param_base == 0)   /* kudacc SSBO-base layout only */
-        bind_null_ssbos(t->cb0, ch->null_gpu_va);
     struct kuda_qmd q;
     if (kernel_qmd(ch, m, kernel, grid, block, dyn_smem, 0, 0, &q) != 0)
         return -1;
@@ -431,8 +429,13 @@ int ga10b_graph_exec_node(ga10b_chan_t* ch, ga10b_module_t* m, int kernel,
     if (rc != 0)
         return rc;
     memcpy(slot, t->cb0, t->cb0_size);
-    if (k->param_total != 0)
-        memcpy((uint8_t*)slot + t->param_base, params, k->param_total);
+    /* Fixed-layout snapshots include a zero-filled launch head and unbound NULL bases. */
+    uint32_t skip = t->param_base == 0 ? NV_UNIFORM_BASE_OFF : 0;
+    if (k->param_total > skip)
+        memcpy((uint8_t*)slot + t->param_base + skip,
+               (const uint8_t*)params + skip, k->param_total - skip);
+    if (t->param_base == 0 && t->cb0_size >= NV_TEXDESC_OFF)
+        bind_null_ssbos(slot, ch->null_gpu_va);
     struct kuda_qmd q;
     memcpy(q.w, t->qmd, sizeof(q.w));
     /* same 16-align rounding kuda_qmd_from_kernel applied to the template */

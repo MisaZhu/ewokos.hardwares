@@ -84,10 +84,12 @@ typedef struct {
     volatile uint32_t n_err;        /* PSCI returned a negative error */
 } __attribute__((aligned(64))) cs_core_t;
 
-static cs_core_t _cs[QCOM8GEN3_CORES];
+/* Sized by the CPU_MAX_CORES ceiling, not the physical QCOM8GEN3_CORES;
+ * the topology loops below still walk only the physical cores. */
+static cs_core_t _cs[CPU_MAX_CORES];
 
 /* One cache-line-aligned save block per core (CS_WORDS * 8 bytes). */
-static uint64_t _save[QCOM8GEN3_CORES][CS_WORDS] __attribute__((aligned(64)));
+static uint64_t _save[CPU_MAX_CORES][CS_WORDS] __attribute__((aligned(64)));
 
 /* Set while any core may suspend; gates the tick sweep. */
 static volatile uint32_t _cs_active;
@@ -184,7 +186,7 @@ uint64_t qcom8gen3_cpu_sleep_stat(uint32_t arg) {
      * negative PSCI error reads back as a negative int64. */
     if ((arg & 0xfffffff0u) == 0x10u) {
         uint32_t c = arg & 0xfu;
-        if (c == 0 || c >= QCOM8GEN3_CORES)
+        if (c == 0 || c >= CPU_MAX_CORES)
             return (uint64_t)QCOM8GEN3_NPU_PAS_INVALID;
         return (uint64_t)(int64_t)_cs[c].last_ret;
     }
@@ -194,7 +196,7 @@ uint64_t qcom8gen3_cpu_sleep_stat(uint32_t arg) {
      * the sweep may suspend it; idle=0 means a runnable task pins it awake). */
     if ((arg & 0xfffffff0u) == 0x20u) {
         uint32_t c = arg & 0xfu;
-        if (c >= QCOM8GEN3_CORES)
+        if (c >= CPU_MAX_CORES)
             return (uint64_t)QCOM8GEN3_NPU_PAS_INVALID;
         proc_t* p = get_current_core_proc(c);
         if (p == NULL)
@@ -209,7 +211,7 @@ uint64_t qcom8gen3_cpu_sleep_stat(uint32_t arg) {
      * (n_hook stuck) vs suspend never attempted (n_try stuck). */
     if ((arg & 0xfffffff0u) == 0x40u) {
         uint32_t c = arg & 0xfu;
-        if (c == 0 || c >= QCOM8GEN3_CORES)
+        if (c == 0 || c >= CPU_MAX_CORES)
             return (uint64_t)QCOM8GEN3_NPU_PAS_INVALID;
         cs_core_t* cc = &_cs[c];
         uint32_t ipi = cc->n_ipi > 0xffffu ? 0xffffu : cc->n_ipi;
@@ -224,7 +226,7 @@ uint64_t qcom8gen3_cpu_sleep_stat(uint32_t arg) {
      * (pending wake IRQ) instead of powering the core down. */
     if ((arg & 0xfffffff0u) == 0x50u) {
         uint32_t c = arg & 0xfu;
-        if (c == 0 || c >= QCOM8GEN3_CORES)
+        if (c == 0 || c >= CPU_MAX_CORES)
             return (uint64_t)QCOM8GEN3_NPU_PAS_INVALID;
         cs_core_t* cc = &_cs[c];
         uint32_t r0 = cc->n_ret0 > 0xffffu ? 0xffffu : cc->n_ret0;
@@ -238,7 +240,7 @@ uint64_t qcom8gen3_cpu_sleep_stat(uint32_t arg) {
      * Lets a probe see why the sweep skips a core that looks idle. */
     if ((arg & 0xfffffff0u) == 0x30u) {
         uint32_t c = arg & 0xfu;
-        if (c == 0 || c >= QCOM8GEN3_CORES)
+        if (c == 0 || c >= CPU_MAX_CORES)
             return (uint64_t)QCOM8GEN3_NPU_PAS_INVALID;
         cs_core_t* cc = &_cs[c];
         uint32_t st = (cc->on ? 1u : 0u) |
@@ -269,7 +271,7 @@ uint64_t qcom8gen3_cpu_sleep_stat(uint32_t arg) {
 
 /* Diag: count an IPI IRQ taken on this core (called from ipi_clear). */
 void qcom8gen3_cpu_sleep_note_ipi(uint32_t core) {
-    if (core > 0 && core < QCOM8GEN3_CORES)
+    if (core > 0 && core < CPU_MAX_CORES)
         _cs[core].n_ipi++;
 }
 
@@ -354,11 +356,11 @@ void qcom8gen3_arch_irq_idle(void) {
     uint32_t core = get_core_id();
     uint32_t epoch = 0;
 
-    if (core > 0 && core < QCOM8GEN3_CORES)
+    if (core > 0 && core < CPU_MAX_CORES)
         _cs[core].n_hook++;
 
     /* Core 0 carries the tick and the polled wake sources: never suspend. */
-    if (core == 0 || core >= QCOM8GEN3_CORES || !cs_core_pending(core, &epoch)) {
+    if (core == 0 || core >= CPU_MAX_CORES || !cs_core_pending(core, &epoch)) {
         wfi();
         return;
     }

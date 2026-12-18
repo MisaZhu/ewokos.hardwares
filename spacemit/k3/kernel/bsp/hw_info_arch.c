@@ -65,8 +65,11 @@ void sys_info_init_arch(void) {
     _sys_info.cores = 1;
 
     if(k3_fdt_ready && k3_fdt_parse(k3_fdt_copy, &k3_platform) == 0) {
-        if(k3_platform.enabled_harts > K3_HART_MAX)
-            k3_platform.enabled_harts = K3_HART_MAX;
+        /* Clamp to the PHYSICAL hart ceiling: the per-hart IRQ stacks and
+           boot page tables are indexed by hart id and sized K3_HART_PHYS_MAX,
+           not the K3_HART_MAX scheduler capacity ceiling. */
+        if(k3_platform.enabled_harts > K3_HART_PHYS_MAX)
+            k3_platform.enabled_harts = K3_HART_PHYS_MAX;
         _sys_info.total_phy_mem_size = k3_platform.ram_size;
         _sys_info.mmio.phy_base = k3_platform.uart_paddr;
 #ifdef RISCV_FPU_RVV_CTX

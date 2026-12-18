@@ -26,8 +26,10 @@ extern void k3_early_hex(uint64_t value);
 
 extern void _secondary_entry(void);
 
-extern uint8_t k3_secondary_stacks[K3_HART_MAX][K3_HART_STACK_SIZE];
-extern uint8_t k3_irq_stacks[K3_HART_MAX][K3_HART_STACK_SIZE];
+extern uint8_t k3_irq_stacks[K3_HART_PHYS_MAX][K3_HART_STACK_SIZE];
+#ifndef RISCV_FPU_RVV_CTX
+extern uint8_t k3_a100_stacks[K3_A100_HARTS][K3_HART_STACK_SIZE];
+#endif
 extern volatile uint32_t k3_a100_ready_flags[K3_HART_MAX];
 extern uint32_t k3_enabled_harts(void);
 
@@ -37,15 +39,36 @@ volatile uint32_t k3_ipi_counts[K3_HART_MAX];
 uint32_t __core_id(void) {
     unsigned long sp;
     __asm__ volatile("mv %0, sp" : "=r"(sp));
-    for(uint32_t i = 1; i < K3_HART_MAX; i++) {
-        unsigned long base = (unsigned long)k3_secondary_stacks[i];
-        if(sp >= base && sp < base + K3_HART_STACK_SIZE)
+    /* Scheduler cores run on the runtime per-core SVC stacks published by
+       the boot core (core 0 keeps the static _svc_stack and falls through
+       to 0); IRQ context runs on the static per-hart IRQ stacks. */
+    for(uint32_t i = 1; i < CPU_MAX_CORES; i++) {
+        unsigned long top = (unsigned long)_core_svc_stacks[i];
+        if(top != 0 && sp >= top - CORE_SVC_STACK_SIZE && sp < top)
             return i;
-        base = (unsigned long)k3_irq_stacks[i];
+    }
+#ifndef RISCV_FPU_RVV_CTX
+    /* A100 AI workers (hart 8-15) stay on their static per-slot stacks. */
+    for(uint32_t i = 0; i < K3_A100_HARTS; i++) {
+        unsigned long base = (unsigned long)k3_a100_stacks[i];
+        if(sp >= base && sp < base + K3_HART_STACK_SIZE)
+            return K3_X100_CORES + i;
+    }
+#endif
+    for(uint32_t i = 1; i < K3_HART_PHYS_MAX; i++) {
+        unsigned long base = (unsigned long)k3_irq_stacks[i];
         if(sp >= base && sp < base + K3_HART_STACK_SIZE)
             return i;
     }
     return 0;
+}
+
+/* SBI hart_start passes the logical core id as the entry argument, so it is
+   authoritative here: the SP-based __core_id() still sees the shared boot
+   stack at slave entry and would resolve every AP to core 0. */
+uint32_t arch_slave_resolve_core(uint32_t boot_core_id, uint32_t detected_cid) {
+    (void)detected_cid;
+    return boot_core_id;
 }
 
 uint32_t core_hartid(uint32_t core) {

@@ -58,12 +58,17 @@ SECTIONS
 	. = . + 0x4000;
 	_svc_stack = .;
 	/*
-	 * The AArch64 SMP entry code gives each core a private SVC stack by
-	 * adding core_id * 0x4000 to _svc_stack.  Reserve the corresponding
-	 * three additional stack slots here; without them cores 1..3 landed
-	 * in KERNEL_VSYSCALL_INFO/page-table memory and corrupted kernel state.
+	 * All APs enter on ONE shared static 16K entry stack (_ap_boot_stack);
+	 * bring-up is serialized (the boot core waits for each AP's actived
+	 * flag before starting the next).  Once the full kernel VM is active
+	 * each AP hands off to a per-core SVC stack kmalloc'd at runtime for
+	 * the ACTUAL core count (kernel.c _core_svc_stacks), so no per-core
+	 * reservation is needed here.  Keep the slot INSIDE the image: AP
+	 * bootstrap tables only map early kernel memory; past _kernel_end
+	 * lie KERNEL_VSYSCALL_INFO / page-table memory.
 	 */
-	. = . + (0x4000 * 3);
+	. = . + 0x4000;
+	_ap_boot_stack = .;
 	PROVIDE(_kernel_sp = .);
 
 	. = ALIGN(page_align_size);

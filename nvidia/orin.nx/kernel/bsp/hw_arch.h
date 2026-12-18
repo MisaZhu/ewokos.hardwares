@@ -71,7 +71,9 @@
  * 0x0000010000", /proc/device-tree/cpus/cpu@*).  The generic Aff0|Aff1
  * core-id merge drops Aff2 and collides, so the BSP resolves logical ids
  * through this table.  Logical core id == table index.  Orin NX 8GB has
- * 6 cores (DS-10712-001 v1.7 p8); not tested on it. */
+ * 6 cores (DS-10712-001 v1.7 p8); not tested on it.
+ * ORIN_CORES is the physical core count / MPIDR table size only; per-core
+ * capacity arrays and index bounds use CPU_MAX_CORES (= MAX_CORE_NUM). */
 #define ORIN_CORES           8
 
 /* Same 8GB cap as orin.nano: on the 16GB module the kernel publishes

@@ -1,6 +1,7 @@
 #include <stdint.h>
 #include <mm/mmu.h>
 #include <kernel/hw_info.h>
+#include <kernel/core.h>
 #include "hw_arch.h"
 
 /*
@@ -277,7 +278,7 @@ void gic_v3_eoi(uint32_t irq) {
 }
 
 void gic_v3_send_sgi(int core, int irq) {
-    if (core < 0 || core >= QCOM8GEN3_CORES)
+    if (core < 0 || core >= CPU_MAX_CORES)
         return;
     /*
      * ICC_SGI1R_EL1 carries Aff1 in bits 23:16; bits 39:32 are Aff2.

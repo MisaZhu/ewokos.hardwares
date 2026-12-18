@@ -62,16 +62,25 @@ void k3_early_hex(uint64_t value) {
     k3_early_puts(buf);
 }
 
-uint8_t k3_secondary_stacks[K3_HART_MAX][K3_HART_STACK_SIZE]
+/* Per-hart IRQ stacks: trap entry swaps sp/sscratch before any C runs, so
+   these must exist before the allocator is up. Sized by the PHYSICAL hart
+   ceiling, not the K3_HART_MAX capacity ceiling. Scheduler SVC stacks are
+   kmalloc'd at boot from the actual core count (see kernel.c). */
+uint8_t k3_irq_stacks[K3_HART_PHYS_MAX][K3_HART_STACK_SIZE]
         __attribute__((aligned(16)));
-uint8_t k3_irq_stacks[K3_HART_MAX][K3_HART_STACK_SIZE]
+
+#ifndef RISCV_FPU_RVV_CTX
+/* A100 AI harts (8-15) run concurrent mailbox workers outside the general
+   scheduler and never reach arch_ap_stack_handoff: static per-slot stacks. */
+uint8_t k3_a100_stacks[K3_A100_HARTS][K3_HART_STACK_SIZE]
         __attribute__((aligned(16)));
+#endif
 
 static __attribute__((__aligned__(PAGE_DIR_SIZE)))
-volatile page_dir_entry_t startup_page[K3_HART_MAX][PAGE_DIR_NUM];
+volatile page_dir_entry_t startup_page[K3_HART_PHYS_MAX][PAGE_DIR_NUM];
 
 static void set_boot_pgt(uint32_t hart) {
-    if(hart >= K3_HART_MAX)
+    if(hart >= K3_HART_PHYS_MAX)
         hart = 0;
     for(uint32_t i = 0; i < PAGE_DIR_NUM; i++) {
         startup_page[hart][i].valid = 1;

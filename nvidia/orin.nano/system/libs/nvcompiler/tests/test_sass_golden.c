@@ -176,6 +176,11 @@ int main(void) {
         nv_shfl(w, 7, 2, 3, nv_imm(4), 31, ctrl_from(hi, lo));
         check("SHFL.BFLY immediate", w, hi, lo, dc_none);
     }
+    {
+        uint64_t hi = 0x004e2800000e0000ull, lo = 0x0c601f0002077f89ull;
+        nv_shfl(w, 7, 2, 3, nv_imm(3), 31, ctrl_from(hi, lo));
+        check("SHFL.BFLY delta 3", w, hi, lo, dc_none);
+    }
 
     {
         uint64_t hi = 0x100fe20000004100ull, lo = 0x20000008ff0f7230ull;

@@ -1,0 +1,19 @@
+ARCH_OBJS += $(BSP_DIR)/hw_info_arch.o \
+	$(BSP_DIR)/irq.o \
+	$(BSP_DIR)/ioapic.o \
+	$(BSP_DIR)/timer.o \
+	$(BSP_DIR)/sd.o \
+	$(BSP_DIR)/uart.o \
+	$(BSP_DIR)/vgacon.o \
+	$(BSP_DIR)/core.o \
+	$(BSP_DIR)/ipi.o \
+	$(BSP_DIR)/platform_ctl.o \
+	$(BSP_DIR)/acpi_parse.o \
+	$(BSP_DIR)/acpi_tables.o \
+	$(BSP_DIR)/iommu_probe.o \
+	$(BSP_DIR)/msix.o \
+	$(BSP_DIR)/start.o
+
+ifeq ($(SMP),yes)
+ARCH_OBJS += $(BSP_DIR)/ap_boot.o
+endif

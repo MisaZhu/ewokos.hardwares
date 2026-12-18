@@ -79,8 +79,14 @@ SECTIONS
 
 	. = . + 0x4000;
 	_svc_stack = .;
-	/* One private SVC stack per additional core (see boot.S slave_core). */
-	. = . + (0x4000 * 7);
+	/* All APs enter on ONE shared static 16K entry stack (_ap_boot_stack);
+	 * bring-up is serialized by the boot core's actived wait, and each AP
+	 * hands off to a per-core SVC stack kmalloc'd at runtime for the ACTUAL
+	 * core count (kernel.c _core_svc_stacks) once the full kernel VM is
+	 * active.  Keep the slot INSIDE the image: AP bootstrap tables only map
+	 * early kernel memory; past _kernel_end lie vsyscall/page-table memory. */
+	. = . + 0x4000;
+	_ap_boot_stack = .;
 	PROVIDE(_kernel_sp = .);
 
 	. = ALIGN(page_align_size);

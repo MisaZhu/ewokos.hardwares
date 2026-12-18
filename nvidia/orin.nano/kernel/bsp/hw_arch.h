@@ -71,7 +71,9 @@
  * Tegra234 MPIDR affinity is Aff2=cluster, Aff1=core-in-cluster, Aff0=0;
  * the generic Aff0|Aff1 merge drops Aff2 and collides, so logical ids come
  * from the table (logical id == table index, index 0 == boot core).
- * ORIN_MAX_CORES only sizes the tables; MAX_CORE_NUM (sysinfo.h) is 8. */
+ * ORIN_MAX_CORES only sizes the MPIDR tables (bootinfo hand-off layout,
+ * mirrored by the literal 8 in early_vectors.S); per-core capacity arrays
+ * and index bounds use CPU_MAX_CORES (= MAX_CORE_NUM in sysinfo.h). */
 #define ORIN_MAX_CORES       8
 
 /* 8GB module (p3767-0003/-0005).  Firmware-owned holes are filtered
