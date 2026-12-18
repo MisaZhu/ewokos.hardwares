@@ -21,6 +21,9 @@ endif
 
 #----multi core(SMP)------
 SMP=yes
+# pi3/pi4 have 4 cores; what get_cpu_cores() reports.  Per-core SVC stacks
+# are kmalloc'd at boot from the actual core count (aarch64).
+CPU_CORES=4
 
 #raspix 1~4 don't support PAGE_SIZE=16k
 #PAGE_SIZE=64k

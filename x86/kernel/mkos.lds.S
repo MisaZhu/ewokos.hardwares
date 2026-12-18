@@ -67,6 +67,17 @@ SECTIONS
 
 	. = . + 0x4000;
 	_svc_stack = .;
+	/*
+	 * AP entry stack: all APs enter on ONE shared static 16K stack
+	 * (_ap_boot_stack, handed to the trampoline by bsp/core.c); bring-up
+	 * is serialized by the boot core's actived wait, and each AP hands
+	 * off to a per-core SVC stack kmalloc'd at runtime for the ACTUAL
+	 * probed core count (kernel.c _core_svc_stacks) once the full kernel
+	 * VM is active.  Keep the slot INSIDE the image: past _kernel_end the
+	 * kernel places the vsyscall page and the kernel page-table pool.
+	 */
+	. = . + 0x4000;
+	_ap_boot_stack = .;
 	PROVIDE(_kernel_sp = .);
 
 	. = ALIGN(4096);

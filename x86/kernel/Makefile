@@ -94,6 +94,10 @@ include $(EWOKOS_ROOT_DIR)/kernel/platform/$(ARCH)/make.rule
 
 ARCH_LD_FLAGS = --defsym=start_address=$(LOAD_ADDRESS)
 
+# Per-core AP SVC stacks are kmalloc'd at runtime for the ACTUAL probed
+# core count (kernel.c _core_svc_stacks); the lds only keeps the shared
+# _ap_boot_stack entry slot, so no cpu_cores defsym is needed here.
+
 
 $(BOOT_DIR):
 	mkdir -p $(BOOT_DIR)

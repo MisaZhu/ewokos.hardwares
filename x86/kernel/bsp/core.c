@@ -12,7 +12,13 @@ extern void _slave_kernel_entry_c(void);
 extern void x86_runtime_init(void);
 extern uint64_t boot_pml4;
 
-static uint8_t _ap_boot_stacks[CPU_MAX_CORES][PAGE_SIZE] __attribute__((aligned(16)));
+/*
+ * All APs enter on the single shared static 16K _ap_boot_stack (bring-up is
+ * serialized by the boot core's actived wait); _slave_kernel_entry_c hands
+ * each AP off to its runtime per-core stack after the kernel VM is active.
+ */
+extern char _ap_boot_stack[];
+
 static uint32_t _x86_core_to_apic[CPU_MAX_CORES];
 static uint8_t _x86_apic_to_core[256];
 static uint8_t _x86_smp_map_inited = 0;
@@ -124,7 +130,7 @@ static void __attribute__((unused)) x86_prepare_ap_trampoline(uint32_t core_id) 
     offset_stack = (uintptr_t)(x86_ap_trampoline_stack - x86_ap_trampoline_start);
     offset_kernel_entry = (uintptr_t)(x86_ap_trampoline_kernel_entry - x86_ap_trampoline_start);
     offset_core_id = (uintptr_t)(x86_ap_trampoline_core_id - x86_ap_trampoline_start);
-    stack_top = (uint64_t)(uintptr_t)&_ap_boot_stacks[core_id][PAGE_SIZE - 16];
+    stack_top = (uint64_t)(uintptr_t)_ap_boot_stack - 16;
 
     put64((uintptr_t)trampoline + offset_boot_pml4, (uint64_t)(uintptr_t)&boot_pml4);
     put64((uintptr_t)trampoline + offset_kernel_vm,

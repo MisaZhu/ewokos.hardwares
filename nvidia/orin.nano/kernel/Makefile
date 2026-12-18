@@ -33,6 +33,10 @@ else
 ARCH_LD_FLAGS += --defsym=page_align_size=0x1000
 endif
 
+# Per-core SVC stacks are kmalloc'd at runtime for the ACTUAL core count
+# (kernel.c _core_svc_stacks); the lds only keeps the shared _ap_boot_stack.
+# ORIN_MAX_CORES stays the MPIDR-table size.
+
 include make.bsp
 include $(EWOKOS_ROOT_DIR)/kernel/platform/${ARCH}/make.rule
 
