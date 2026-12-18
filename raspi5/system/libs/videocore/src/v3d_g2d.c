@@ -128,6 +128,7 @@
 /* CSD CFG word layout (mesa broadcom/common/v3d_csd.h) used by the
  * compiled-compute dispatch; the 2D kernels keep py-videocore7's literal. */
 #define V3D_CSD_CFG012_WG_COUNT_SHIFT        16
+#define V3D_CSD_CFG3_MAX_SG_ID_SHIFT         20
 #define V3D_CSD_CFG3_BATCHES_PER_SG_M1_SHIFT 12
 #define V3D_CSD_CFG3_WGS_PER_SG_SHIFT        8
 #define V3D_CSD_CFG3_WG_SIZE_SHIFT           0
@@ -1543,6 +1544,22 @@ uint32_t v3d_g2d_csd_wgs_per_sg(void)
     return _csd_wgs_per_sg;
 }
 
+/* CL compute supergroup issuance window, see v3d_g2d.h: 1 programs CFG3
+ * MAX_SG_ID so the CSD front end issues a dispatch's supergroups concurrently
+ * across cores; 0 keeps the shipped MAX_SG_ID=0 (serialized issuance).  Read
+ * once per dispatch, so a write only changes the next job. */
+static uint32_t _csd_max_sg_id = 1u;
+
+void v3d_g2d_set_csd_max_sg_id(uint32_t on)
+{
+    _csd_max_sg_id = on ? 1u : 0u;
+}
+
+uint32_t v3d_g2d_csd_max_sg_id(void)
+{
+    return _csd_max_sg_id;
+}
+
 static uint64_t g2d_now_ns(void)
 {
     uint64_t ns = 0;
@@ -1965,6 +1982,21 @@ int v3d_g2d_run_csd(const v3d_g2d_csd_job_t *job, unsigned flags)
     cfg[3] = ((wgs_per_sg & 0xfu) << V3D_CSD_CFG3_WGS_PER_SG_SHIFT) |
              ((batches_per_sg - 1u) << V3D_CSD_CFG3_BATCHES_PER_SG_M1_SHIFT) |
              ((job->wg_size & 0xffu) << V3D_CSD_CFG3_WG_SIZE_SHIFT);
+    /* CL compute: open the supergroup issuance window (CFG3 MAX_SG_ID).  Left
+     * 0, the CSD front end issues one supergroup at a time, serializing the CL
+     * route's one-workgroup-per-supergroup dispatch across the cores (measured
+     * Pi 5: q4k_gemv ~1.46x and vec_add to the bus ceiling with the window
+     * open; see v3d_g2d_csd_max_sg_id).  Only set when the EXACT last
+     * supergroup id fits the 6-bit field (num_sgs <= 64): a literal
+     * total-count reading then dispatches every SG and a concurrency-window
+     * reading opens the full window.  Larger dispatches keep MAX_SG_ID=0
+     * (shipped behaviour) rather than clamp to an unproven count.  The
+     * 3D/GLES compute routes keep their own CFG3 untouched. */
+    if ((flags & V3D_G2D_FAILURE_LOCAL) && v3d_g2d_csd_max_sg_id()) {
+        uint32_t num_sgs = whole_sgs + (rem_wgs ? 1u : 0u);
+        if (num_sgs >= 1u && num_sgs <= 64u)
+            cfg[3] |= (num_sgs - 1u) << V3D_CSD_CFG3_MAX_SG_ID_SHIFT;
+    }
     cfg[4] = num_batches;       /* IP rev >= 6: not minus one (device rev 10) */
     cfg[5] = job->code_iova | V3D_CSD_CFG5_PROPAGATE_NANS;
     if (job->single_seg)

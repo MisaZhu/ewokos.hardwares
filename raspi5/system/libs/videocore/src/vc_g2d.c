@@ -200,6 +200,17 @@ int vc_g2d_cmd(int argc, char **argv, char *buf, size_t len)
         snprintf(buf, len, "csdsg %u", v3d_g2d_csd_wgs_per_sg());
         return 0;
     }
+    /* `csdsgid <0|1>`: CL compute supergroup issuance window
+     * (see v3d_g2d_set_csd_max_sg_id) */
+    if (strcmp(argv[0], "csdsgid") == 0) {
+        uint32_t on = v3d_g2d_csd_max_sg_id();
+
+        if (g2d_cmd_knob(argc, argv, buf, len, &on, "csdsgid", 1u, "") != 0)
+            return -1;
+        v3d_g2d_set_csd_max_sg_id(on);
+        snprintf(buf, len, "csdsgid %u", v3d_g2d_csd_max_sg_id());
+        return 0;
+    }
     if (strcmp(argv[0], "stat") != 0)
         return -1;
 
