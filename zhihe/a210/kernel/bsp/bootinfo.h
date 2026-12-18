@@ -23,6 +23,7 @@ struct a210_bootinfo {
     uint64_t initrd_start;
     uint64_t initrd_end;
     uint32_t timebase_frequency;
+    unsigned long hart_id;
 };
 
 extern struct a210_bootinfo a210_boot;

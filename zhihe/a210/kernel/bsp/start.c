@@ -23,7 +23,6 @@ _Noreturn void a210_boot_fail(const char *message)
 
 void _boot_start(unsigned long hart_id, uintptr_t fdt)
 {
-    (void)hart_id;
     set_vector_table((uintptr_t)&interrupt_table_start);
     /* U-Boot places the DTB in the low DDR bank and passes its physical address. */
     const size_t fdt_limit = 2U * MB;
@@ -31,4 +30,6 @@ void _boot_start(unsigned long hart_id, uintptr_t fdt)
         !a210_bootinfo_parse((const void *)fdt, fdt_limit, fdt,
                              (uintptr_t)_kernel_end, &a210_boot))
         a210_boot_fail("ewokos a210: invalid device tree or RAM layout\r\n");
+    /* The hart that won the entry lottery keeps its firmware a0 value. */
+    a210_boot.hart_id = hart_id;
 }

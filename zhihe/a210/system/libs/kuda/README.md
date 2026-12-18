@@ -17,13 +17,38 @@ libllm → kuLaunchKernel → TORQ → TORQ-Tile and RVV operators → A210 CPU
 | GQA | RVV dot products and value accumulation, with TORQ-Tile vector exponential for softmax |
 | RMSNorm, RoPE and Q4_K/Q6_K embedding lookup | RVV kernels for libllm's tensor layouts |
 
-The build compiles the needed TORQ-Tile sources at the pinned revision
-below. The original GGUF weights stay compressed in memory. For GEMV,
-TORQ converts a tile at a time to TORQ-Tile's layout and dynamically
-quantizes activations to INT8 per 256 values. It accumulates the output
-in FP32. Prefill calls GEMV for each input vector. The Llama module
-has no portable C dispatch fallback. The executables report no compute
-device if RVV is unavailable.
+After uploading the model, libllm calls `k3_prepack` for fixed weights.
+TORQ interleaves Q4_K and Q6_K codes once in the device allocation.
+The compressed scales and minima stay alongside the codes. This preserves
+the original byte count and leaves the GGUF file unchanged. Reads of a
+tied embedding recover just the requested bytes. A write or an incompatible
+matrix view restores the allocation's GGUF layout.
+
+For prefill, libllm launches `q4k_gemm` or `q6k_gemm` with contiguous
+`X[T,K]`, `W[N,K]` and `Y[T,N]`. TORQ processes up to eight tokens per
+panel, including short tails. Each token has its own INT8 scale and sums
+per 256 activation values. The panel shares the weight codes and expanded
+scales, including Q4_K minima. Single-token GEMV quantizes up to 16 input blocks at a time, then
+walks contiguous packed weights within each row group. Each 256-column
+block keeps its original FP32 accumulation order. `--no-gemv-stream`
+restores the block-first traversal for comparison.
+
+For Q4_K, the A210 build specializes the inner 4×1VL loop of TORQ-Tile.
+Each 256-column panel covers two, three or four token rows. A single RVV
+load supplies both nibbles to every row, with independent accumulators.
+Eight tokens therefore need two passes over these weights. A single row
+uses the original kernel. The build keeps TORQ-Tile's packing, GEMM driver
+and public interface and leaves the fetched sources untouched.
+
+The conversion scratch limit is 256 KiB. Suballocations, oversized groups
+and scratch allocation failures keep the per-tile RVV packing path.
+TORQ also caches FP32 scale data for whole prepacked matrices in upload
+order, up to 64 MiB per process. It skips a cache allocation if it would
+leave less than 32 MiB of reported free RAM. Uncached tiles expand scales
+once per panel. Writes and allocation teardown release the cached scales.
+The current libllm reserves batch buffers for 128 tokens when both GEMM
+operators are available, even at a prefill width of eight. For this 1B
+model that adds about 33 MiB independently of the scale cache.
 
 ## Build the board image
 
@@ -59,6 +84,7 @@ serial login prompt enter `guest`, then run the following commands.
 /bin/a210-rvv-check
 /bin/a210-rvv-graph
 /bin/a210-rvv-bench --check
+/bin/a210-rvv-bench --check --no-gemm --no-scale-cache
 ```
 
 The first command checks 259 TORQ-Tile vector adds, including the tail
@@ -68,7 +94,12 @@ against GGUF dequantization and an independent double-precision dot
 product using independently reconstructed INT8 activations. It then
 checks sampled logits and the top token at three positions of a
 two-layer Llama fixture against an independent INT8-activation
-reference. It also checks the RVV dispatch counts.
+reference. Both commands exercise raw and prepacked GEMM, tails, embedding
+reads and cache invalidation. They compare all 768 logits from three
+single-token steps against one three-token call. Flags select the fixture's
+execution mode. The standalone operator checks always exercise both paths.
+They include extreme activation and weight codes and compare the shared
+and serial paths on complete and partial panels.
 
 ```text
 TORQ_VEC_ADD_OK vec_add count=259 launches=2
@@ -77,20 +108,23 @@ TORQ_QUANT_GEMV_OK formats=2 cases=4 rows=17
 TORQ_LLAMA_FIXTURE_OK positions=3 vocab=256
 ```
 
-## Boot the article-model workload from RAM
+## Boot a GGUF from RAM
 
 Use the 4 GiB A210 EVB layout. The separate, read-only ext2 filesystem
 carries both the boot files and the GGUF. An Image booted without a ramdisk
 still uses the embedded filesystem and the original 128 MiB RAM limit.
 
-Download the [Llama-3.2-1B-Instruct Q4_K_M GGUF](https://huggingface.co/bartowski/Llama-3.2-1B-Instruct-GGUF/blob/main/Llama-3.2-1B-Instruct-Q4_K_M.gguf)
+Set `TORQ_MODEL` to a local Qwen3-0.6B Q4_K_M GGUF for the 256+1 test.
+Record its SHA-256 digest and use the same file for all runs.
+
+For the original chat workload, use the [Llama-3.2-1B-Instruct Q4_K_M GGUF](https://huggingface.co/bartowski/Llama-3.2-1B-Instruct-GGUF/blob/main/Llama-3.2-1B-Instruct-Q4_K_M.gguf)
 or the [ModelScope mirror](https://www.modelscope.cn/models/bartowski/Llama-3.2-1B-Instruct-GGUF/files),
 and check SHA-256 `6f85a640a97cf2bf5b8e764087b1e83da0fdb51d7c9fab7d0fece9385611df83`.
 The SDK requires Python 3.8 or later for `model-rootfs`. From the EwokOS root:
 
 ```sh
-make -C hardwares/zhihe/a210/system rootfs model-rootfs TORQ_AUTO_FETCH=1 \
-    TORQ_MODEL="/absolute/path/Llama-3.2-1B-Instruct-Q4_K_M.gguf"
+export TORQ_MODEL="/absolute/path/Qwen3-0.6B-Q4_K_M.gguf"
+make -C hardwares/zhihe/a210/system rootfs model-rootfs TORQ_AUTO_FETCH=1
 make -C hardwares/zhihe/a210/kernel ROOTFS="$PWD/system/build_riscv/a210/rootfs.ext2"
 ```
 
@@ -119,6 +153,67 @@ reserved-memory ranges in the DTB. It keeps the firmware, DTB and ramdisk
 out of the allocator. Look for `a210: model bootfs` followed by the
 `guest` login.
 
+## Measure Qwen3-0.6B Q4_K_M with 256 prompt tokens and one decode step
+
+The `256+1` mode calls `llm_generate_ids` with IDs 0 through 255 in order.
+This avoids the chat template and tokenizer. The first sampled ID comes
+from prefill. Generating a second ID times one actual decode step.
+Expect `TORQ_CASE workload=pp256-tg1 arch=qwen3`, zero cached prompt
+tokens and `prompt=256 gen=2 decode_steps=1`. Use `decode_ms` for that
+single step. Repeat each configuration before comparing medians.
+
+```sh
+/bin/a210-rvv-bench /models/model.gguf torq-tile 256+1 --no-gemm --no-scale-cache --no-gemv-stream
+/bin/a210-rvv-bench /models/model.gguf torq-tile 256+1 --no-scale-cache --no-gemv-stream
+/bin/a210-rvv-bench /models/model.gguf torq-tile 256+1 --no-gemv-stream
+/bin/a210-rvv-bench /models/model.gguf torq-tile 256+1
+```
+
+Each run enables one more optimization, starting with prepacked GEMV,
+then batched GEMM, cross-call scale reuse and finally contiguous GEMV
+reads. Verify identical `TORQ_IDS` and check `TORQ_GEMM` for batched
+launches and cache hits. `TORQ_GEMV streamed_tiles` counts weight tiles
+visited by the single-token traversal, including the last prompt token.
+The Llama matrix counts below apply only to that model.
+
+For a small functional test, the host utility can generate a two-layer
+Qwen3 fixture after the RVV build. Use it as the input to `model-rootfs`.
+
+```sh
+system/build_riscv/a210/toqr-obj/gen-fixture --qwen3 ./tiny-qwen3.gguf
+```
+
+### Isolate Q4_K weight sharing and profile both phases
+
+Run the first pair without profiling to compare throughput on the same
+image. `--q4-serial` selects TORQ-Tile's original row loop while keeping
+GEMM, scale caching and single-token GEMV unchanged. Check both output IDs
+before comparing times. Use the second pair for attribution.
+
+```sh
+/bin/a210-rvv-bench /models/model.gguf torq-tile 256+1 --q4-serial
+/bin/a210-rvv-bench /models/model.gguf torq-tile 256+1
+/bin/a210-rvv-bench /models/model.gguf torq-tile 256+1 --q4-serial --profile
+/bin/a210-rvv-bench /models/model.gguf torq-tile 256+1 --profile
+```
+
+- `TORQ_HART` reports the firmware hart ID passed in a0 to the single
+  running hart. Rebuild both the kernel and filesystem. An older kernel
+  or a multi-hart configuration reports `unknown`.
+- `TORQ_Q4` counts shared inner panels and the token rows they cover.
+  `saved_passes = panel_rows - panels` counts avoided logical traversals.
+  Actual memory traffic depends on the hardware caches.
+- `--profile` records `TORQ_PHASE` and `TORQ_CALLS` for prefill and decode.
+  The first sampled ID marks the boundary, so the final prompt GEMV
+  belongs to prefill. `q4k_ms` and `q6k_ms` include activation work and
+  exclude scale expansion. `attention_ms` covers the GQA operator.
+  Normalization, RoPE and sampling are outside these counters.
+- `scale_ms` is the sum of `q4_scale_ms` and `q6_scale_ms` on cache misses
+  during inference. A fully cached run can report zero. Append
+  `--no-scale-cache` to a profiled command to measure every expansion.
+  Cache construction is part of model loading. Counter reads add overhead,
+  especially when many tiles miss the cache.
+
 ## Measure Llama-3.2-1B on A210
 
 Begin with two generated tokens to check model load, prefill and decode.
@@ -127,10 +222,35 @@ a 512-token context and the article's English sky prompt.
 
 ```sh
 /bin/a210-rvv-bench /models/model.gguf torq-tile 2
-/bin/a210-rvv-bench /models/model.gguf torq-tile
+/bin/a210-rvv-bench /models/model.gguf torq-tile 96 --no-gemm --no-scale-cache --no-gemv-stream
+/bin/a210-rvv-bench /models/model.gguf torq-tile 96 --no-scale-cache --no-gemv-stream
+/bin/a210-rvv-bench /models/model.gguf torq-tile 96 --no-gemv-stream
+/bin/a210-rvv-bench /models/model.gguf torq-tile 96
 ```
 
-Save the `TORQ_IDS` and `TORQ_BENCH` lines. The latter reports separate
+The four 96-token runs keep weight prepacking enabled. The first uses
+one GEMV per token, the second shares scales within each GEMM panel,
+the third caches scales across calls, and the fourth streams GEMV weights. For a separate
+packing test, `--no-prepack` disables weight prepacking and the persistent
+scale cache. Compare `TORQ_IDS` for exact agreement before comparing speed.
+Save `TORQ_PACK`, `TORQ_GEMM`, `TORQ_GEMV` and `TORQ_BENCH` from each run.
+
+| `TORQ_PACK` field | Meaning |
+| --- | --- |
+| `load_ms`, `prepack_us` | Total model load time in ms, including the one-time conversion measured in µs |
+| `matrices`, `prepacked_tiles` | Matrices and tiles converted at load time |
+| `reused_tiles`, `online_tiles` | Weight tiles read directly and tiles repacked during inference |
+| `scratch_bytes` | Largest temporary row group used during conversion |
+
+With the model above, expect 113 matrices and zero online tiles when
+prepacking succeeds. In `TORQ_GEMM`, `q4k_gemm` and `q6k_gemm` count
+multi-token launches. `scale_bytes` measures the live cache. Each panel
+visit either hits that cache (`scale_hits`) or expands a tile's metadata
+(`scale_expansions`). `batch_reuses` counts the remaining tokens served
+by those visits. The three counts sum to the same number of single-token
+tile uses across runs at a fixed vector length.
+
+`TORQ_BENCH` reports separate
 prefill and decode tokens/s. `tile_launches`, `q4k_rvv_launches` and
 `q6k_rvv_launches` should all be positive for this GGUF. Dynamic INT8
 activation quantization can change logits and generated tokens. Record
