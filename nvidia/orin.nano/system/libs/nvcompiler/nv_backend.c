@@ -2284,6 +2284,89 @@ static nir_instr* emit_lex_select(nv_ctx* c, nir_instr* first) {
     return &a[6]->instr;
 }
 
+static nir_instr* exp_run(nir_instr* p, nir_def** args, nir_def** results) {
+    nir_instr* first = p;
+    nir_def* neg[4];
+    for (unsigned i = 0; i < 4; i++) {
+        if (!p || p->type != nir_instr_type_alu) return NULL;
+        nir_alu_instr* ab = nir_instr_as_alu(p);
+        if (ab->op != nir_op_fabs || ab->def.num_components != 1 || ab->def.bit_size != 32 ||
+            !list_is_singular(&ab->def.uses)) return NULL;
+        args[i] = ab->src[0].src.ssa;
+        nir_instr* input = nir_def_instr(args[i]);
+        if (args[i]->num_components != 1 || args[i]->bit_size != 32 ||
+            input->type != nir_instr_type_alu || nir_instr_as_alu(input)->op != nir_op_fsub ||
+            input->block != first->block || !nir_instr_is_before(input, first)) return NULL;
+        p = nir_instr_next(p);
+        if (!p || p->type != nir_instr_type_alu) return NULL;
+        nir_alu_instr* n = nir_instr_as_alu(p);
+        if (n->op != nir_op_fneg || n->src[0].src.ssa != &ab->def ||
+            n->def.num_components != 1 || n->def.bit_size != 32 || !list_is_singular(&n->def.uses)) return NULL;
+        neg[i] = &n->def;
+        p = nir_instr_next(p);
+    }
+    for (unsigned i = 0; i < 4; i++) {
+        if (!p || p->type != nir_instr_type_intrinsic) return NULL;
+        nir_intrinsic_instr* e = nir_instr_as_intrinsic(p);
+        if (e->intrinsic != nir_intrinsic_expf || e->src[0].ssa != neg[i] ||
+            e->def.num_components != 1 || e->def.bit_size != 32) return NULL;
+        results[i] = &e->def;
+        if (i != 3) p = nir_instr_next(p);
+    }
+    return p;
+}
+
+static nir_instr* emit_exp_group(nv_ctx* c, nir_instr* first) {
+    nir_def *args[4], *results[4];
+    nir_instr* p = exp_run(first, args, results);
+    if (!p) return NULL;
+    nv_src x[4];
+    uint8_t d[4], f[4];
+    for (unsigned i = 0; i < 4; i++) {
+        x[i] = nv_gpr((uint8_t)dst_reg(c, args[i]));
+        x[i].abs = x[i].neg = 1;
+        d[i] = (uint8_t)dst_reg(c, results[i]);
+        f[i] = i;
+    }
+    uint32_t w[4];
+    e_mov(c, f[0], nv_imm(0x3bbb989du));
+    for (unsigned i = 0; i < 4; i++) {
+        nv_ffma(w, d[i], x[i], nv_gpr(f[0]), nv_imm(0x3f000000u), 1, 0, NV_RND_NEAREST, ct_alu());
+        emit(c, w);
+    }
+    e_mov(c, f[1], nv_imm(0x437c0000u));
+    for (unsigned i = 0; i < 4; i++) {
+        nv_ffma(w, d[i], nv_gpr(d[i]), nv_gpr(f[1]), nv_imm(0x4b400001u), 0, 0, NV_RND_NEGINF, ct_alu());
+        emit(c, w);
+    }
+    for (unsigned i = 0; i < 4; i++) {
+        nv_fadd(w, f[i], nv_gpr(d[i]), nv_imm(0xcb40007fu), 0, 0, NV_RND_NEAREST, ct_alu());
+        emit(c, w);
+        nv_imad(w, d[i], nv_gpr(d[i]), nv_imm(0x00800000u), nv_zero(), 0, ct_alu());
+        emit(c, w);
+    }
+    for (unsigned i = 0; i < 4; i++) {
+        nv_ffma(w, f[i], x[i], nv_imm(0x3fb8aa3bu), s_fneg(nv_gpr(f[i])), 0, 0, NV_RND_NEAREST, ct_alu());
+        emit(c, w);
+    }
+    for (unsigned i = 0; i < 4; i++) {
+        nv_ffma(w, f[i], x[i], nv_imm(0x32a57060u), nv_gpr(f[i]), 0, 0, NV_RND_NEAREST, ct_alu());
+        emit(c, w);
+    }
+    for (unsigned i = 0; i < 4; i++) {
+        nv_ctrl ct = ct_mio();
+        ct.rd_bar = 0;
+        if (i) ct.wt_mask = 0;
+        nv_mufu(w, f[i], nv_gpr(f[i]), NV_MUFU_EX2, ct);
+        emit(c, w);
+    }
+    for (unsigned i = 0; i < 4; i++) {
+        nv_ffma(w, d[i], nv_gpr(d[i]), nv_gpr(f[i]), nv_zero(), 0, 0, NV_RND_NEAREST, ct_alu());
+        emit(c, w);
+    }
+    return p;
+}
+
 static void emit_block(nv_ctx* c, nir_block* block, bool copy_phis) {
     /* pair validity is a runtime property: a block can be entered by a
      * back-edge from a path that never computed the pair, and that branch may
@@ -2308,7 +2391,7 @@ static void emit_block(nv_ctx* c, nir_block* block, bool copy_phis) {
             if (c->peel_dead && alu->def.index < c->ndefs &&
                 c->peel_dead[alu->def.index])
                 break;
-            skip = emit_lex_select(c, instr);
+            skip = alu->op == nir_op_fabs ? emit_exp_group(c, instr) : emit_lex_select(c, instr);
             if (!skip) emit_alu(c, alu);
             break;
         }
@@ -3197,6 +3280,12 @@ static void liveness_list(nv_ctx* c, struct exec_list* list) {
                     touch(c, def, instr->index);
                 if (instr->type == nir_instr_type_phi)
                     continue;
+                if (instr->type == nir_instr_type_alu && nir_instr_as_alu(instr)->op == nir_op_fabs) {
+                    nir_def *args[4], *results[4];
+                    nir_instr* end = exp_run(instr, args, results);
+                    if (end)
+                        for (unsigned i = 0; i < 4; i++) touch(c, args[i], end->index);
+                }
                 struct use_state u = { c, instr->index };
                 nir_foreach_src(instr, use_cb, &u);
             }
@@ -3438,6 +3527,53 @@ static void group_mov_alias(nv_ctx* c, unsigned n) {
     }
 }
 
+static void group_accumulators(nv_ctx* c, nir_block* head, nir_block* tail) {
+    nir_block* start = NULL;
+    nir_foreach_block_in_cf_node(block, head->cf_node.parent) {
+        if (block == head) continue;
+        nir_foreach_instr(instr, block) {
+            if (start && instr->type == nir_instr_type_jump) return;
+            if (start || block->cf_node.parent != head->cf_node.parent) continue;
+            nir_def *args[4], *results[4];
+            if (exp_run(instr, args, results)) start = block;
+        }
+    }
+    if (!start) return;
+    nir_foreach_phi(phi, head) {
+        nir_phi_src* latch = nir_phi_get_src_from_block(phi, tail);
+        if (!latch || exec_list_length(&phi->srcs) != 2 ||
+            phi->def.bit_size != 32 || phi->def.num_components != 1) continue;
+        nir_def* next = latch->src.ssa;
+        nir_instr* update = nir_def_instr(next);
+        if (update->type != nir_instr_type_alu || update->block->cf_node.parent != head->cf_node.parent ||
+            update->block->index < start->index || update->block->index > tail->index ||
+            !list_is_singular(&next->uses)) continue;
+        nir_op op = nir_instr_as_alu(update)->op;
+        if (op != nir_op_ffma && op != nir_op_fmax) continue;
+        unsigned hi = phi->def.index, bi = next->index;
+        if (c->iv[hi].ncomp != 1 || c->iv[bi].ncomp != 1 ||
+            c->grp_leader[hi] >= 0 || c->grp_leader[bi] >= 0 ||
+            c->iv[hi].start > c->iv[bi].start) continue;
+        bool safe = true, reads = false;
+        nir_foreach_use_including_if(use, &phi->def) {
+            if (nir_src_is_if(use)) { safe = false; break; }
+            nir_instr* consumer = nir_src_use_instr(use);
+            if (consumer == update) { reads = true; continue; }
+            if (consumer->block->index > tail->index) continue;
+            if (consumer->block->index > update->block->index ||
+                (consumer->block == update->block && !nir_instr_is_before(consumer, update)) ||
+                consumer->type == nir_instr_type_phi) {
+                safe = false;
+                break;
+            }
+        }
+        if (!safe || !reads) continue;
+        if (c->iv[hi].end < c->iv[bi].end) c->iv[hi].end = c->iv[bi].end;
+        c->iv[bi].ncomp = 0;
+        c->grp_leader[bi] = (int)hi;
+    }
+}
+
 /* A nested conditional update can share the loop register only if no other use observes the old value. */
 static void group_loop_updates(nv_ctx* c) {
     if (!c->grp_leader || !c->grp_slot || !c->impl) return;
@@ -3447,6 +3583,8 @@ static void group_loop_updates(nv_ctx* c) {
         nir_loop* loop = nir_cf_node_as_loop(parent);
         if (nir_loop_has_continue_construct(loop) || cf_has_continue(&loop->body)) continue;
         nir_block* tail = nir_loop_last_block(loop);
+        if (tail != head && tail->successors[0] == head && !tail->successors[1])
+            group_accumulators(c, head, tail);
         nir_block* after = nir_loop_successor_block(loop);
         if (tail->successors[0] != head || tail->successors[1] ||
             !exec_list_is_empty(&after->instr_list) || after->cf_node.parent->type != nir_cf_node_if ||
@@ -5407,22 +5545,51 @@ static bool reassoc_aligned_add(nir_builder* b, nir_alu_instr* mask, void* data)
     return true;
 }
 
-static bool dynamic_weights(nir_shader* nir, bool* mixed) {
+static bool packed_weight_run(nir_block* block) {
+    nir_def *base = NULL, *binding = NULL;
+    int32_t prev = 0;
+    unsigned n = 0;
+    nir_foreach_instr(p, block) {
+        if (p->type != nir_instr_type_intrinsic) continue;
+        nir_intrinsic_instr* ld = nir_instr_as_intrinsic(p);
+        if (ld->intrinsic != nir_intrinsic_load_ssbo || ld->def.num_components != 2) continue;
+        if (ld->def.bit_size != 32 || nir_intrinsic_offset_shift(ld)) return false;
+        int32_t offset;
+        nir_def* d = peel_const_offset(ld->src[1].ssa, &offset);
+        if (!n) {
+            base = d;
+            binding = ld->src[0].ssa;
+        } else if (d != base || ld->src[0].ssa != binding || (int64_t)offset - prev != 256) {
+            return false;
+        }
+        prev = offset;
+        n++;
+    }
+    return n == 8;
+}
+
+static bool dynamic_weights(nir_shader* nir, bool* mixed, nir_block** packed) {
     bool dynamic = false, has_i8 = false;
+    unsigned total = 0;
+    nir_block* candidate = NULL;
     nir_foreach_function_impl(impl, nir) {
         nir_foreach_block(block, impl) {
-            bool wide = false, has_u4 = false;
+            bool wide = false;
+            unsigned u4 = 0;
             nir_foreach_instr(p, block) {
                 if (p->type != nir_instr_type_intrinsic) continue;
                 nir_intrinsic_instr* ii = nir_instr_as_intrinsic(p);
                 wide |= ii->intrinsic == nir_intrinsic_load_global_offset && ii->def.num_components == 4;
-                has_u4 |= ii->intrinsic == nir_intrinsic_imma;
+                u4 += ii->intrinsic == nir_intrinsic_imma;
                 has_i8 |= ii->intrinsic == nir_intrinsic_imma8;
             }
-            dynamic |= wide && has_u4;
+            dynamic |= wide && u4;
+            total += u4;
+            if (u4 == 8) candidate = block;
         }
     }
     *mixed = dynamic && has_i8;
+    *packed = !dynamic && !has_i8 && total == 8 && candidate && packed_weight_run(candidate) ? candidate : NULL;
     return dynamic;
 }
 
@@ -5500,7 +5667,7 @@ static void remat_inputs(nir_shader* nir) {
 }
 
 /* Bound the live weight set: multi-column loops already overlap many accumulators. */
-static void group_imma_loads(nir_shader* nir, bool compact) {
+static void group_imma_loads(nir_shader* nir, bool dynamic, nir_block* packed) {
     nir_foreach_function_impl(impl, nir) {
         nir_builder b = nir_builder_create(impl);
         bool changed = false;
@@ -5526,7 +5693,7 @@ static void group_imma_loads(nir_shader* nir, bool compact) {
                     (nir_intrinsic_access(ld) & ACCESS_VOLATILE)) { first = NULL; continue; }
                 int32_t offset;
                 nir_def *d = peel_const_offset(ld->src[1].ssa, &offset);
-                unsigned limit = compact && ld->intrinsic == nir_intrinsic_load_global_offset ? 4 : 8;
+                unsigned limit = block == packed || (dynamic && ld->intrinsic == nir_intrinsic_load_global_offset) ? 4 : 8;
                 if (!first || base != d || first->intrinsic != ld->intrinsic ||
                     first->src[0].ssa != ld->src[0].ssa || n >= limit) {
                     first = ld; last = p; base = d; n = 1; pairs = 0;
@@ -5975,18 +6142,58 @@ static bool pair_byte_rows(nir_shader* shader, nir_function_impl* impl, nir_bloc
     return true;
 }
 
-static void group_byte_loads(nir_shader* nir) {
+static bool group_products(nir_block* block) {
+    bool changed = false;
+    nir_foreach_instr(first, block) {
+        if (first->type != nir_instr_type_alu || nir_instr_as_alu(first)->op != nir_op_fmul) continue;
+        nir_instr* last = first;
+        nir_instr* p = nir_instr_next(first);
+        for (unsigned n = 1; n < 4 && p && p->type == nir_instr_type_alu; n++) {
+            nir_alu_instr* add = nir_instr_as_alu(p);
+            if (add->op != nir_op_ffma || add->src[2].src.ssa != nir_instr_def(last)) break;
+            p = nir_instr_next(p);
+            if (!p || p->type != nir_instr_type_alu || nir_instr_as_alu(p)->op != nir_op_fmul) break;
+            nir_alu_instr* mul = nir_instr_as_alu(p);
+            nir_instr* next = nir_instr_next(p);
+            if (!next || next->type != nir_instr_type_alu || nir_instr_as_alu(next)->op != nir_op_ffma ||
+                nir_instr_as_alu(next)->src[2].src.ssa != &mul->def) break;
+            nir_instr* x = nir_def_instr(mul->src[0].src.ssa);
+            nir_instr* y = nir_def_instr(mul->src[1].src.ssa);
+            if ((x->block == block && (x == first || !nir_instr_is_before(x, first))) ||
+                (y->block == block && (y == first || !nir_instr_is_before(y, first)))) break;
+            changed |= nir_instr_move(nir_after_instr(last), p);
+            last = p;
+            p = next;
+        }
+    }
+    return changed;
+}
+
+static void group_loop_loads(nir_shader* nir) {
     nir_foreach_function_impl(impl, nir) {
         bool changed = false;
         nir_foreach_block(block, impl) {
             if (block->cf_node.parent->type != nir_cf_node_loop) continue;
-            nir_instr* loads[8];
-            unsigned n = 0, stores = 0;
+            nir_foreach_instr(op, block) {
+                nir_def *args[4], *results[4];
+                if (exp_run(op, args, results)) {
+                    changed |= group_products(block);
+                    break;
+                }
+            }
+            nir_instr* loads[8], *shared[16];
+            unsigned n = 0, stores = 0, ns = 0;
             uint32_t binding = 0;
             bool safe = true;
             nir_foreach_instr(p, block) {
                 if (p->type != nir_instr_type_intrinsic) continue;
                 nir_intrinsic_instr* ii = nir_instr_as_intrinsic(p);
+                if (ii->intrinsic == nir_intrinsic_load_shared && ns < 16 &&
+                    ii->def.num_components == 1 && ii->def.bit_size == 32 &&
+                    !(nir_intrinsic_access(ii) & ACCESS_VOLATILE)) {
+                    shared[ns++] = p;
+                    continue;
+                }
                 uint32_t slot;
                 if (ii->intrinsic == nir_intrinsic_store_ssbo && n && !nir_intrinsic_access(ii) &&
                     def_const(ii->src[1].ssa, 0, &slot) && slot != binding) {
@@ -5994,7 +6201,7 @@ static void group_byte_loads(nir_shader* nir) {
                     continue;
                 }
                 if (ii->intrinsic != nir_intrinsic_load_ssbo || n == 8 || ii->def.num_components != 1 ||
-                    ii->def.bit_size != 32 || nir_intrinsic_align_mul(ii) != 1 ||
+                    ii->def.bit_size != 32 ||
                     nir_intrinsic_offset_shift(ii) ||
                     nir_intrinsic_access(ii) != (ACCESS_CAN_REORDER | ACCESS_NON_WRITEABLE) ||
                     !def_const(ii->src[0].ssa, 0, &slot) || (n && slot != binding)) {
@@ -6004,15 +6211,44 @@ static void group_byte_loads(nir_shader* nir) {
                 binding = slot;
                 loads[n++] = p;
             }
-            if (!safe || n < 4 || stores < 2) continue;
+            if (safe && !n && ns >= 9 && !stores) {
+                nir_instr* base = nir_instr_prev(shared[0]);
+                if (!base) continue;
+                nir_instr* chain[16];
+                unsigned count = 0;
+                for (unsigned j = 1; j < ns; j++) {
+                    nir_def* address = nir_instr_as_intrinsic(shared[j])->src[0].ssa;
+                    if (!collect_imma_address(base, address, chain, &count, 0)) {
+                        safe = false;
+                        break;
+                    }
+                }
+                if (!safe) continue;
+                for (unsigned j = 0; j < count; j++)
+                    changed |= nir_instr_move(nir_before_instr(shared[0]), chain[j]);
+                for (unsigned j = 1; j < ns; j++)
+                    changed |= nir_instr_move(nir_after_instr(shared[j - 1]), shared[j]);
+                continue;
+            }
+            if (!safe || n < 4) continue;
+            if (ns ? (ns != 8 || n != ns || stores || !nir_instr_is_before(shared[0], loads[0]))
+                   : stores < 2) continue;
             nir_instr* first = loads[0];
             nir_instr* anchor = nir_instr_prev(first);
             if (!anchor) continue;
             nir_instr* chain[16];
             unsigned count = 0;
-            for (unsigned j = 1; j < n; j++) {
+            for (unsigned j = 0; j < n; j++) {
                 nir_intrinsic_instr* ld = nir_instr_as_intrinsic(loads[j]);
-                if (!collect_imma_address(anchor, ld->src[0].ssa, chain, &count, 0) ||
+                if (ns ? nir_intrinsic_align_mul(ld) < 4 : nir_intrinsic_align_mul(ld) != 1) {
+                    safe = false;
+                    break;
+                }
+                if (!j) continue;
+                if ((ns && (!nir_instr_is_before(first, shared[j]) ||
+                            !collect_imma_address(anchor, nir_instr_as_intrinsic(shared[j])->src[0].ssa,
+                                                  chain, &count, 0))) ||
+                    !collect_imma_address(anchor, ld->src[0].ssa, chain, &count, 0) ||
                     !collect_imma_address(anchor, ld->src[1].ssa, chain, &count, 0)) {
                     safe = false;
                     break;
@@ -6023,6 +6259,15 @@ static void group_byte_loads(nir_shader* nir) {
                 changed |= nir_instr_move(nir_before_instr(first), chain[j]);
             for (unsigned j = 1; j < n; j++)
                 changed |= nir_instr_move(nir_after_instr(loads[j - 1]), loads[j]);
+            if (ns) {
+                nir_instr* last = loads[n - 1];
+                for (unsigned j = 1; j < ns; j++) {
+                    changed |= nir_instr_move(nir_after_instr(last), shared[j]);
+                    last = shared[j];
+                }
+                changed |= group_products(block);
+                continue;
+            }
             nir_foreach_instr_safe(p, block) {
                 if (p->type != nir_instr_type_alu) continue;
                 nir_alu_instr* right = nir_instr_as_alu(p);
@@ -6053,8 +6298,10 @@ static nir_def* reduction_delta(nir_instr* p) {
         return NULL;
     nir_intrinsic_instr* sh = nir_instr_as_intrinsic(p);
     if (sh->intrinsic != nir_intrinsic_shuffle_xor || sh->def.num_components != 1 ||
-        sh->def.bit_size != 32 || nir_def_instr(sh->src[0].ssa)->type != nir_instr_type_phi ||
-        nir_def_instr(sh->src[1].ssa)->type != nir_instr_type_phi)
+        sh->def.bit_size != 32 ||
+        (nir_def_instr(sh->src[1].ssa)->type != nir_instr_type_load_const &&
+         (nir_def_instr(sh->src[0].ssa)->type != nir_instr_type_phi ||
+          nir_def_instr(sh->src[1].ssa)->type != nir_instr_type_phi)))
         return NULL;
     nir_instr* next = nir_instr_next(p);
     if (!next || next->type != nir_instr_type_alu) return NULL;
@@ -6086,7 +6333,10 @@ static void interleave_dot_products(nir_shader* nir) {
                         if (n && a->src[0].src.ssa != rows[0][j]->src[0].src.ssa) break;
                         nir_instr* x = nir_def_instr(a->src[0].src.ssa);
                         nir_instr* y = nir_def_instr(a->src[1].src.ssa);
-                        if (x->type != nir_instr_type_phi || x->block != block ||
+                        if (x->block != block || (x->type != nir_instr_type_phi &&
+                            (x->type != nir_instr_type_intrinsic ||
+                             nir_instr_as_intrinsic(x)->intrinsic != nir_intrinsic_load_ssbo ||
+                             !nir_instr_is_before(x, first))) ||
                             (y->block == block && (y == first || !nir_instr_is_before(y, first)))) break;
                         rows[n][j] = a;
                         next = nir_instr_next(next);
@@ -6113,6 +6363,8 @@ static void group_reduction_shuffles(nir_shader* nir) {
                 nir_instr* last = p;
                 nir_instr* next = nir_instr_next(nir_instr_next(p));
                 for (unsigned i = 1; i < 4 && reduction_delta(next) == delta; i++) {
+                    nir_instr* value = nir_def_instr(nir_instr_as_intrinsic(next)->src[0].ssa);
+                    if (value->block == block && !nir_instr_is_before(value, p)) break;
                     nir_instr* after = nir_instr_next(nir_instr_next(next));
                     nir_instr_move(nir_after_instr(last), next);
                     next->pass_flags = i;
@@ -6203,9 +6455,12 @@ static bool lower(nir_shader* nir, bool* compact, bool* mixed) {
     }
     if (nir_shader_alu_pass(nir, merge_u16, nir_metadata_control_flow, NULL))
         nir_opt_dce(nir);
-    *compact = dynamic_weights(nir, mixed);
-    if (*compact) remat_inputs(nir);
-    group_imma_loads(nir, *compact);
+    nir_block* packed;
+    bool dynamic = dynamic_weights(nir, mixed, &packed);
+    /* Four packed loads and two address pairs keep a 512-thread CTA at 64 GPRs per thread. */
+    *compact = dynamic || packed;
+    if (dynamic) remat_inputs(nir);
+    group_imma_loads(nir, dynamic, packed);
     overlap_imma8_loads(nir);
     pair_independent_imma(nir);
     hoist_imma8_independent_alu(nir);
@@ -6213,8 +6468,8 @@ static bool lower(nir_shader* nir, bool* compact, bool* mixed) {
     nir_shader_clear_pass_flags(nir);
     interleave_dot_products(nir);
     group_reduction_shuffles(nir);
-    group_byte_loads(nir);
-    if (!*mixed && !*compact) stage_fragment_loads(nir);
+    group_loop_loads(nir);
+    if (!dynamic) stage_fragment_loads(nir);
     if (*mixed) sink_loop_indices(nir);
     return true;
 }
@@ -6468,6 +6723,12 @@ static void sched_srcs(const uint32_t w[4], unsigned op, unsigned form,
             if (r != 255)
                 for (unsigned i = 0; i < count && r + i < 255; i++) out[n++] = (int)(r + i);
         }
+        *nout = n;
+        return;
+    }
+    if (op == 0x108 && form == 1 && nv_get_field(w, 74, 80) == NV_MUFU_EX2) {
+        r = (unsigned)nv_get_field(w, 32, 40);
+        if (r != 255) out[n++] = (int)r;
         *nout = n;
         return;
     }

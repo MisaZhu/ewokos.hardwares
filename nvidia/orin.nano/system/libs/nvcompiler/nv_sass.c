@@ -669,38 +669,19 @@ void nv_stl(uint32_t out[4], nv_src addr, nv_src data, int32_t offset,
     finish(out, c);
 }
 
-/* ---- SHFL (hardware warp shuffle, sm_87) ---------------------------------
- * IDX: opcode 0x589, lane register in bits[32:40].  UP/DOWN/BFLY: opcode
- * 0xf89, mode base in bits[56:64] (DOWN 0x08, BFLY 0x0c), delta packed into
- * bits[48:64]; clamp (max lane, 0x1f for full warp) in bits[40:48].  Guard
- * predicate PT, dst[16:24], source value[24:32].  Encoding matched against
- * nvcc sm_87 output. */
-static int shfl_log2(uint32_t v) { int l = 0; while (v > 1) { v >>= 1; l++; } return l; }
-
 void nv_shfl(uint32_t out[4], uint8_t dst, uint8_t src, int mode,
              nv_src delta, uint32_t clamp, nv_ctrl c) {
     memset(out, 0, 16);
-    /* mode: 0=IDX 1=UP 2=DOWN 3=BFLY */
-    nv_set_field(out, 0, 12, mode == 0 || delta.kind != NV_SRC_IMM ? 0x589 : 0xf89);
+    int immediate = mode != 0 && delta.kind == NV_SRC_IMM;
+    nv_set_field(out, 0, 12, immediate ? 0xf89 : 0x589);
     set_dst(out, dst);
     nv_set_field(out, 24, 32, src);
     nv_set_field(out, 40, 48, clamp);
-    if (mode == 0) {
+    nv_set_field(out, 58, 60, mode);
+    if (immediate)
+        nv_set_field(out, 53, 58, delta.imm & 31u);
+    else
         nv_set_field(out, 32, 40, delta.reg);
-    } else {
-        uint32_t base = mode == 3 ? 0x0c : mode == 2 ? 0x08 : 0x04;
-        if (delta.kind == NV_SRC_IMM) {
-            uint32_t d = delta.imm;
-            int lg = shfl_log2(d);
-            uint32_t b3 = base + (d >= 8 ? (uint32_t)(lg - 2) : 0);
-            uint32_t b2 = d < 8 ? (0x20u << lg) : 0;
-            nv_set_field(out, 48, 56, b2);
-            nv_set_field(out, 56, 64, b3);
-        } else {
-            nv_set_field(out, 32, 40, delta.reg);
-            nv_set_field(out, 56, 64, base);
-        }
-    }
     out[2] = 0x000e0000u;   /* SHFL lane-select field (nvcc constant) */
     finish(out, c);
 }
@@ -1348,7 +1329,12 @@ void nv_retime_straight(nv_asm* a) {
                 for (int b = 0; b < 8; b++)
                     if (wrp >> b & 1) prdy[b] = T + 13;
             } else if (s2_has_dst(op) && dst < 255) {
-                rdy[dst] = T + 6;
+                /* Grouped shuffles use a write scoreboard, not a fixed ALU latency. */
+                const uint32_t* next = q + 1 < n ? a->w[i + q + 1] : NULL;
+                int grouped = s2f(w, 0, 16) == 0x7f89 && s2f(w, 110, 113) < 6 &&
+                              (s2f(w, 113, 116) == 0 || (next && s2f(next, 0, 16) == 0x7f89 &&
+                                                        s2f(next, 113, 116) == 0));
+                rdy[dst] = T + (grouped ? 0 : 6);
             }
         }
         int exit = T + (int)s2f(a->w[j - 1], 105, 109);
