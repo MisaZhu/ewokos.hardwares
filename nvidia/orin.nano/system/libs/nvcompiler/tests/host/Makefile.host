@@ -82,6 +82,17 @@ control-flow: compiler
 	 -pthread -lm -o $(OUT)/test_control_flow
 	cd $(OUT) && ./test_control_flow
 
+.PHONY: ssbo
+ssbo: compiler
+	$(HOST_CC) $(FLAGS) -std=gnu11 -c $(HERE)/host_support.c -o $(OUT)/ssbo_support.o
+	$(HOST_CC) $(FLAGS) -std=gnu11 -ffp-contract=off -c $(HERE)/nv_emu.c -o $(OUT)/ssbo_emu.o
+	$(HOST_CC) $(FLAGS) -std=gnu11 -I$(ROOT)/projects/kuda/libs/kuda/src \
+	 -c $(HERE)/test_ssbo.c -o $(OUT)/test_ssbo.o
+	$(HOST_CC) $(FLAGS) -std=gnu11 -c $(ROOT)/projects/kuda/libs/kuda/src/cubin.c -o $(OUT)/ssbo_parse.o
+	$(HOST_CXX) $(OUT)/test_ssbo.o $(OUT)/ssbo_parse.o $(OUT)/ssbo_emu.o $(OUT)/ssbo_support.o \
+	 $(OUT)/libbackend.a $(OUT)/libfrontend.a $(OUT)/libbackend.a -pthread -lm -o $(OUT)/test_ssbo
+	cd $(OUT) && ./test_ssbo
+
 # IMMA encoder conformance: nv_imma must reproduce every IMMA word in nvcc's
 # q4k_gemv bit-for-bit (references captured from the oracle cubin).
 imma:

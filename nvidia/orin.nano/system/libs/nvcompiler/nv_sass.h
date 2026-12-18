@@ -332,6 +332,8 @@ int nv_asm_finish(nv_asm* a);
 void nv_schedule_runs(nv_asm* a);
 void nv_retime_straight(nv_asm* a);
 unsigned nv_fill_imma_slots(nv_asm* a);
+/* Compact scheduled masks after label resolution and repatch relative branches. */
+int nv_compact_masks(nv_asm* a);
 /* total bytes of assembled code */
 static inline unsigned nv_asm_bytes(const nv_asm* a) { return a->n * 16; }
 

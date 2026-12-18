@@ -85,6 +85,8 @@ BSYNC=0x941 BREAK=0x942 BSSY=0x945 S2R=0x919 CS2R=0x805 R2UR=0x3c2 (sm<100; 0x2c
 nvcc vs NAK 差异 (已踩坑): F2F.F32.F32(0x104 32→32) 是 no-op sm87 拒绝, 用 F2F.F32.F64(0x110);
 LDG.E/STG.E 需 bit76=1(.E) + uniform base reg + size_bit72=1; MOV quad_lanes[72:76]=0xf; IMAD carry-in pred[87:90]=false;
 @P0 BRA 条件在 guard[12:15] 非 [87:90]; **SEL/ALU src0 不支持立即数** (用 SEL dst,RZ,imm,!P 实现 0/1 选择)。
+`nir_op_ftanh` 饱和时也要用 `SEL dst,approx,0x3f800000,!P`。立即数放在 `src0` 会静默读 R0，
+导致 Gemma4 第 0 层 GELU 在大输入上出错；`test_tanh_saturation` 覆盖正负阈值 `0x41102cb4` 及区间内外。
 
 ### 3.2 寄存器分配
 - lowering 后全部是 32-bit 标量; 常量 (load_const/undef) 是操作数, 不占寄存器 (非零常量进不了立即数槽时物化到 scratch R0..R3)。
@@ -98,16 +100,16 @@ LDG.E/STG.E 需 bit76=1(.E) + uniform base reg + size_bit72=1; MOV quad_lanes[72
 - loop = break 作用域 (进循环前 arm 一次) + continue 作用域 (每轮重新 arm)。
 - break/continue: 把目标深度写入 escape 寄存器 (R4), 逐层经 BSYNC 退出, 每层 `ISETP.LT.U32 P0, esc, d; @P0 BRA 父 merge`。return/halt 直接 `EXIT`。
 - phi: 前驱块尾发并行 copy, 环用 scratch 打破。
-- 调度: 全串行 (每条等前一条的 barrier), 正确优先, 未做 scoreboard 优化 (实验结论见 §3.6)。
+- 调度（2026-12-18）：按寄存器跟踪记分板。B0 保护访存地址，活跃性不能代替屏障完成判定。删除死掩码后必须重定位分支；P0/P2 独立比较可错开发射，真实谓词消费者仍须等满 13 拍。§3.6 为早期实验记录。
 
 ### 3.4 SSBO 寻址
 `load_ssbo` / `store_ssbo` 的 block index 须为常量。**`.E` 访存指令隐含一个 UR 操作数 (nvdisasm 不打印), 必须装 `c[0x0][0x118]` (launch 时为 0), 与 nvcc 一致 (已测)**:
 ```
 ULDC.64 UR4, c[0x0][0x118]                    ; 入口一次
-MOV R0, offset ; MOV R1, 1
-IMAD.WIDE.U32 R0, R0, R1, c[0x0][0x200+8*b]   ; R0:R1 = 基址 + 偏移
+IMAD.WIDE.U32 R0, Roffset, R4, c[0x0][pointer_base+8*b]  ; R4 = 1
 STG.E [R0.64+4i], Rdata
 ```
+`IMAD.WIDE.U32` 读取对齐的 64 位加数，不要再加一次高半。只有同址直连的 `LDG.E` 使用 6 拍，存储和原子路径保留 13 拍。宿主 `Makefile.host` 的 `ssbo` 目标覆盖高地址与跨 4 GiB 进位。
 把缓冲区 VA 放进 UR、GPR 里只放偏移的写法, 硬件报 `warp_esr` 错误码 `0x10` (INVALID_ADDR_SPACE)。
 
 ### 3.5 cubin 合成 (已测)
@@ -207,9 +209,12 @@ GPR 写后读 4 拍 (读者是 FSETP/MOV/LDG/STG 为 5, I2F 为 6); 谓词→gua
 ### 5.3 cb0 布局契约 (`nv_meta.h`, 编译器↔daemon)
 QMD launch state 占头部: `[0x00]blockDim` / `[0x0c]gridDim` / `[0x28]stackPtr`。
 `NV_UNIFORM_BASE_OFF=0x40` (uniform blob, 后端 load_uniform 偏置 0x40, 避开 launch state);
-`NV_SSBO_BASE_OFF=0x200` (SSBO 基址 VA, block i 在 0x200+i*8); `NV_CB0_SIZE=0x240`。
-`[0x118]` 须保持 0 (`.E` 访存的 UR 操作数从这里取, 见 §3.4)。
-uniform 须 < 0x1c0 字节 (112 dwords)。daemon `ga10b_kernel_launch_compute` 填这些槽。
+`[0x118,0x120)` 须保持 0（`.E` 访存的 UR 操作数从这里取，见 §3.4）。
+
+- 固定布局：`NV_SSBO_BASE_OFF=0x200`，16 个 8 字节槽止于 `0x280`。`param_base=0` 时 daemon 会扫描所有槽填 NULL，不能缩到 640 字节以下。含纹理描述符的完整 `NV_CB0_SIZE=0x300`。
+- kudacc 紧凑布局：不需要 NULL 绑定或纹理、且指针表能放进 `0x118` 之前时，指针表接在标量区之后并按 8 字节对齐，`param_base=0x40`、CB0 为 `0x120` 字节。必须同步重定位 `IMAD.WIDE` 和成对 `MOV`，沿用链接后的 SSBO 下标。`KPARAM_INFO` 偏移相对于参数窗口，不是绝对 CB0 地址。
+- `u_null_mask` 的位号是声明 binding，不是参数 ordinal 或链接后的槽号。`kudacc-nv` 用与 `KPARAM_INFO` 相同的映射读取地址，比较地址的两个 32 位字与最后一个空槽（`0x278/0x27c`）。两者都是通道私有 scratch VA 才表示 NULL。需要指针判空的核最多占 15 槽，普通核仍可用 16 槽。
+- 图执行时固定布局的参数快照从偏移 0 开始，前 `0x40` 字节必须保留模板中的启动状态，复制快照后再绑定 NULL。用 `make -C projects/kudacc test-nv-null` 检查判空，在宿主运行 `test_graph_tpl ops_all.cubin rope_qk` 检查图提交。
 
 ### 5.4 部署
 - loader 64MB→**128MB** (`efi/main.c` 3 处: lz4_unwrap usize 上限 / net max_size / load_file fallback)。全桌面镜像 ~91MB 超原 64MB 限。
