@@ -15,6 +15,12 @@
 #define Q8B_POOL_BYTES (64u * 1024u * 1024u)
 #define Q8B_POOL_MIN_ALLOC (1024u * 1024u)
 #define Q8B_POOL_ALIGN 256u
+/* Every direct (non-pool) allocation is its own shm segment and consumes
+   one of the kernel's SHM_MAX (128) per-process attach slots, shared with
+   the uniform segment, pools and transient program uploads. Models with
+   many sub-MB tensors (gemma4: 125 of them) exhaust the table mid-load;
+   past this budget new allocations sub-allocate from a pool instead. */
+#define Q8B_DIRECT_ALLOC_MAX 96u
 
 struct q8b_pool {
     struct q8b_pool *next;
@@ -40,6 +46,7 @@ struct q8b_ctx {
     struct q8b_alloc *allocs;
     struct q8b_pool *pools;
     size_t used;
+    unsigned ndirect; /* direct segments attached, see Q8B_DIRECT_ALLOC_MAX */
     int uniform_shm;
     uint32_t *uniform;
     ewokos_addr_t uniform_phy;
@@ -290,7 +297,8 @@ static CUresult q8b_mem_alloc(CUcontext ctx, CUdeviceptr *dptr, size_t bytes)
         return KUDA_ERROR_OUT_OF_MEMORY;
     a->shm_id = -1;
     a->size = bytes;
-    if (qc->pool_always || qc->pools || bytes >= Q8B_POOL_MIN_ALLOC) {
+    if (qc->pool_always || qc->pools || bytes >= Q8B_POOL_MIN_ALLOC ||
+        qc->ndirect >= Q8B_DIRECT_ALLOC_MAX) {
         size_t aligned = (bytes + Q8B_POOL_ALIGN - 1) & ~(Q8B_POOL_ALIGN - 1);
         struct q8b_pool *pool = qc->pools;
         while (pool && aligned > pool->size - pool->used)
@@ -331,6 +339,8 @@ static CUresult q8b_mem_alloc(CUcontext ctx, CUdeviceptr *dptr, size_t bytes)
              bytes, (unsigned long long)qc->used);
         free(a);
         return KUDA_ERROR_OUT_OF_MEMORY;
+    } else {
+        qc->ndirect++;
     }
     a->next = qc->allocs;
     qc->allocs = a;

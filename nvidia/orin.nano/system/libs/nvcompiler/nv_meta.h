@@ -18,7 +18,7 @@
  * SSBO region (NV_SSBO_BASE_OFF - NV_UNIFORM_BASE_OFF bytes). */
 #define NV_UNIFORM_BASE_OFF 0x40u
 #define NV_SSBO_BASE_OFF    0x200u
-#define NV_MAX_SSBO         8u
+#define NV_MAX_SSBO         16u
 
 /* Software texture sampling (nv_tex.c): a lowered sampler reads its image as
  * a linear RGBA-word array through an SSBO.  SSBO block 0 is the framebuffer;

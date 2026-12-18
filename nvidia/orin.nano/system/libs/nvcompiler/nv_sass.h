@@ -144,6 +144,9 @@ void nv_set_guard(uint32_t w[4], nv_pred p);
 
 /* MOV / UMOV */
 void nv_mov(uint32_t out[4], uint8_t dst, nv_src src, nv_ctrl c);
+/* LEA Rd, Ra, Rb, shift: Rd = (Ra << shift) + Rb, src2 = RZ */
+void nv_lea(uint32_t out[4], uint8_t dst, nv_src a, nv_src b, int shift,
+            nv_ctrl c);
 void nv_umov(uint32_t out[4], uint8_t udst, nv_src src, nv_ctrl c);
 
 /* float ALU */
@@ -153,6 +156,13 @@ void nv_fmul(uint32_t out[4], uint8_t dst, nv_src a, nv_src b,
              int sat, int ftz, enum nv_rnd rnd, nv_ctrl c);
 void nv_ffma(uint32_t out[4], uint8_t dst, nv_src a, nv_src b, nv_src cc,
              int sat, int ftz, enum nv_rnd rnd, nv_ctrl c);
+/* fp64: operands are even-aligned register pairs */
+void nv_dadd(uint32_t out[4], uint8_t dst, nv_src a, nv_src b,
+             enum nv_rnd rnd, nv_ctrl c);
+void nv_dmul(uint32_t out[4], uint8_t dst, nv_src a, nv_src b,
+             enum nv_rnd rnd, nv_ctrl c);
+void nv_dfma(uint32_t out[4], uint8_t dst, nv_src a, nv_src b, nv_src cc,
+             enum nv_rnd rnd, nv_ctrl c);
 void nv_fmnmx(uint32_t out[4], uint8_t dst, nv_src a, nv_src b,
               nv_pred min_pred, int ftz, nv_ctrl c);
 void nv_fsetp(uint32_t out[4], uint8_t pdst, nv_src a, nv_src b,
@@ -190,6 +200,7 @@ void nv_mufu(uint32_t out[4], uint8_t dst, nv_src src, uint8_t op, nv_ctrl c);
 #define NV_MUFU_LG2 3
 #define NV_MUFU_RCP 4
 #define NV_MUFU_RSQ 5
+#define NV_MUFU_RCP64 6   /* fp64 reciprocal: writes the HIGH half, dst is odd */
 #define NV_MUFU_SQRT 8
 
 /* conversions.  *_bits are 16/32/64; size fields encode ilog2(bits/8). */
@@ -199,9 +210,17 @@ void nv_f2i(uint32_t out[4], uint8_t dst, nv_src src, int is_signed,
             int dst_bits, int src_bits, enum nv_rnd rnd, int ftz, nv_ctrl c);
 void nv_i2f(uint32_t out[4], uint8_t dst, nv_src src, int is_signed,
             int dst_bits, int src_bits, enum nv_rnd rnd, nv_ctrl c);
+/* I2FP.F32.{S32,U32} Rd, Rb: the integer-pipe conversion nvcc emits for 32-bit
+ * int->float, with no scoreboard.  Register source only. */
+void nv_i2fp(uint32_t out[4], uint8_t dst, nv_src src, int is_signed,
+             nv_ctrl c);
 /* FRND: round a float to an integral float (floor/ceil/trunc/round-even) */
 void nv_frnd(uint32_t out[4], uint8_t dst, nv_src src, int bits,
              enum nv_rnd rnd, int ftz, nv_ctrl c);
+/* HADD2.F32 Rd, -RZ, Rs.H{0,1}_{0,1}: the one-instruction half -> float
+ * idiom nvcc emits for __half2float.  half_hi picks Rs's upper half. */
+void nv_hadd2_f32(uint32_t out[4], uint8_t dst, uint8_t src, int half_hi,
+                  nv_ctrl c);
 
 /* memory: global load/store (LDG.E / STG.E).  addr is a 64-bit GPR pair when
  * addr64 != 0; uaddr is the uniform base register (URZ for none, treated as
@@ -221,6 +240,11 @@ void nv_atomg(uint32_t out[4], uint8_t dst, nv_src addr, int addr64,
 void nv_lds(uint32_t out[4], uint8_t dst, nv_src addr, int32_t offset,
             enum nvmt mt, nv_ctrl c);
 void nv_sts(uint32_t out[4], nv_src addr, nv_src data, int32_t offset,
+            enum nvmt mt, nv_ctrl c);
+/* local memory spill slots (LDL/STL); base is c[0x0][0x28], the window top */
+void nv_ldl(uint32_t out[4], uint8_t dst, nv_src addr, int32_t offset,
+            enum nvmt mt, nv_ctrl c);
+void nv_stl(uint32_t out[4], nv_src addr, nv_src data, int32_t offset,
             enum nvmt mt, nv_ctrl c);
 /* hardware warp shuffle: mode 0=IDX 1=UP 2=DOWN 3=BFLY(XOR); delta is a lane
  * register (IDX) or a delta register / power-of-two immediate (UP/DOWN/BFLY);
@@ -305,6 +329,9 @@ void nv_asm_break(nv_asm* a, uint8_t bar, int label, nv_pred cond, nv_ctrl c);
 void nv_asm_bssy(nv_asm* a, uint8_t bar, int label, nv_pred cond, nv_ctrl c);
 /* resolve patches; returns 0 on success, -1 on unbound label / overflow */
 int nv_asm_finish(nv_asm* a);
+void nv_schedule_runs(nv_asm* a);
+void nv_retime_straight(nv_asm* a);
+unsigned nv_fill_imma_slots(nv_asm* a);
 /* total bytes of assembled code */
 static inline unsigned nv_asm_bytes(const nv_asm* a) { return a->n * 16; }
 

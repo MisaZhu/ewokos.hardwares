@@ -13,7 +13,7 @@
 	if (rc_ != KUDA_SUCCESS) { \
 		const char *s_ = NULL; \
 		kuGetErrorString(rc_, &s_); \
-		klog("%s:%d: %s (%d)\n", __FILE__, __LINE__, s_ ? s_ : "KUDA error", rc_); \
+		slog("%s:%d: %s (%d)\n", __FILE__, __LINE__, s_ ? s_ : "KUDA error", rc_); \
 		return 1; \
 	} \
 } while (0)
@@ -57,12 +57,12 @@ static int run_vec_add(CUmodule mod, unsigned offset)
 		}
 	}
 	if (bad != n) {
-		klog("vec_add offset=%u mismatch[%u]: got=%f expected=%f\n",
+		slog("vec_add offset=%u mismatch[%u]: got=%f expected=%f\n",
 		       offset, bad, out[bad],
 		       a[bad + input_offset] + b[bad + input_offset]);
 		return 1;
 	}
-	klog("vec_add offset=%u: %u values OK\n", offset, n);
+	slog("vec_add offset=%u: %u values OK\n", offset, n);
 	return 0;
 }
 
@@ -103,13 +103,13 @@ static int run_rmsnorm(CUmodule mod, int rows, int cols, int inplace)
 		for (int c = 0; c < cols; c++) {
 			double expected = gamma[c] * x[r * cols + c] * inv;
 			if (fabs(out[r * cols + c] - expected) > 2e-5) {
-				klog("rmsnorm rows=%d cols=%d inplace=%d mismatch[%d,%d]: got=%f expected=%f\n",
+				slog("rmsnorm rows=%d cols=%d inplace=%d mismatch[%d,%d]: got=%f expected=%f\n",
 				     rows, cols, inplace, r, c, out[r * cols + c], expected);
 				return 1;
 			}
 		}
 	}
-	klog("rmsnorm rows=%d cols=%d inplace=%d: OK\n", rows, cols, inplace);
+	slog("rmsnorm rows=%d cols=%d inplace=%d: OK\n", rows, cols, inplace);
 	return 0;
 }
 
@@ -143,14 +143,14 @@ static int run_rope(CUmodule mod)
 			double e0 = x0 * c - x1 * s, e1 = x0 * s + x1 * c;
 			if (fabs(out[r * cols + j] - e0) > 5e-5 ||
 			    fabs(out[r * cols + j + cols / 2] - e1) > 5e-5) {
-				klog("rope rows=%d mismatch row=%d pair=%d: got=%f,%f expected=%f,%f\n",
+				slog("rope rows=%d mismatch row=%d pair=%d: got=%f,%f expected=%f,%f\n",
 				     rows, r, j, out[r * cols + j],
 				     out[r * cols + j + cols / 2], e0, e1);
 				return 1;
 			}
 		}
 	}
-	klog("rope rows=%d cols=%d: OK\n", rows, cols);
+	slog("rope rows=%d cols=%d: OK\n", rows, cols);
 	return 0;
 }
 
@@ -185,12 +185,12 @@ static int run_gemv_offset(CUmodule mod)
 		for (int c = 0; c < k; c++)
 			expected += (double)w[r * k + c] * x[2 * k + c];
 		if (fabs(out[r] - expected) > 2e-5) {
-			klog("gemv offset mismatch row=%d: got=%f expected=%f\n",
+			slog("gemv offset mismatch row=%d: got=%f expected=%f\n",
 			     r, out[r], expected);
 			return 1;
 		}
 	}
-	klog("gemv input/output offset: OK\n");
+	slog("gemv input/output offset: OK\n");
 	return 0;
 }
 
@@ -245,13 +245,13 @@ static int run_rms_gemv(CUmodule mod)
 				expected += (double)w[r * k + c] * gamma[c] *
 				            x[t * k + c] * inv;
 			if (fabs(out[t * n + r] - expected) > 3e-5) {
-				klog("rms+gemv mismatch token=%d row=%d: got=%f expected=%f\n",
+				slog("rms+gemv mismatch token=%d row=%d: got=%f expected=%f\n",
 				     t, r, out[t * n + r], expected);
 				return 1;
 			}
 		}
 	}
-	klog("rms+gemv rows=%d: OK\n", rows);
+	slog("rms+gemv rows=%d: OK\n", rows);
 	return 0;
 }
 
@@ -301,7 +301,7 @@ static int run_attention(CUmodule mod, int chained)
 			for (int d = 0; d < dim; d++) {
 				double expected = gamma[d] * q[h * dim + d] * inv;
 				if (fabs(out[h * dim + d] - expected) > 3e-5) {
-					klog("chain rms mismatch head=%d dim=%d: got=%f expected=%f\n",
+					slog("chain rms mismatch head=%d dim=%d: got=%f expected=%f\n",
 					     h, d, out[h * dim + d], expected);
 					return 1;
 				}
@@ -327,7 +327,7 @@ static int run_attention(CUmodule mod, int chained)
 				if (fabs(out[h * dim + j] - q[h * dim + j]) > 3e-5 ||
 				    fabs(out[h * dim + j + dim / 2] -
 				         q[h * dim + j + dim / 2]) > 3e-5) {
-					klog("chain rope mismatch head=%d pair=%d: got=%f,%f expected=%f,%f\n",
+					slog("chain rope mismatch head=%d pair=%d: got=%f,%f expected=%f,%f\n",
 					     h, j, out[h * dim + j], out[h * dim + j + dim / 2],
 					     q[h * dim + j], q[h * dim + j + dim / 2]);
 					return 1;
@@ -364,13 +364,13 @@ static int run_attention(CUmodule mod, int chained)
 				expected += scores[p] * v[(p * kv_heads + kvh) * dim + d];
 			expected /= sum;
 			if (fabs(out[h * dim + d] - expected) > 3e-5) {
-				klog("attention chained=%d mismatch head=%d dim=%d: got=%f expected=%f\n",
+				slog("attention chained=%d mismatch head=%d dim=%d: got=%f expected=%f\n",
 				     chained, h, d, out[h * dim + d], expected);
 				return 1;
 			}
 		}
 	}
-	klog("attention chained=%d heads=%d len=%d: OK\n", chained, heads, plen);
+	slog("attention chained=%d heads=%d len=%d: OK\n", chained, heads, plen);
 	return 0;
 }
 
@@ -436,14 +436,14 @@ static int run_attention_offsets(CUmodule mod)
 				expected /= sum;
 				int oi = (t * heads + h) * dim + d;
 				if (fabs(out[oi] - expected) > 3e-5) {
-					klog("attention offset mismatch token=%d head=%d dim=%d: got=%f expected=%f\n",
+					slog("attention offset mismatch token=%d head=%d dim=%d: got=%f expected=%f\n",
 					     t, h, d, out[oi], expected);
 					return 1;
 				}
 			}
 		}
 	}
-	klog("attention input/output offsets: OK\n");
+	slog("attention input/output offsets: OK\n");
 	return 0;
 }
 
@@ -483,11 +483,11 @@ static int run_eltwise_chain(CUmodule mod)
 		double v = a[i] + b[i];
 		double expected = v / (1.0 + exp(-v)) * b[i];
 		if (fabs(out[i] - expected) > 3e-5) {
-			klog("eltwise mismatch[%d]: got=%f expected=%f\n", i, out[i], expected);
+			slog("eltwise mismatch[%d]: got=%f expected=%f\n", i, out[i], expected);
 			return 1;
 		}
 	}
-	klog("eltwise inplace add/silu/mul n=%d: OK\n", n);
+	slog("eltwise inplace add/silu/mul n=%d: OK\n", n);
 	return 0;
 }
 
@@ -598,13 +598,13 @@ static int run_qk_incremental(CUmodule mod)
 				expected += scores[p] * v[(p * kv_heads + kvh) * dim + d];
 			expected /= sum;
 			if (fabs(out[h * dim + d] - expected) > 3e-5) {
-				klog("qk incremental mismatch head=%d dim=%d: got=%f expected=%f\n",
+				slog("qk incremental mismatch head=%d dim=%d: got=%f expected=%f\n",
 				     h, d, out[h * dim + d], expected);
 				return 1;
 			}
 		}
 	}
-	klog("qk incremental norm/rope/attention: OK\n");
+	slog("qk incremental norm/rope/attention: OK\n");
 	return 0;
 }
 
@@ -657,13 +657,13 @@ static int run_gemv_rms(CUmodule mod)
 		for (int c = 0; c < k; c++) {
 			double expected = gamma[c] * raw[c] * inv;
 			if (fabs(out[r * k + c] - expected) > 3e-5) {
-				klog("gemv+rms mismatch row=%d col=%d: got=%f expected=%f\n",
+				slog("gemv+rms mismatch row=%d col=%d: got=%f expected=%f\n",
 				     r, c, out[r * k + c], expected);
 				return 1;
 			}
 		}
 	}
-	klog("gemv+rms rows=%d: OK\n", rows);
+	slog("gemv+rms rows=%d: OK\n", rows);
 	return 0;
 }
 
@@ -736,13 +736,13 @@ static int run_attention_long(CUmodule mod, int heads, int kv_heads, int dim)
 					expected /= sum;
 					float tol = 1e-4f * (1.0f + fabs(expected));
 					if (!isfinite(out[h * dim + d]) || fabs(out[h * dim + d] - expected) > tol) {
-						klog("attention long mismatch len=%d cap=%g head=%d dim=%d got=%f expected=%f\n",
+						slog("attention long mismatch len=%d cap=%g head=%d dim=%d got=%f expected=%f\n",
 						     plen, cap, h, d, out[h * dim + d], expected);
 						return 1;
 					}
 				}
 			}
-			klog("attention heads=%d kv=%d dim=%d len=%d cap=%g: OK\n",
+			slog("attention heads=%d kv=%d dim=%d len=%d cap=%g: OK\n",
 			     heads, kv_heads, dim, plen, cap);
 		}
 	}
@@ -849,7 +849,7 @@ static int run_gemv_cols(CUmodule mod, int kind, int cols, const char *name)
 			for (int i = 0; i < n; i++) {
 				float got = out[(size_t)col * n + i];
 				if (!isfinite(got) || fabs(got - ref[i]) > tols[i]) {
-					klog("%s col=%d N=%d K=%d row=%d: got=%f expected=%f tol=%f\n",
+					slog("%s col=%d N=%d K=%d row=%d: got=%f expected=%f tol=%f\n",
 					     name, col, n, k, i, got, ref[i], tols[i]);
 					return 1;
 				}
@@ -857,17 +857,20 @@ static int run_gemv_cols(CUmodule mod, int kind, int cols, const char *name)
 		}
 		kuMemFree(dw); kuMemFree(dx); kuMemFree(dy);
 		free(w); free(x); free(out); free(ref); free(tols);
-		klog("%s N=%d K=%d: OK\n", name, n, k);
+		slog("%s N=%d K=%d: OK\n", name, n, k);
 	}
 	return 0;
 }
 
 static int run_gemv2(CUmodule mod)
 {
-	if (run_gemv_cols(mod, 0, 2, "q4k_gemv2") ||
+	CUfunction fn;
+	if (kuModuleGetFunction(&fn, mod, "q4k_gemv2") == KUDA_SUCCESS &&
+	    run_gemv_cols(mod, 0, 2, "q4k_gemv2"))
+		return 1;
+	if (kuModuleGetFunction(&fn, mod, "q6k_gemv2") == KUDA_SUCCESS &&
 	    run_gemv_cols(mod, 1, 2, "q6k_gemv2"))
 		return 1;
-	CUfunction fn;
 	if (kuModuleGetFunction(&fn, mod, "q4k_gemvc3") == KUDA_SUCCESS &&
 	    run_gemv_cols(mod, 0, 3, "q4k_gemvc3"))
 		return 1;
@@ -936,7 +939,7 @@ static int run_q4k_gemv(CUmodule mod)
 		for (int i = 0; i < n; i++) {
 			float tol = tols[i];
 			if (fabs(out[i] - ref[i]) > tol) {
-				klog("%s mismatch N=%d K=%d row=%d: got=%f expected=%f tol=%f\n",
+				slog("%s mismatch N=%d K=%d row=%d: got=%f expected=%f tol=%f\n",
 				     ks[ki].name, n, k, i, out[i], ref[i], tol);
 				return 1;
 			}
@@ -945,7 +948,7 @@ static int run_q4k_gemv(CUmodule mod)
 		kuMemFree(dx);
 		kuMemFree(dy);
 		free(w); free(x); free(out); free(ref); free(tols);
-		klog("%s N=%d K=%d: OK\n", ks[ki].name, n, k);
+		slog("%s N=%d K=%d: OK\n", ks[ki].name, n, k);
 	}
 	}
 	return 0;
@@ -1029,7 +1032,7 @@ static int run_q6k_gemv(CUmodule mod)
 		for (int i = 0; i < n; i++) {
 			float tol = tols[i];
 			if (!isfinite(out[i]) || fabs(out[i] - ref[i]) > tol) {
-				klog("q6k_gemv mismatch N=%d K=%d row=%d: got=%f expected=%f tol=%f\n",
+				slog("q6k_gemv mismatch N=%d K=%d row=%d: got=%f expected=%f tol=%f\n",
 				     n, k, i, out[i], ref[i], tol);
 				return 1;
 			}
@@ -1038,7 +1041,7 @@ static int run_q6k_gemv(CUmodule mod)
 		kuMemFree(dx);
 		kuMemFree(dy);
 		free(w); free(x); free(out); free(ref); free(tols);
-		klog("q6k_gemv N=%d K=%d: OK\n", n, k);
+		slog("q6k_gemv N=%d K=%d: OK\n", n, k);
 	}
 	return 0;
 }
@@ -1077,7 +1080,7 @@ static int run_q5k_row(CUmodule mod)
 		uint32_t guard;
 		memcpy(&guard, &out[k], 4);
 		if (guard != 0x7fc00123u) {
-			klog("q5k_row K=%d: wrote past the row\n", k);
+			slog("q5k_row K=%d: wrote past the row\n", k);
 			return 1;
 		}
 		for (int b = 0; b < nb; b++) {
@@ -1100,7 +1103,7 @@ static int run_q5k_row(CUmodule mod)
 					            scales[(bi + 2) % 5] * (float)m;
 					float got = out[b * 256 + j * 32 + l];
 					if (!(fabsf(got - ref) <= 1e-5f * (1.0f + fabsf(ref)))) {
-						klog("q5k_row mismatch K=%d tok=%d i=%d: got=%f expected=%f\n",
+						slog("q5k_row mismatch K=%d tok=%d i=%d: got=%f expected=%f\n",
 						     k, tok, b * 256 + j * 32 + l, got, ref);
 						return 1;
 					}
@@ -1109,7 +1112,7 @@ static int run_q5k_row(CUmodule mod)
 		}
 		kuMemFree(dw); kuMemFree(dy);
 		free(w); free(out);
-		klog("q5k_row K=%d tok=%d: OK\n", k, tok);
+		slog("q5k_row K=%d tok=%d: OK\n", k, tok);
 	}
 	return 0;
 }
@@ -1168,14 +1171,14 @@ static int run_q5k_high(CUmodule mod)
 				            scales[(bi + 2) % 5] * (float)m;
 				float got = out[b * 256 + j * 32 + l];
 				if (!(fabsf(got - ref) <= 1e-5f * (1.0f + fabsf(ref)))) {
-					klog("q5k_high mismatch tok=%d i=%d got=%f expected=%f\n",
+					slog("q5k_high mismatch tok=%d i=%d got=%f expected=%f\n",
 					     tok, b * 256 + j * 32 + l, got, ref);
 					return 1;
 				}
 			}
 		}
 	}
-	klog("q5k_high mode=%d tok=%d offset=%zu: OK\n",
+	slog("q5k_high mode=%d tok=%d offset=%zu: OK\n",
 	     mode, tok, mode ? 0 : (size_t)tok * row);
 	}
 	kuMemFree(dw); kuMemFree(dy);
@@ -1205,13 +1208,13 @@ static int run_gelu(CUmodule mod)
 		float v = x[i];
 		float ref = 0.5f * v * (1.0f + tanhf(0.7978845608f * (v + 0.044715f * v * v * v)));
 		if (fabsf(out[i] - ref) > 2e-5f * (1.0f + fabsf(ref))) {
-			klog("gelu mismatch i=%d: got=%f expected=%f\n", i, out[i], ref);
+			slog("gelu mismatch i=%d: got=%f expected=%f\n", i, out[i], ref);
 			return 1;
 		}
 	}
 	kuMemFree(dx);
 	free(x); free(out);
-	klog("gelu: OK\n");
+	slog("gelu: OK\n");
 	return 0;
 }
 
@@ -1246,7 +1249,7 @@ static int run_q6k_row(CUmodule mod)
 		uint32_t guard;
 		memcpy(&guard, &out[k], 4);
 		if (guard != 0x7fc00123u) {
-			klog("q6k_row K=%d: wrote past the row\n", k);
+			slog("q6k_row K=%d: wrote past the row\n", k);
 			return 1;
 		}
 		for (int b = 0; b < nb; b++) {
@@ -1265,7 +1268,7 @@ static int run_q6k_row(CUmodule mod)
 				float ref = scales[bi % 5] * (float)sc * (float)(v - 32);
 				float got = out[b * 256 + kk];
 				if (!(fabsf(got - ref) <= 1e-5f * (1.0f + fabsf(ref)))) {
-					klog("q6k_row mismatch K=%d tok=%d i=%d: got=%f expected=%f\n",
+					slog("q6k_row mismatch K=%d tok=%d i=%d: got=%f expected=%f\n",
 					     k, tok, b * 256 + kk, got, ref);
 					return 1;
 				}
@@ -1274,7 +1277,7 @@ static int run_q6k_row(CUmodule mod)
 		kuMemFree(dw);
 		kuMemFree(dy);
 		free(w); free(out);
-		klog("q6k_row K=%d tok=%d: OK\n", k, tok);
+		slog("q6k_row K=%d tok=%d: OK\n", k, tok);
 	}
 	return 0;
 }
@@ -1284,7 +1287,7 @@ static int optional_fn(CUmodule mod, const char *name, CUfunction *fn)
 {
 	if (kuModuleGetFunction(fn, mod, name) == KUDA_SUCCESS)
 		return 1;
-	klog("%s: not in image, skipped\n", name);
+	slog("%s: not in image, skipped\n", name);
 	return 0;
 }
 
@@ -1332,12 +1335,12 @@ static int run_add_rmsnorm(CUmodule mod, int cols)
 		float v = a[i] + b[i];
 		double es = i < cols ? v : 1234.5, ey = i < cols ? g[i] * v * inv : 1234.5;
 		if (s[i] != (float)es || fabs(y[i] - ey) > 2e-5) {
-			klog("add_rmsnorm cols=%d mismatch[%d]: s=%f/%f y=%f/%f\n",
+			slog("add_rmsnorm cols=%d mismatch[%d]: s=%f/%f y=%f/%f\n",
 			     cols, i, s[i], es, y[i], ey);
 			return 1;
 		}
 	}
-	klog("add_rmsnorm cols=%d: OK\n", cols);
+	slog("add_rmsnorm cols=%d: OK\n", cols);
 	kuMemFree(da); kuMemFree(db); kuMemFree(ds); kuMemFree(dg); kuMemFree(dy);
 	free(a); free(b); free(g); free(s); free(y);
 	return 0;
@@ -1372,11 +1375,11 @@ static int run_silu_mul(CUmodule mod)
 		double v = g[i];
 		double expected = i < n ? v / (1.0 + exp(-v)) * u[i] : 1234.5;
 		if (fabs(h[i] - expected) > 3e-5) {
-			klog("silu_mul mismatch[%d]: got=%f expected=%f\n", i, h[i], expected);
+			slog("silu_mul mismatch[%d]: got=%f expected=%f\n", i, h[i], expected);
 			return 1;
 		}
 	}
-	klog("silu_mul n=%d: OK\n", n);
+	slog("silu_mul n=%d: OK\n", n);
 	kuMemFree(dg); kuMemFree(du); kuMemFree(dh);
 	free(g); free(u); free(h);
 	return 0;
@@ -1430,7 +1433,7 @@ static int run_rope_qk(CUmodule mod, int neox, int with_ff)
 				int i1 = r * cols + (neox ? j + cols / 2 : 2 * j + 1);
 				double e0 = x[i0] * c - x[i1] * s, e1 = x[i0] * s + x[i1] * c;
 				if (fabs(out[i0] - e0) > 5e-5 || fabs(out[i1] - e1) > 5e-5) {
-					klog("rope_qk neox=%d ff=%d part=%d row=%d pair=%d: got=%f,%f expected=%f,%f\n",
+					slog("rope_qk neox=%d ff=%d part=%d row=%d pair=%d: got=%f,%f expected=%f,%f\n",
 					     neox, with_ff, part, r, j, out[i0], out[i1], e0, e1);
 					return 1;
 				}
@@ -1439,11 +1442,11 @@ static int run_rope_qk(CUmodule mod, int neox, int with_ff)
 	}
 	for (int i = 0; i < kn; i++) {
 		if ((i < koff || i >= koff + hk * cols) && ok[i] != k[i]) {
-			klog("rope_qk neox=%d ff=%d touched k[%d] outside its slot\n", neox, with_ff, i);
+			slog("rope_qk neox=%d ff=%d touched k[%d] outside its slot\n", neox, with_ff, i);
 			return 1;
 		}
 	}
-	klog("rope_qk neox=%d ff=%d: OK\n", neox, with_ff);
+	slog("rope_qk neox=%d ff=%d: OK\n", neox, with_ff);
 	kuMemFree(dq); kuMemFree(dk); kuMemFree(dff);
 	free(q); free(k); free(oq); free(ok);
 	return 0;
@@ -1486,12 +1489,12 @@ static int run_argmax(CUmodule mod)
 			if (x[i] > x[best])
 				best = i;
 		if (out[0] != best || out[1] != 0x5a5a5a5a) {
-			klog("argmax n=%d at=%d tie=%d: got=%d expected=%d guard=%x\n",
+			slog("argmax n=%d at=%d tie=%d: got=%d expected=%d guard=%x\n",
 			     n, cases[c].at, cases[c].tie, out[0], best, out[1]);
 			return 1;
 		}
 	}
-	klog("argmax_f32: %u cases OK\n", (unsigned)(sizeof(cases) / sizeof(cases[0])));
+	slog("argmax_f32: %u cases OK\n", (unsigned)(sizeof(cases) / sizeof(cases[0])));
 	kuMemFree(dx); kuMemFree(dout);
 	free(x);
 	return 0;
@@ -1566,7 +1569,7 @@ static int run_gemv3(CUmodule mod, int q6)
 			CHECK(kuMemcpyDtoH(out, dy[m], (size_t)(n[m] + 1) * sizeof(float)));
 			for (int i = 0; i < n[m]; i++) {
 				if (!(fabs(out[i] - ref[m][i]) <= tols[m][i])) {
-					klog("%s mismatch N=%d,%d,%d K=%d slot=%d row=%d: got=%f expected=%f tol=%f\n",
+					slog("%s mismatch N=%d,%d,%d K=%d slot=%d row=%d: got=%f expected=%f tol=%f\n",
 					     name, n[0], n[1], n[2], k, m, i, out[i], ref[m][i], tols[m][i]);
 					return 1;
 				}
@@ -1574,7 +1577,7 @@ static int run_gemv3(CUmodule mod, int q6)
 			uint32_t guard;
 			memcpy(&guard, &out[n[m]], sizeof(guard));
 			if (guard != 0x7fc00123u) {
-				klog("%s N=%d,%d,%d K=%d slot=%d wrote past the rows\n",
+				slog("%s N=%d,%d,%d K=%d slot=%d wrote past the rows\n",
 				     name, n[0], n[1], n[2], k, m);
 				return 1;
 			}
@@ -1584,7 +1587,7 @@ static int run_gemv3(CUmodule mod, int q6)
 		}
 		kuMemFree(dx);
 		free(x);
-		klog("%s N=%d,%d,%d K=%d: OK\n", name, n[0], n[1], n[2], k);
+		slog("%s N=%d,%d,%d K=%d: OK\n", name, n[0], n[1], n[2], k);
 	}
 	return 0;
 }
@@ -1622,7 +1625,7 @@ static int run_bench_attention(CUmodule mod)
 		for (int j = 0; j < iters; j++)
 			CHECK(kuLaunchKernel(fn, heads, 1, 1, 256, 1, 1, 0, NULL, args, NULL));
 		CHECK(kuCtxSynchronize());
-		klog("bench attention heads=%d kv=%d dim=%d plen=%d iterations=%d %.4f ms/iter\n",
+		slog("bench attention heads=%d kv=%d dim=%d plen=%d iterations=%d %.4f ms/iter\n",
 		     heads, kv, dim, plen, iters, (bench_now_ms() - start) / iters);
 	}
 	kuMemFree(q); kuMemFree(k); kuMemFree(v); kuMemFree(y);
@@ -1678,7 +1681,7 @@ static int run_bench_small(CUmodule mod)
 		double t0 = bench_now_ms();
 		for (int i = 0; i < n; i++)
 			g2d_cl_finish();
-		klog("bench op_ipc_null n=0 k=0 iterations=%d %.4f ms/iter\n",
+		slog("bench op_ipc_null n=0 k=0 iterations=%d %.4f ms/iter\n",
 		     n, (bench_now_ms() - t0) / n);
 	}
 	for (unsigned o = 0; o < sizeof(ops) / sizeof(ops[0]); o++) {
@@ -1695,7 +1698,7 @@ static int run_bench_small(CUmodule mod)
 			                     0, NULL, ops[o].args, NULL));
 		CHECK(kuCtxSynchronize());
 		double elapsed = bench_now_ms() - t0;
-		klog("bench op_%s n=%d k=0 iterations=%d %.4f ms/iter\n",
+		slog("bench op_%s n=%d k=0 iterations=%d %.4f ms/iter\n",
 		     ops[o].name, ops[o].n, iters, elapsed / iters);
 	}
 	for (int i = 0; i < 5; i++)
@@ -1830,7 +1833,7 @@ static int run_bench(CUmodule mod)
 		CHECK(kuCtxSynchronize());
 		double elapsed = bench_now_ms() - t0;
 		double bytes = (double)(wn + xn + yn) * specs[s].iterations;
-		klog("bench %s n=%d k=%d iterations=%d %.3f ms/iter %.2f GB/s\n",
+		slog("bench %s n=%d k=%d iterations=%d %.3f ms/iter %.2f GB/s\n",
 		     specs[s].name, n, k, specs[s].iterations,
 		     elapsed / specs[s].iterations, bytes / elapsed * 1e-6);
 		kuMemFree(dw);
@@ -1859,12 +1862,12 @@ static int run_bench_alloc(CUmodule mod)
 		size_t bytes = (size_t)mb[i] * 1024 * 1024;
 		CUdeviceptr d;
 		if (getenv("KUDA_BENCH_ALLOC_HOST")) {
-			klog("host %d MB: malloc\n", mb[i]);
+			slog("host %d MB: malloc\n", mb[i]);
 			uint8_t *h = malloc(bytes);
-			if (!h) { klog("host %d MB: MALLOC FAILED\n", mb[i]); continue; }
-			klog("host %d MB: filling\n", mb[i]);
+			if (!h) { slog("host %d MB: MALLOC FAILED\n", mb[i]); continue; }
+			slog("host %d MB: filling\n", mb[i]);
 			for (size_t j = 0; j < bytes; j++) h[j] = (uint8_t)(j * 37u + 11u);
-			klog("host %d MB: OK h0=%u\n", mb[i], h[0]);
+			slog("host %d MB: OK h0=%u\n", mb[i], h[0]);
 			if (getenv("KUDA_BENCH_ALLOC_FULL")) {
 				/* exact run_bench sequence, host buffer kept alive */
 				int n = 128256, kk = 2048;
@@ -1874,7 +1877,7 @@ static int run_bench_alloc(CUmodule mod)
 				CHECK(kuMemAlloc(&dd, wn));
 				CHECK(kuMemAlloc(&dxx, (size_t)kk * 4));
 				CHECK(kuMemAlloc(&dyy, (size_t)n * 4));
-				klog("full %d MB: h2d\n", mb[i]);
+				slog("full %d MB: h2d\n", mb[i]);
 				CHECK(kuMemcpyHtoD(dd, h, wn));
 				if (getenv("KUDA_BENCH_FULL_CLEANX"))
 					CHECK(kuMemsetD32(dxx, 0x3f000000u, kk));
@@ -1885,41 +1888,41 @@ static int run_bench_alloc(CUmodule mod)
 				void *ar[6] = { &dd, &dxx, &dyy, &n, &kk, NULL };
 				int wp = (n + 15) / 16; if (wp > 128) wp = 128;
 				unsigned gr = (wp * 32 + 255) / 256;
-				klog("full %d MB: launch grid=%u\n", mb[i], gr);
+				slog("full %d MB: launch grid=%u\n", mb[i], gr);
 				for (int t = 0; t < 16; t++)
 					CHECK(kuLaunchKernel(f2, gr, 1, 1, 256, 1, 1, 0, NULL, ar, NULL));
 				CHECK(kuCtxSynchronize());
-				klog("full %d MB: OK\n", mb[i]);
+				slog("full %d MB: OK\n", mb[i]);
 				kuMemFree(dd); kuMemFree(dxx); kuMemFree(dyy);
 				free(h);
 				continue;
 			}
 			if (getenv("KUDA_BENCH_ALLOC_H2D")) {
 				CUdeviceptr dd;
-				klog("h2d %d MB: alloc\n", mb[i]);
+				slog("h2d %d MB: alloc\n", mb[i]);
 				CHECK(kuMemAlloc(&dd, bytes));
-				klog("h2d %d MB: copying\n", mb[i]);
+				slog("h2d %d MB: copying\n", mb[i]);
 				CHECK(kuMemcpyHtoD(dd, h, bytes));
 				CHECK(kuCtxSynchronize());
 				float vv = 0;
 				CHECK(kuMemcpyDtoH(&vv, dd, sizeof(vv)));
-				klog("h2d %d MB: OK\n", mb[i]);
+				slog("h2d %d MB: OK\n", mb[i]);
 				kuMemFree(dd);
 			}
 			free(h);
 			continue;
 		}
-		klog("alloc %d MB: requesting\n", mb[i]);
+		slog("alloc %d MB: requesting\n", mb[i]);
 		if (kuMemAlloc(&d, bytes) != KUDA_SUCCESS) {
-			klog("alloc %d MB: ALLOC FAILED\n", mb[i]);
+			slog("alloc %d MB: ALLOC FAILED\n", mb[i]);
 			continue;
 		}
-		klog("alloc %d MB: allocated, memset\n", mb[i]);
+		slog("alloc %d MB: allocated, memset\n", mb[i]);
 		CHECK(kuMemsetD32(d, 0x3f800000u, bytes / 4));
 		CHECK(kuCtxSynchronize());
 		float v = 0;
 		CHECK(kuMemcpyDtoH(&v, d, sizeof(v)));
-		klog("alloc %d MB: OK readback %.1f\n", mb[i], v);
+		slog("alloc %d MB: OK readback %.1f\n", mb[i], v);
 		if (do_gemv) {
 			int n = (int)(bytes / ((size_t)(k / 256) * 210));
 			CUdeviceptr dx, dy;
@@ -1929,13 +1932,13 @@ static int run_bench_alloc(CUmodule mod)
 			int warps = (n + 15) / 16;
 			if (warps > 128) warps = 128;
 			void *args[] = { &d, &dx, &dy, &n, &k };
-			klog("alloc %d MB: gemv n=%d launching\n", mb[i], n);
+			slog("alloc %d MB: gemv n=%d launching\n", mb[i], n);
 			CHECK(kuLaunchKernel(fn, (warps * 32 + 255) / 256, 1, 1,
 			                     256, 1, 1, 0, NULL, args, NULL));
 			CHECK(kuCtxSynchronize());
 			float o = 0;
 			CHECK(kuMemcpyDtoH(&o, dy, sizeof(o)));
-			klog("alloc %d MB: gemv OK y0=%.3f\n", mb[i], o);
+			slog("alloc %d MB: gemv OK y0=%.3f\n", mb[i], o);
 			kuMemFree(dx); kuMemFree(dy);
 		}
 		kuMemFree(d);
@@ -1992,7 +1995,7 @@ static int run_bench_gemv2(CUmodule mod)
 			CHECK(kuCtxSynchronize());
 			ms[which] = (bench_now_ms() - t0) / iters;
 		}
-		klog("bench %s n=%d k=%d 1col %.4f ms 2col %.4f ms ratio %.3f\n",
+		slog("bench %s n=%d k=%d 1col %.4f ms 2col %.4f ms ratio %.3f\n",
 		     specs[s].name, n, k, ms[0], ms[1], ms[1] / ms[0]);
 		kuMemFree(dw); kuMemFree(dx); kuMemFree(dy);
 	}
@@ -2045,7 +2048,7 @@ static int run_bench_gemv3(CUmodule mod)
 			CHECK(kuLaunchKernel(fn, grid, 1, 1, 256, 1, 1, 0, NULL, args, NULL));
 		CHECK(kuCtxSynchronize());
 		double elapsed = bench_now_ms() - t0;
-		klog("bench %s n=%d k=%d iterations=%d %.3f ms/iter %.2f GB/s\n",
+		slog("bench %s n=%d k=%d iterations=%d %.3f ms/iter %.2f GB/s\n",
 		     specs[s].name, n[0] + n[1] + n[2], k, iters, elapsed / iters,
 		     bytes * iters / elapsed * 1e-6);
 		for (int m = 0; m < 3; m++) {
@@ -2141,11 +2144,11 @@ static int run_bench_gemv3x2(CUmodule mod)
 			CHECK(kuCtxSynchronize());
 			independent = (bench_now_ms() - t0) / iters;
 		}
-		klog("bench %s n=%d k=%d 1col %.4f ms %dcol %.4f ms ratio %.3f",
+		slog("bench %s n=%d k=%d 1col %.4f ms %dcol %.4f ms ratio %.3f",
 		     specs[s].name, n[0] + n[1] + n[2], k, ms[0], cols, ms[1], ms[1] / ms[0]);
 		if (have_c3)
-			klog(" independent %.4f ms fused/indep %.3f", independent, ms[1] / independent);
-		klog("\n");
+			slog(" independent %.4f ms fused/indep %.3f", independent, ms[1] / independent);
+		slog("\n");
 		for (int m = 0; m < 3; m++) {
 			if (!n[m])
 				continue;
@@ -2210,7 +2213,7 @@ static int run_bench_gemvnc(CUmodule mod)
 			CHECK(kuCtxSynchronize());
 			ms[which] = (bench_now_ms() - t0) / iters;
 		}
-		klog("bench %s n=%d k=%d cols=%d 1col %.4f ms %dcol %.4f ms ratio %.3f percol %.3f\n",
+		slog("bench %s n=%d k=%d cols=%d 1col %.4f ms %dcol %.4f ms ratio %.3f percol %.3f\n",
 		     specs[s].name, n, k, cols, ms[0], cols, ms[1], ms[1] / ms[0],
 		     ms[1] / ms[0] / cols);
 		kuMemFree(dw); kuMemFree(dx); kuMemFree(dy);
@@ -2232,7 +2235,7 @@ int main(int argc, char **argv)
 	CHECK(kuDeviceGet(&dev, 0));
 	CHECK(kuDeviceGetName(name, sizeof(name), dev));
 	CHECK(kuCtxCreate(&ctx, 0, dev));
-	klog("device: %s\n", name);
+	slog("device: %s\n", name);
 	CUmodule mod;
 	CHECK(kuModuleLoad(&mod, image));
 	if (argc > 2 && strcmp(argv[2], "--bench") == 0) {
@@ -2266,6 +2269,6 @@ int main(int argc, char **argv)
 		return 1;
 	CHECK(kuModuleUnload(mod));
 	CHECK(kuCtxDestroy(ctx));
-	klog("Q8B KUDA vec_add PASS\n");
+	slog("Q8B KUDA vec_add PASS\n");
 	return 0;
 }

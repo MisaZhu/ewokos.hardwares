@@ -690,7 +690,13 @@ static CUresult v3d_launch(CUcontext ctx, CUfunction f,
     }
     if (rec->uniform_dwords) {
         memcpy(vc->uniform, unif, rec->uniform_dwords * 4u);
-        req.unif = g2d_canvas(vc->uniform_shm, rec->uniform_dwords * 4u,
+        /* advertise the SEGMENT CAPACITY, not this launch's uniform span:
+           the daemon's attach cache freezes the first fill's byte count
+           per shm id and rejects any later request claiming more, so a
+           per-kernel size (12B vec_add -> 24B rope_neox -> ...) would fail
+           every launch after a smaller one. w stays the dword count: the
+           daemon's uniform geometry gate checks w == num_uniforms. */
+        req.unif = g2d_canvas(vc->uniform_shm, V3D_UNIFORM_BYTES,
                               rec->uniform_dwords, 1);
         req.unif.phy = vc->uniform_phy;
     }

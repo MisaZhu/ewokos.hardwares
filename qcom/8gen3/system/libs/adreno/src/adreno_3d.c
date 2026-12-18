@@ -151,8 +151,9 @@ _Static_assert(QCOM8GEN3_2D_BLOB_VERSION == ADRENO_PROG_VERSION &&
 /* Maximum resident programs (small fixed table; portablegl keeps a handful,
    and the OpenCL / Vulkan-compute route (adreno_3d_cl_dispatch) SHARES this
    table with the pgl programs).  A KUDA module alone uploads one program per
-   kernel (18 and growing), so the table matches g2dd's G2DD_PROG_OWNERS. */
-#define ADRENO_3D_MAX_PROGS          64
+   kernel (a full ops image carries 68+), so the table matches g2dd's
+   G2DD_PROG_OWNERS with headroom. */
+#define ADRENO_3D_MAX_PROGS          128
 
 /* CP ring IB staging is 4096 dwords (adreno_ring.c RING_IB_SIZE); a dispatch
    larger than that cannot be submitted. */

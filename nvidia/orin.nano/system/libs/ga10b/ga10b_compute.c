@@ -29,6 +29,7 @@
 #define CB0_GRID_DIM       0x0cu
 #define CB0_STACK_PTR      0x28u
 #define GA10B_WARPS_PER_SM 48u
+#define GA10B_GPRS_PER_SM  65536u
 
 static const uint16_t smem_kb[] = { 0, 8, 16, 32, 64, 100, 132, 164 };
 
@@ -268,7 +269,18 @@ static int kernel_qmd(ga10b_chan_t* ch, ga10b_module_t* m, int kernel,
         l.grid[i] = grid[i];
         l.block[i] = block[i];
     }
-    if (kuda_qmd_from_kernel(q, k, &l, GA10B_WARPS_PER_SM, smem_kb,
+    /* Registers cap residency long before the warp slots do: 88-112 per thread
+     * is 18-23 warps of the 48 an SM can host.  Sizing the shared carveout for
+     * the warp limit reserves memory no block can ever occupy and takes it out
+     * of L1, so the target follows the register limit. */
+    uint32_t warps = GA10B_WARPS_PER_SM;
+    uint32_t by_regs = k->reg_count
+                     ? GA10B_GPRS_PER_SM / (k->reg_count * 32u) : warps;
+    if (by_regs < warps)
+        warps = by_regs;
+    if (warps == 0)
+        warps = 1;
+    if (kuda_qmd_from_kernel(q, k, &l, warps, smem_kb,
                              (int)(sizeof(smem_kb) / sizeof(smem_kb[0]))) != 0) {
         klog("ga10b: QMD build failed for %s\n", k->name);
         return -1;
@@ -290,7 +302,7 @@ static int kernel_qmd(ga10b_chan_t* ch, ga10b_module_t* m, int kernel,
      * (they identify the driver build and the grid) plus a sparse sample. */
     static unsigned long qmd_log_n;
     unsigned long qn = ++qmd_log_n;
-    if (qn <= 8 || (qn % 64) == 0)
+    if (qn <= 8)
         klog("ga10b: QMD %s shared=%u block=%ux%ux%u grid=%u pay=%u n=%lu\n",
              k->name, k->shared_size, block[0], block[1], block[2], grid[0],
              l.payload, qn);

@@ -22,7 +22,7 @@ all: x_sys
 
 include $(SYS_ROOT_DIR)/platform/make.inc
 
-DIRS = libs $(SYS_ROOT_DIR)/basic $(SYS_ROOT_DIR)/gui drivers $(SYS_ROOT_DIR)/xwin
+DIRS = libs $(SYS_ROOT_DIR)/basic $(SYS_ROOT_DIR)/network $(SYS_ROOT_DIR)/gui drivers $(SYS_ROOT_DIR)/xwin
 
 # parallel phases with the same ordering the old serial loop guaranteed
 prep:
@@ -33,7 +33,9 @@ libs: prep kernel_heads ewok_heads
 	@$(MAKE) -C libs
 $(SYS_ROOT_DIR)/basic: libs
 	@$(MAKE) -C $(SYS_ROOT_DIR)/basic
-$(SYS_ROOT_DIR)/gui: $(SYS_ROOT_DIR)/basic
+$(SYS_ROOT_DIR)/network: $(SYS_ROOT_DIR)/basic
+	@$(MAKE) -C $(SYS_ROOT_DIR)/network
+$(SYS_ROOT_DIR)/gui: $(SYS_ROOT_DIR)/network
 	@$(MAKE) -C $(SYS_ROOT_DIR)/gui
 drivers: $(SYS_ROOT_DIR)/gui
 	@$(MAKE) -C drivers
@@ -47,7 +49,7 @@ x_sys: $(DIRS)
 
 .PHONY: x_sys prep libs drivers $(DIRS)
 
-CLEAN_DIRS = libs drivers $(SYS_ROOT_DIR)/xwin $(SYS_ROOT_DIR)/gui $(SYS_ROOT_DIR)/basic
+CLEAN_DIRS = libs drivers $(SYS_ROOT_DIR)/xwin $(SYS_ROOT_DIR)/network $(SYS_ROOT_DIR)/gui $(SYS_ROOT_DIR)/basic
 clean:
 ifneq ($(CLEAN_PROJS_ONLY),)
 	@$(MAKE) projs_clean PROJ_CLEAN_DIRS="$(PROJ_GOALS)"

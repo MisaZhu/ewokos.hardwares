@@ -90,6 +90,12 @@ imma:
 	 -o $(OUT)/test_imma
 	$(OUT)/test_imma
 
+ldl:
+	@mkdir -p $(OUT)
+	$(HOST_CC) $(FLAGS) -std=gnu11 -I$(BE) $(HERE)/test_ldl.c $(BE)/nv_sass.c \
+	 -o $(OUT)/test_ldl
+	$(OUT)/test_ldl
+
 # Software texture-sampling semantics: emu vs an independent C sampler.
 tex: compiler
 	$(HOST_CC) $(FLAGS) -std=gnu11 -c $(HERE)/host_support.c -o $(OUT)/host_support.o

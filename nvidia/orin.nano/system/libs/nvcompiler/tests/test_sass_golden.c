@@ -166,6 +166,28 @@ int main(void) {
         check("NOP", w, hi, lo, dc_none);
     }
 
+    {
+        uint64_t hi = 0x004e2800000e0000ull, lo = 0x0c001f0702077589ull;
+        nv_shfl(w, 7, 2, 3, nv_gpr(7), 31, ctrl_from(hi, lo));
+        check("SHFL.BFLY register", w, hi, lo, dc_none);
+    }
+    {
+        uint64_t hi = 0x004e2800000e0000ull, lo = 0x0c801f0002077f89ull;
+        nv_shfl(w, 7, 2, 3, nv_imm(4), 31, ctrl_from(hi, lo));
+        check("SHFL.BFLY immediate", w, hi, lo, dc_none);
+    }
+
+    {
+        uint64_t hi = 0x100fe20000004100ull, lo = 0x20000008ff0f7230ull;
+        nv_hadd2_f32(w, 15, 8, 0, ctrl_from(hi, lo));
+        check("HADD2.F32 low half", w, hi, lo, dc_none);
+    }
+    {
+        uint64_t hi = 0x000fe20000004100ull, lo = 0x30000008ff087230ull;
+        nv_hadd2_f32(w, 8, 8, 1, ctrl_from(hi, lo));
+        check("HADD2.F32 high half", w, hi, lo, dc_none);
+    }
+
     printf("\n%d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

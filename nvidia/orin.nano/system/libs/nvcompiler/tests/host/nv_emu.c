@@ -17,6 +17,7 @@
 enum {
     OP_MOV, OP_FADD, OP_FMUL, OP_FFMA, OP_FMNMX, OP_FSETP, OP_IMAD, OP_IMADW, OP_IADD3,
     OP_IMNMX, OP_ISETP, OP_LOP3, OP_SHF, OP_SEL, OP_MUFU, OP_F2I, OP_I2F,
+    OP_I2FP, OP_LEA,
     OP_FRND, OP_S2R, OP_ULDC, OP_LDG, OP_STG, OP_BRA, OP_EXIT, OP_BCLEAR,
     OP_BSYNC, OP_BSSY, OP_NOP
 };
@@ -160,6 +161,16 @@ static int decode(struct nv_emu* e, const uint32_t* w, uint32_t idx, dinstr* d) 
         if (form != 1 && form != 3) goto bad;
         d->a = (uint32_t)fld(w, 73, 74);
         break;
+    case 0x011: {
+        /* LEA Rd, Ra, Rb, shift: Rd = (Ra << shift) + Rb.  src2 is always RZ
+         * and the shift shares bits [75:80) with src2's negate modifier. */
+        NEED_ALU();
+        if (fld(w, 64, 72) != 255 || (form != 1 && form != 4)) goto bad;
+        d->op = OP_LEA; SRCS2(s[0], s[1]);
+        d->s[0].abs = d->s[1].abs = 0;
+        d->a = (uint32_t)fld(w, 75, 80);
+        break;
+    }
     case 0x010:
         NEED_ALU(); d->op = OP_IADD3; SRCS3(s[0], s[1], s[2]);
         for (int i = 0; i < 3; i++) d->s[i].abs = 0;
@@ -202,6 +213,16 @@ static int decode(struct nv_emu* e, const uint32_t* w, uint32_t idx, dinstr* d) 
         d->b = (uint32_t)fld(w, 78, 80);
         if (fld(w, 75, 77) != 2 || fld(w, 84, 86) != 2) goto bad;
         break;
+    case 0x045: {
+        /* I2FP.F32.{S32,U32} Rd, Rb: no src0/src2, no modifiers, and the
+         * constant-bank form (bit 11) is not modelled. */
+        if (fld(w, 11, 12) || fld(w, 75, 77) != 2 || fld(w, 78, 80) != 0)
+            goto bad;
+        eopnd rb = { K_REG, (uint8_t)fld(w, 32, 40), 0, 0, 0 };
+        d->op = OP_I2FP; SRCS1(rb);
+        d->a = (uint32_t)fld(w, 74, 75);
+        break;
+    }
     case 0x107:
         NEED_ALU(); d->op = OP_FRND; SRCS1(s[1]);
         d->b = (uint32_t)fld(w, 78, 80);
@@ -339,6 +360,7 @@ void nv_emu_disasm(const struct nv_emu* e, uint32_t idx, char* out, size_t n) {
                  dst, s0, s1, s2);
         break;
     case OP_IADD3: snprintf(out, n, "%sIADD3 %s, %s, %s, %s", g, dst, s0, s1, s2); break;
+    case OP_LEA: snprintf(out, n, "%sLEA %s, %s, %s, 0x%x", g, dst, s0, s1, d->a); break;
     case OP_IMNMX:
         snprintf(out, n, "%sIMNMX%s %s, %s, %s, %s", g, d->a ? "" : ".U32", dst,
                  s0, s1, pb);
@@ -362,6 +384,10 @@ void nv_emu_disasm(const struct nv_emu* e, uint32_t idx, char* out, size_t n) {
     case OP_I2F:
         snprintf(out, n, "%sI2F%s%s %s, %s", g, d->a ? "" : ".U32",
                  d->b == 1 ? ".RM" : d->b == 2 ? ".RP" : d->b == 3 ? ".RZ" : "",
+                 dst, s0);
+        break;
+    case OP_I2FP:
+        snprintf(out, n, "%sI2FP.F32.%s %s, %s", g, d->a ? "S32" : "U32",
                  dst, s0);
         break;
     case OP_FRND: snprintf(out, n, "%sFRND%s %s, %s", g, rnd[d->b & 3], dst, s0); break;
@@ -693,6 +719,16 @@ static void exec(struct nv_emu* e, lane_t* l, const dinstr* d) {
     case OP_I2F: {
         uint32_t v = ival(e, l, &s[0]);
         if (d->b) where(e, l, "I2F rounding mode", d->b);
+        wr(e, l, d->dst, ref_f2u_bits(d->a ? (float)(int32_t)v : (float)v));
+        break;
+    }
+    case OP_LEA: {
+        uint32_t a = ival(e, l, &s[0]), b = ival(e, l, &s[1]);
+        wr(e, l, d->dst, (a << d->a) + b);
+        break;
+    }
+    case OP_I2FP: {
+        uint32_t v = ival(e, l, &s[0]);
         wr(e, l, d->dst, ref_f2u_bits(d->a ? (float)(int32_t)v : (float)v));
         break;
     }
