@@ -19,7 +19,7 @@
  *     test/test_graph_tpl.c ga10b_dev.c ga10b_compute.c \
  *     $EWOK/projects/kuda/libs/kuda/src/cubin.c \
  *     $EWOK/projects/kuda/libs/kuda/src/qmd.c
- * Run: /tmp/test_graph_tpl [cubin_path]
+ * Run: /tmp/test_graph_tpl [cubin_path [kernel_name]]
  */
 #include <stdarg.h>
 #include <stdint.h>
@@ -32,6 +32,7 @@
 #include "ga10b_devd.h"
 #include "cubin.h"
 #include "qmd.h"
+#include "nv_meta.h"
 #include <ga10b/ga10b_dev.h>
 
 static int fails;
@@ -297,7 +298,7 @@ int main(int argc, char** argv)
     EXPECT(m != NULL);
     if (m == NULL)
         return 1;
-    int kid = ga10b_module_kernel(m, "vadd");
+    int kid = ga10b_module_kernel(m, argc > 2 ? argv[2] : "vadd");
     EXPECT(kid >= 0);
     if (kid < 0)
         return 1;
@@ -338,9 +339,12 @@ int main(int argc, char** argv)
     EXPECT(memcmp(patched.w, tpl.qmd, sizeof(patched.w)) != 0);
 
     /* ---- instantiate + exec: one doorbell for the whole batch ---- */
-    uint8_t params_a[1024], params_b[1024];
-    memset(params_a, 0x5a, sizeof(params_a));
-    memset(params_b, 0xa5, sizeof(params_b));
+    uint8_t params_a[GA10B_QUEUE_CB0] = {0}, params_b[GA10B_QUEUE_CB0] = {0};
+    for (uint32_t p = 0; p < info.nparams; p++) {
+        if (tpl.param_base || info.off[p] < NV_SSBO_BASE_OFF)
+            memset(params_a + info.off[p], 0x5a, info.sz[p]);
+        memset(params_b + info.off[p], 0xa5, info.sz[p]);
+    }
     ga10b_dev_graph_node_t nodes[3];
     memset(nodes, 0, sizeof(nodes));
     nodes[0].m = m;
@@ -380,11 +384,19 @@ int main(int argc, char** argv)
         const uint8_t* base = (const uint8_t*)tpl.cb0;
         const uint8_t* want_params = i == 0 ? params_a : params_b;
         EXPECT(g_slot[i].size == tpl.cb0_size);
-        EXPECT(memcmp(slot, base, tpl.param_base) == 0);
-        EXPECT(memcmp(slot + tpl.param_base, want_params, info.param_total) == 0);
-        EXPECT(memcmp(slot + tpl.param_base + info.param_total,
-                      base + tpl.param_base + info.param_total,
-                      tpl.cb0_size - tpl.param_base - info.param_total) == 0);
+        uint8_t expected[GA10B_QUEUE_CB0];
+        memcpy(expected, base, tpl.cb0_size);
+        if (!tpl.param_base) {
+            uint64_t scratch = STUB_NULL_GPU_VA;
+            for (unsigned j = 0; j < NV_MAX_SSBO; j++)
+                memcpy(expected + NV_SSBO_BASE_OFF + 8 * j, &scratch, sizeof scratch);
+        }
+        for (unsigned p = 0; p < info.nparams; p++) {
+            if (!tpl.param_base && !i && info.off[p] >= NV_SSBO_BASE_OFF)
+                continue;
+            memcpy(expected + tpl.param_base + info.off[p], want_params + info.off[p], info.sz[p]);
+        }
+        EXPECT(memcmp(slot, expected, tpl.cb0_size) == 0);
     }
 
     /* ---- error paths ---- */

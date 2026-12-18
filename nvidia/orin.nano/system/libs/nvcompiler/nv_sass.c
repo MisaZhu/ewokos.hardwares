@@ -991,7 +991,8 @@ static void s2sets(const uint32_t w[4], uint64_t rd[4], uint64_t wr[4],
         int wide = (op == 0x181) ? 2 : 1;
         for (int t = 0; t < ns; t++) {
             unsigned r = s2f(w, slots[t], slots[t] + 8);
-            for (int e = 0; e < wide && r != 255; e++)
+            int width = op == 0x025 && form == 1 && slots[t] == 64 ? 2 : wide;
+            for (int e = 0; e < width && r != 255; e++)
                 rd[(r + e) >> 6] |= 1ull << ((r + e) & 63);
         }
     }
@@ -999,6 +1000,8 @@ static void s2sets(const uint32_t w[4], uint64_t rd[4], uint64_t wr[4],
 /* Minimum issue spacing. Also keeps the slot-counted LSU and predicate
  * spacing guards meaningful in cycles once stalls are demand-driven. */
 #define S2_FLOOR 1
+enum { S2_DEFAULT, S2_U4, S2_U8 };
+
 /* Replay the emitter's scoreboard protocol, then set each stall to what the
  * actual consumer distances demand instead of a blanket per-class value. */
 /* Returns the barrier mask still outstanding at the run exit.  Loads get
@@ -1007,13 +1010,14 @@ static void s2sets(const uint32_t w[4], uint64_t rd[4], uint64_t wr[4],
 static unsigned s2retime(uint32_t w[96][4], const int cls[96], unsigned n,
                          const uint64_t rd[96][4], const uint64_t wr[96][4],
                          const unsigned rdp[96], const unsigned wrp[96],
-                         unsigned entry_wait, int* valid) {
+                         unsigned entry_wait, int grouped, int* valid) {
     *valid = 1;
     int rdy[256], prdy[8];
     for (int t = 0; t < 256; t++) rdy[t] = -64;
     for (int t = 0; t < 8; t++) prdy[t] = -64;
     uint64_t pend[6][4];
     memset(pend, 0, sizeof pend);
+    unsigned near = 0, far = 0;
     unsigned nextbar = 0;
     int T = 0;
     for (unsigned q = 0; q < n; q++) {
@@ -1047,18 +1051,37 @@ static unsigned s2retime(uint32_t w[96][4], const int cls[96], unsigned n,
         }
         unsigned wrb = 7, rdb = 7;
         if (cls[q] == 2) {
-            /* B0 is the address-read barrier (rdb below); a write barrier must
-             * never share it, or a consumer's wait retires the fast address
-             * counter and reads the load's data before it lands.  Rotate over
-             * B1..B5 only. */
-            for (int b = 0; b < 5; b++) {
-                unsigned cand = 1u + (nextbar + (unsigned)b) % 5u;
-                int free = 1;
-                for (int t = 0; t < 4; t++) if (pend[cand][t]) free = 0;
-                if (free) { nextbar = cand; break; }
+            rdb = 0;
+            if (grouped == S2_U8) {
+                /* First two consumers wait independently, the next pair shares B3. */
+                static const unsigned tags[] = {1, 2, 3, 3, 4, 4};
+                if (s2f(w[q], 0, 9) == 0x184) wrb = 5;
+                else if (s2f(w[q], 73, 76) == NV_MT_B128) wrb = 4;
+                else wrb = tags[near++];
+            } else if (grouped == S2_U4) {
+                /* Do not wait on later tiles while unpacking the first pair. */
+                int local = 0;
+                for (unsigned k = q + 1; k < n && !local; k++)
+                    for (int t = 0; t < 4; t++)
+                        if ((rd[k][t] | wr[k][t]) & wr[q][t]) local = 1;
+                if (s2f(w[q], 0, 9) == 0x184) wrb = 5;
+                else if (s2f(w[q], 73, 76) == NV_MT_B128) wrb = 1;
+                else if (local) wrb = 2 + (near++ & 1);
+                else wrb = far++ < 2 ? 1 : 4;
+            } else {
+                /* B0 is the address-read barrier (rdb below); a write barrier must
+                 * never share it, or a consumer's wait retires the fast address
+                 * counter and reads the load's data before it lands.  Rotate over
+                 * B1..B5 only. */
+                for (int b = 0; b < 5; b++) {
+                    unsigned cand = 1u + (nextbar + (unsigned)b) % 5u;
+                    int free = 1;
+                    for (int t = 0; t < 4; t++) if (pend[cand][t]) free = 0;
+                    if (free) { nextbar = cand; break; }
+                }
+                wrb = nextbar;
+                nextbar = 1u + (nextbar % 5u);
             }
-            wrb = nextbar; rdb = 0;
-            nextbar = 1u + (nextbar % 5u);
         }
         unsigned wt = wmask;
         nv_set_field(w[q], 110, 113, wrb);
@@ -1126,9 +1149,122 @@ static int s2cf(unsigned op) {
         return 0;
     }
 }
+static void retime_loaded_dots(nv_asm* a, unsigned begin, unsigned end) {
+    for (unsigned i = begin + 3; i + 16 <= end; i++) {
+        if (s2f(a->w[i], 0, 16) != 0x7207 || s2f(a->w[i], 110, 122) != 0x83f) continue;
+        unsigned k = i - 3;
+        for (; k < i; k++) {
+            uint32_t* w = a->w[k];
+            if (s2f(w, 105, 109) != 6) break;
+            if (k == i-3 || k == i-1) {
+                if (s2f(w, 0, 16) != 0x7981 || s2f(w, 73, 76) != NV_MT_B128 || s2f(w, 110, 122) != 5) break;
+            } else if (s2f(w, 0, 16) != 0x7625u || s2f(w, 81, 84) != NV_PT ||
+                       s2f(w, 16, 24) != s2f(a->w[i-1], 24, 32)) break;
+        }
+        if (k != i) continue;
+        unsigned width = 0, j = i;
+        for (; j < end; j++) {
+            uint32_t* w = a->w[j];
+            if (s2f(w, 105, 109) != 6 || (j > i && s2f(w, 110, 122) != 63)) break;
+            unsigned op = s2f(w, 0, 16);
+            if (j < i + 8) {
+                if (op != 0x7207) break;
+            } else if (op == 0x7220 && j == i + 8 + width) width++;
+            else if (op != 0x7223) break;
+        }
+        if ((width != 2 && width != 4) || j != i + 8 + width * 4) continue;
+        /* GA10B forwards FP32 results in four cycles; SEL and WAW still need six. */
+        int raw[256] = {0}, waw[256] = {0}, time = 0;
+        for (unsigned q = i; q < j; q++) {
+            uint32_t* w = a->w[q];
+            unsigned op = s2f(w, 0, 16), dst = s2f(w, 16, 24);
+            int need = waw[dst];
+            const unsigned slots[] = {24, 32, 64};
+            for (unsigned t = 0; t < (op == 0x7223 ? 3u : 2u); t++) {
+                unsigned r = s2f(w, slots[t], slots[t] + 8);
+                if (need < raw[r]) need = raw[r];
+            }
+            if (q > i) {
+                int delay = need > time ? need - time : 1;
+                nv_set_field(a->w[q-1], 105, 109, delay);
+                time += delay;
+            }
+            if (dst != NV_RZ) {
+                raw[dst] = time + (op == 0x7207 ? 6 : 4);
+                waw[dst] = time + 6;
+            }
+        }
+        i = j - 1;
+    }
+}
+
+static void prefetch_quant_vectors(nv_asm* a, const unsigned char* pinned) {
+    static const unsigned ops[] = {0x7220, 0x7305, 0x7810, 0x7812};
+    const unsigned next = 17;
+    unsigned busy = 0;
+    for (unsigned i = 0; i + next + 1 < a->n; i++) {
+        uint32_t (*w)[4] = a->w + i;
+        if (i) {
+            busy &= ~s2f(w[-1], 116, 122);
+            busy |= (1u << s2f(w[-1], 110, 113)) | (1u << s2f(w[-1], 113, 116));
+        }
+        if (i < 14 || (busy & 0x3e) || s2f(w[0], 0, 16) != 0x7981 || s2f(w[next], 0, 16) != 0x7981 ||
+            s2f(w[0], 73, 76) != NV_MT_B128 || s2f(w[0], 77, 81) != NV_ORD_WEAK ||
+            !s2f(w[0], 90, 91) || s2f(w[0], 81, 84) != NV_PT || w[0][2] != w[next][2] ||
+            s2f(w[0], 24, 40) != s2f(w[next], 24, 40) ||
+            s2f(w[next], 40, 64) != s2f(w[0], 40, 64) + 16 ||
+            s2f(w[next + 1], 0, 16) != 0x7220 || s2f(w[next + 1], 110, 122) != (63 | (32 << 6))) continue;
+        unsigned first = s2f(w[0], 16, 24), dst = s2f(w[next], 16, 24), addr = s2f(w[0], 24, 32);
+        if (dst > 251 || first > 251 || addr > 253 || (dst < first + 4 && first < dst + 4) ||
+            (dst < addr + 2 && addr < dst + 4) || s2f(w[next + 1], 24, 32) != dst) continue;
+        int valid = 1;
+        /* Fourteen six-cycle slots keep the earlier IMMA result outside the moved load. */
+        for (unsigned d = 1; d <= 14; d++) {
+            const uint32_t* prev = a->w[i - d];
+            unsigned op = s2f(prev, 0, 9);
+            int cls = s2class(op);
+            if ((pinned[i - d] & 1) || s2f(prev, 105, 109) != 6 || (cls != 0 && cls != 2) ||
+                (d <= 8 && (cls != 0 || s2f(prev, 110, 122) != 63)) ||
+                (d == 1 && op == 0x025 && s2f(prev, 16, 24) + 1 - dst < 4)) valid = 0;
+        }
+        for (unsigned j = 0; valid && j <= next + 1; j++) {
+            if ((pinned[i + j] & 1) || s2f(w[j], 105, 109) != 6 || s2f(w[j], 122, 126)) valid = 0;
+            if (j == next + 1) break;
+            if (!j || j == next) {
+                if (s2f(w[j], 110, 122) != 5) valid = 0;
+                if (j == next) continue;
+            } else {
+                unsigned stage = (j - 1) % 4;
+                unsigned bar = stage == 1 ? 5 : 7;
+                unsigned wait = j == 1 || stage == 2 ? 32 : 0;
+                if (s2f(w[j], 0, 16) != ops[stage] || s2f(w[j], 110, 113) != bar ||
+                    s2f(w[j], 113, 116) != bar || s2f(w[j], 116, 122) != wait ||
+                    (stage == 2 && s2f(w[j], 81, 87) != 63) || (stage == 3 && s2f(w[j], 81, 84) != NV_PT) ||
+                    (!stage && s2f(w[j], 24, 32) != first + (j - 1) / 4)) valid = 0;
+            }
+            uint64_t rd[4], wr[4];
+            unsigned rp, wp;
+            s2sets(w[j], rd, wr, &rp, &wp);
+            for (unsigned r = dst; r < dst + 4; r++)
+                if (((rd[r >> 6] | wr[r >> 6]) >> (r & 63)) & 1) valid = 0;
+            for (unsigned r = addr; r < addr + 2; r++)
+                if ((wr[r >> 6] >> (r & 63)) & 1) valid = 0;
+        }
+        if (!valid) continue;
+        /* B5 is reused by each conversion before the second vector is consumed. */
+        uint32_t load[4];
+        memcpy(load, w[next], sizeof load);
+        nv_set_field(load, 110, 113, 4);
+        memmove(w + 2, w + 1, (next - 1) * sizeof load);
+        memcpy(w[1], load, sizeof load);
+        nv_set_field(w[next + 1], 116, 122, 16);
+    }
+}
+
 /* Delay assignment does not reorder, so only real control flow bounds a
  * straight line -- not SHFL/IMMA/BAR, which bound the movable runs. */
 void nv_retime_straight(nv_asm* a) {
+    int has_imma = 0;
     unsigned char pinned[NV_ASM_MAX_INSTR];
     memset(pinned, 0, a->n);
     for (unsigned i = 0; i < a->npatch; i++)
@@ -1137,8 +1273,10 @@ void nv_retime_straight(nv_asm* a) {
         if (a->label_at[i] >= 0 && (unsigned)(a->label_at[i] / 4) < a->n)
             pinned[a->label_at[i] / 4] = 1;
     /* The high nibble preserves original stalls without another large stack array. */
-    for (unsigned i = 0; i < a->n; i++)
+    for (unsigned i = 0; i < a->n; i++) {
         pinned[i] |= (unsigned char)(s2f(a->w[i], 105, 109) << 4);
+        if (s2f(a->w[i], 0, 9) == 0x037) has_imma = 1;
+    }
     unsigned i = 0;
     while (i < a->n) {
         if ((pinned[i] & 1) || s2cf(s2f(a->w[i], 0, 9))) { i++; continue; }
@@ -1219,9 +1357,94 @@ void nv_retime_straight(nv_asm* a) {
         if (rejected)
             for (unsigned q = i; q < j; q++)
                 nv_set_field(a->w[q], 105, 109, pinned[q] >> 4);
+        if (rejected && !has_imma) retime_loaded_dots(a, i, j);
         i = j;
     }
+    if (has_imma) prefetch_quant_vectors(a, pinned);
 }
+
+static unsigned s2_weight_base(const uint32_t w[][4], unsigned n, const uint64_t wr[][4]) {
+    unsigned pairs = 0, wide = 0, shared = 0, base = n, addr = NV_RZ;
+    for (unsigned k = 0; k < n; k++) {
+        unsigned op = s2f(w[k], 0, 16), mt = s2f(w[k], 73, 76);
+        if (pairs && (wr[k][addr >> 6] & (1ull << (addr & 63)))) return n;
+        if (op == 0x7984) {
+            if (mt != NV_MT_B64) return n;
+            shared++;
+        }
+        if (op != 0x7981) continue;
+        if (mt == NV_MT_B128) { wide++; continue; }
+        if (mt != NV_MT_B64) return n;
+        unsigned r = s2f(w[k], 24, 32);
+        if (!pairs) {
+            addr = r;
+            unsigned q = k;
+            while (q && !(wr[q - 1][r >> 6] & (1ull << (r & 63)))) q--;
+            if (!q || s2f(w[q - 1], 0, 16) != 0x7625 || s2f(w[q - 1], 16, 24) != r) return n;
+            base = q - 1;
+        } else if (r != addr) return n;
+        pairs++;
+    }
+    return pairs == 8 && wide == 2 && shared == 1 ? base : n;
+}
+
+static int order_fragment_pairs(const nv_asm* a, const unsigned char* pinned, unsigned end,
+                                unsigned n, unsigned order[], const uint64_t rd[][4], const uint64_t wr[][4]) {
+    unsigned dots = 0;
+    for (unsigned k = end; ; k++) {
+        if (k == a->n || pinned[k] || s2cf(s2f(a->w[k], 0, 9))) return 0;
+        unsigned op = s2f(a->w[k], 0, 16);
+        if (op == 0x7237 && (++dots > 2 || s2f(a->w[k], 72, 88) != 0x404c ||
+                            s2f(a->w[k], 64, 72) != NV_RZ)) return 0;
+        if (s2f(a->w[k], 0, 9) != 0x181) continue;
+        if (dots != 2 || op != 0x7981 || s2f(a->w[k], 73, 76) != NV_MT_B64) return 0;
+        break;
+    }
+    unsigned first = n, pairs = 0, wide = 0, shared = 0, addr = NV_RZ;
+    for (unsigned k = 0; k < n; k++) {
+        const uint32_t* w = a->w[end - n + order[k]];
+        if (s2class(s2f(w, 0, 9)) != 2) continue;
+        unsigned op = s2f(w, 0, 16), mt = s2f(w, 73, 76);
+        if (op == 0x7984 && mt == NV_MT_B64) shared++;
+        else if (op == 0x7981 && mt == NV_MT_B128) wide++;
+        else if (op == 0x7981 && mt == NV_MT_B64) {
+            if (wide || shared || s2f(w, 16, 24) > 253 || !s2f(w, 90, 91) ||
+                s2f(w, 77, 81) != NV_ORD_WEAK || s2f(w, 81, 84) != NV_PT) return 0;
+            if (!pairs) { first = k; addr = s2f(w, 24, 32); }
+            const uint32_t* start = a->w[end - n + order[first]];
+            if (k != first + pairs || s2f(w, 24, 40) != s2f(start, 24, 40) || w[2] != start[2]) return 0;
+            pairs++;
+        } else return 0;
+    }
+    if (pairs != 6 || wide != 2 || shared != 1 || addr > 253) return 0;
+    unsigned rank[6], local = 0;
+    for (unsigned r = 0; r < pairs; r++) {
+        unsigned idx = order[first + r];
+        rank[r] = n;
+        for (unsigned k = first; k < n && rank[r] == n; k++) {
+            unsigned q = order[k];
+            for (int t = 0; t < 4; t++) {
+                if (!((rd[q][t] | (q == idx ? 0 : wr[q][t])) & wr[idx][t])) continue;
+                if (k < first + pairs) return 0;
+                rank[r] = k;
+            }
+        }
+        if (rank[r] != n) local++;
+    }
+    if (local != 4) return 0;
+    for (unsigned r = 1; r < pairs; r++) {
+        unsigned k = r, use = rank[r], idx = order[first + r];
+        while (k && rank[k - 1] > use) {
+            rank[k] = rank[k - 1];
+            order[first + k] = order[first + k - 1];
+            k--;
+        }
+        rank[k] = use;
+        order[first + k] = idx;
+    }
+    return 1;
+}
+
 void nv_schedule_runs(nv_asm* a) {
     unsigned char pinned[NV_ASM_MAX_INSTR];
     memset(pinned, 0, a->n);
@@ -1254,6 +1477,10 @@ void nv_schedule_runs(nv_asm* a) {
             s2sets(a->w[i + k], rd[k], wr[k], &rdp[k], &wrp[k]);
             cls[k] = s2class(s2f(a->w[i + k], 0, 9));
         }
+        unsigned weight = n;
+        if (j < a->n && !pinned[j] && s2f(a->w[j], 0, 16) == 0x7237 &&
+            s2f(a->w[j], 72, 88) == 0x7844 && s2f(a->w[j], 105, 109) == 8)
+            weight = s2_weight_base(a->w + i, n, wr);
         unsigned char done[96]; memset(done, 0, n);
         unsigned order[96], no = 0;
         while (no < n) {
@@ -1302,6 +1529,7 @@ void nv_schedule_runs(nv_asm* a) {
                 /* start memory as early as possible: with per-load
                  * scoreboards a batched run of loads overlaps */
                 if (cls[k] == 2) score += 20000;
+                if (k == weight) score += 10000;
                 score -= (long)k;
                 if (score > bestscore) { bestscore = score; best = (int)k; }
             }
@@ -1310,6 +1538,10 @@ void nv_schedule_runs(nv_asm* a) {
             order[no++] = (unsigned)best;
         }
         if (no == n) {
+            int group = weight < n ? S2_U4 : S2_DEFAULT;
+            if (!chunk && n < 96 && j < a->n && s2f(a->w[j], 0, 16) == 0x7237 &&
+                s2f(a->w[j], 72, 88) == 0x404c && s2f(a->w[j], 64, 72) == NV_RZ &&
+                order_fragment_pairs(a, pinned, j, n, order, rd, wr)) group = S2_U8;
             uint32_t tmp[96][4];
             for (unsigned k = 0; k < n; k++)
                 memcpy(tmp[k], a->w[i + order[k]], 16);
@@ -1355,10 +1587,14 @@ void nv_schedule_runs(nv_asm* a) {
             }
             if (valid) {
                 unsigned outmask = s2retime(tmp, cls, n, rd, wr, rdp, wrp,
-                                            entry_wait, &valid);
+                                            entry_wait, group, &valid);
                 if (valid) {
                     for (unsigned k = 0; k < n; k++)
                         memcpy(a->w[i + k], tmp[k], 16);
+                    /* Let sched_scoreboards track the IMMA input and output windows instead of draining unrelated loads. */
+                    if (j < a->n && !pinned[j] && s2f(a->w[j], 0, 12) == 0x237 &&
+                        s2f(a->w[j], 12, 16) == NV_PT)
+                        outmask = 0;
                     if (j < a->n && outmask) {
                         unsigned wt = s2f(a->w[j], 116, 122);
                         nv_set_field(a->w[j], 116, 122, wt | outmask);
@@ -1431,6 +1667,31 @@ static int op_reads_regs(const uint32_t* w, unsigned d, unsigned n) {
  * the shadow and collapsing the old stalls must not bring a D consumer below
  * this floor. */
 #define IMMA_D_MIN_LAT 82
+
+static unsigned fill_load_slots(nv_asm* a, const uint8_t* blocked);
+
+static int shift_ready(const nv_asm* a, const uint8_t* blocked, unsigned i, unsigned dst) {
+    /* The moved SHF no longer carries its wait; only outstanding address reads are safe. */
+    for (unsigned t = i - 3; t < i; t++) {
+        unsigned op = s2f(a->w[t], 0, 9);
+        if (s2f(a->w[t], 105, 109) < 6 ||
+            (op != 0x181 && op != 0x010 && op != 0x012 && op != 0x024)) return 0;
+    }
+    unsigned elapsed = 0, waited = 0;
+    for (unsigned t = i; t--;) {
+        const uint32_t* w = a->w[t];
+        if (blocked[t]) return 0;
+        unsigned wr = s2f(w, 110, 113), rd = s2f(w, 113, 116);
+        if (wr != 7 && !(waited & (1u << wr))) return 0;
+        if (rd != 7 && !(waited & (1u << rd)) &&
+            (s2f(w, 0, 16) != 0x7981 || imma_slot_lsu_hold(w, dst))) return 0;
+        elapsed += s2f(w, 105, 109);
+        if (s2f(w, 0, 9) == 0x037 && elapsed < IMMA_D_MIN_LAT) return 0;
+        waited |= s2f(w, 116, 122);
+        if (elapsed >= IMMA_D_MIN_LAT && (waited & 0x21) == 0x21) return 1;
+    }
+    return 0;
+}
 
 unsigned nv_fill_imma_slots(nv_asm* a) {
     if (a->n < 7) return 0;
@@ -1551,7 +1812,83 @@ unsigned nv_fill_imma_slots(nv_asm* a) {
             }
         }
     }
+    moved += fill_load_slots(a, blocked);
     free(blocked);
+    return moved;
+}
+
+static unsigned fill_load_slots(nv_asm* a, const uint8_t* blocked) {
+    unsigned moved = 0, pending = 0;
+    for (unsigned i = 1; i + 2 < a->n; i++) {
+        const uint32_t* prev = a->w[i - 1];
+        pending &= ~s2f(prev, 116, 122);
+        for (unsigned bit = 110; bit <= 113; bit += 3) {
+            unsigned bar = s2f(prev, bit, bit + 3);
+            if (bar != 7) pending |= 1u << bar;
+        }
+        if (i < 7 || (pending & ~1u)) continue;
+        uint32_t* w = a->w[i];
+        if (s2f(w, 0, 16) != 0x7625 || s2f(a->w[i + 1], 0, 16) != 0x7981 ||
+            s2f(w, 16, 24) != s2f(a->w[i + 1], 24, 32))
+            continue;
+        int reuse = s2f(w, 116, 117) && s2f(a->w[i - 7], 0, 16) == 0x7981 &&
+                    s2f(a->w[i - 7], 24, 32) == s2f(w, 16, 24);
+        int batch = s2f(a->w[i + 1], 116, 117) && s2f(a->w[i - 3], 0, 16) == 0x7981;
+        if (!reuse && !batch) continue;
+        for (unsigned j = i; j <= i + 32 && j + 2 < a->n; j++) {
+            uint32_t *p = a->w[j], *q = a->w[j + 1];
+            unsigned op = s2f(p, 0, 16);
+            if (blocked[j] || (op != 0x7625 && op != 0x7981 && op != 0x7210 && op != 0x7810 &&
+                               op != 0x7219 && op != 0x7819 && op != 0x7824 && op != 0x7812))
+                break;
+            if (j < i + 3 || op != 0x7219 || s2f(p, 64, 72) != 255 || s2f(p, 72, 84) != 14 ||
+                s2f(q, 0, 16) != 0x7819 || s2f(q, 24, 32) != 255 || s2f(q, 64, 72) != s2f(p, 16, 24) ||
+                blocked[j + 1] || s2f(p, 110, 116) != 63 || s2f(q, 110, 126) != 63 || s2f(p, 122, 126) ||
+                (s2f(p, 116, 122) & ~32u) || s2f(p, 105, 109) != 6)
+                continue;
+            unsigned tmp = s2f(p, 16, 24), d = s2f(q, 16, 24);
+            if (tmp == d || tmp == NV_RZ || d == NV_RZ || q[1] != 24 || s2f(q, 72, 84) != 0x11c ||
+                !shift_ready(a, blocked, i, d))
+                continue;
+            int ok = 1, killed = 0;
+            for (unsigned t = i; t < j; t++) {
+                uint64_t rd[4], wr[4];
+                unsigned rp, wp;
+                s2sets(a->w[t], rd, wr, &rp, &wp);
+                if ((rd[d / 64] | wr[d / 64]) & (1ull << (d % 64))) ok = 0;
+                for (int bit = 24; bit <= 32; bit += 8) {
+                    unsigned g = s2f(p, bit, bit + 8);
+                    if (wr[g / 64] & (1ull << (g % 64))) ok = 0;
+                }
+            }
+            if (!ok) continue;
+            /* Reuse the final destination only if the old temporary dies before its next read. */
+            for (unsigned t = j + 2; t < a->n && t <= j + 10; t++) {
+                unsigned u = s2f(a->w[t], 0, 16);
+                if (blocked[t] ||
+                    (u != 0x7219 && u != 0x7819 && u != 0x7224 && u != 0x7810 && u != 0x7981))
+                    break;
+                if (op_reads_regs(a->w[t], tmp, 1)) break;
+                if (s2f(a->w[t], 16, 24) == tmp) {
+                    killed = 1;
+                    break;
+                }
+            }
+            if (!killed) continue;
+            uint32_t v[4];
+            memcpy(v, p, sizeof v);
+            nv_set_field(v, 16, 24, d);
+            nv_set_field(v, 105, 109, 1);
+            nv_set_field(v, 116, 122, 0);
+            nv_set_field(q, 64, 72, d);
+            nv_set_field(q, 116, 122, s2f(p, 116, 122));
+            memmove(a->w + i + 1, a->w + i, (j - i) * sizeof v);
+            memcpy(a->w[i], v, sizeof v);
+            moved++;
+            i++;
+            break;
+        }
+    }
     return moved;
 }
 

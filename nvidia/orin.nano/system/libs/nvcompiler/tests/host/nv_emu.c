@@ -250,10 +250,11 @@ static int decode(struct nv_emu* e, const uint32_t* w, uint32_t idx, dinstr* d) 
         if (st) SRCS2(addr, data); else SRCS1(addr);
         d->a = (uint32_t)(st ? fld(w, 64, 70) : fld(w, 32, 38));   /* UR base */
         d->off = (int32_t)sext(fld(w, 40, 64), 24);
-        /* 64-bit address, 64-bit UR base, UGPR mode, B32, weak */
+        unsigned mt = fld(w, 73, 76);
         if (!fld(w, 90, 91) || !fld(w, 72, 73) || !fld(w, 91, 92) ||
-            fld(w, 73, 76) != 4)
+            mt < 4 || mt > (st ? 4 : 6))
             goto bad;
+        d->b = 1u << (mt - 4);
         break;
     }
     case 0x147: {
@@ -773,13 +774,21 @@ static void exec(struct nv_emu* e, lane_t* l, const dinstr* d) {
         }
         va += (uint64_t)(int64_t)d->off;
         if (e->failed) break;
-        uint8_t* p = mem_at(e, l, va);
-        if (!p) break;
         if (d->op == OP_LDG) {
-            uint32_t v;
-            memcpy(&v, p, 4);
-            wr(e, l, d->dst, v);
+            if ((d->dst & (d->b - 1)) || (va & (4 * d->b - 1))) {
+                where(e, l, "misaligned load", d->dst);
+                break;
+            }
+            for (unsigned i = 0; i < d->b; i++) {
+                uint8_t* p = mem_at(e, l, va + 4 * i);
+                if (!p) break;
+                uint32_t v;
+                memcpy(&v, p, 4);
+                wr(e, l, d->dst + i, v);
+            }
         } else {
+            uint8_t* p = mem_at(e, l, va);
+            if (!p) break;
             uint32_t v = ival(e, l, &s[1]);
             memcpy(p, &v, 4);
         }
