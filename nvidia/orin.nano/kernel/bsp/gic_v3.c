@@ -1,6 +1,7 @@
 #include <stdint.h>
 #include <mm/mmu.h>
 #include <kernel/hw_info.h>
+#include <kernel/core.h>
 #include "hw_arch.h"
 
 /*
@@ -101,8 +102,10 @@ static inline void isb(void) {
     __asm__ volatile("isb");
 }
 
-/* Redistributor frame per logical core, resolved by affinity walk. */
-static volatile uint8_t* _gicr[ORIN_MAX_CORES];
+/* Redistributor frame per logical core, resolved by affinity walk.  Sized
+ * by the CPU_MAX_CORES ceiling; only the bootinfo-table entries ever get
+ * populated on this board. */
+static volatile uint8_t* _gicr[CPU_MAX_CORES];
 /* Affinity value SPIs are routed to (the boot core). */
 static uint64_t _spi_route_aff;
 static uint32_t _boot_core;
@@ -173,7 +176,7 @@ uint32_t orin_core_id(void) {
 }
 
 static void gicr_discover(void) {
-    for (uint32_t i = 0; i < ORIN_MAX_CORES; i++)
+    for (uint32_t i = 0; i < CPU_MAX_CORES; i++)
         _gicr[i] = 0;
 
     uint32_t cores = orin_core_count();

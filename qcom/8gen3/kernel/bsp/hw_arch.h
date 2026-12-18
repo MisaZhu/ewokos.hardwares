@@ -187,6 +187,9 @@
 #define QCOM8GEN3_GIC_TIMER_IRQ   27             /* virtual timer PPI (CNTV) */
 #define QCOM8GEN3_GIC_IPI_IRQ     0              /* SGI0 */
 
+/* Physical core count reported by get_cpu_cores() and used by the
+ * topology loops (GICR wake, sleep sweep). Per-core capacity arrays and
+ * index bounds use CPU_MAX_CORES (= MAX_CORE_NUM in sysinfo.h) instead. */
 #define QCOM8GEN3_CORES           8
 
 /* No RAM-size cap: the 16GB board ships two discontiguous DRAM banks

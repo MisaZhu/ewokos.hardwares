@@ -1,10 +1,13 @@
 #include <kernel/smp/ipi.h>
 #include <kernel/hw_info.h>
+#include <kernel/core.h>
 #include "hw_arch.h"
 
 /* GICv3 SGIs for cross-core scheduling kicks. */
 
-static uint8_t _ipi_seen[ORIN_MAX_CORES];
+/* Sized by the CPU_MAX_CORES ceiling, not the ORIN_MAX_CORES table size,
+ * so the array covers every core the scheduler can bind. */
+static uint8_t _ipi_seen[CPU_MAX_CORES];
 
 void ipi_enable(uint32_t core_id) {
     gic_v3_irq_enable((int)core_id, ORIN_GIC_IPI_IRQ);
