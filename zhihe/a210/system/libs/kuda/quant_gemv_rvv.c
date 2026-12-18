@@ -10,6 +10,7 @@
 /* KUDA_SIM exposes the existing GGML block-layout helpers as C functions. */
 #include "quant.h"
 #include "toqr.h"
+#include "profile.h"
 #include "src/gemm/gemm_i8_u4/gemm_1xnbias_clamp_f32_qsi8d256p_qau4c32p/tqt_gemm_1xnbias_clamp_f32_qsi8d256p_qau4c32p_4x1vl_rvv.h"
 #include "src/gemm/gemm_i8_i6/gemm_1xnbias_clamp_f32_qsi8d256p_qsi6c16p/tqt_gemm_1xnbias_clamp_f32_qsi8d256p_qsi6c16p_4x1vl_rvv.h"
 
@@ -154,6 +155,7 @@ void torq_configure(int prepack, int cache_scales, int stream_gemv)
     prepack_enabled = prepack;
     cache_enabled = cache_scales;
     stream_enabled = stream_gemv;
+    torq_q4_reset();
     stats = (struct torq_pack_stats){0};
 }
 
@@ -347,6 +349,9 @@ void torq_rvv_quant_gemm(const void *weights, const float *x, float *y,
                          const struct torq_layout *layout, size_t offset)
 {
     const int q4 = block_bytes == TOQR_Q4_K_BYTES;
+    struct torq_phase *phase = torq_profile_current();
+    struct torq_cost *cost = phase ? (q4 ? &phase->q4 : &phase->q6) : NULL;
+    uint64_t start = cost ? fine_cnt_read() : 0;
     const size_t blocks = (size_t)cols / TOQR_K_BLOCK;
     const size_t stride = blocks * block_bytes;
     const size_t lanes = __riscv_vsetvl_e8m1(TILE_ROWS);
@@ -392,26 +397,32 @@ void torq_rvv_quant_gemm(const void *weights, const float *x, float *y,
                 for (size_t j = 0; j < width; ++j) {
                     const size_t b = first + j;
                     const int8_t *activation = m > 1 ? packed_a : a + j * TOQR_K_BLOCK;
-                    const uint8_t *codes;
-                    const float *scale = sb;
-                    if (layout->rows) {
-                        codes = group + b * nr * block_bytes;
-                        if (cache)
-                            scale = cache + (r * blocks + b * nr) * Q6_GROUPS;
-                        else if (q4)
-                            scales_q4(codes + nr * 128, 16, nr, sb, sb + nr * Q4_GROUPS);
-                        else
-                            scales_q6(codes + nr * 192, 18, nr, sb);
+                    const uint8_t *codes = group + b * nr * block_bytes;
+                    const float *scale;
+                    if (cache) {
+                        scale = cache + (r * blocks + b * nr) * Q6_GROUPS;
                     } else {
                         const uint8_t *src = group + b * block_bytes;
-                        if (q4) {
-                            scales_q4(src, stride, nr, sb, sb + nr * Q4_GROUPS);
-                            pack_q4(src, stride, nr, packed_b);
-                        } else {
-                            scales_q6(src + 192, stride, nr, sb);
-                            pack_q6(src, stride, nr, packed_b);
+                        const uint8_t *meta = layout->rows ? codes + nr * (q4 ? 128 : 192)
+                                                          : src + (q4 ? 0 : 192);
+                        const size_t pitch = layout->rows ? (q4 ? 16 : 18) : stride;
+                        uint64_t tick = cost ? fine_cnt_read() : 0;
+                        if (q4)
+                            scales_q4(meta, pitch, nr, sb, sb + nr * Q4_GROUPS);
+                        else
+                            scales_q6(meta, pitch, nr, sb);
+                        if (cost) {
+                            cost->scale_ticks += fine_cnt_read() - tick;
+                            ++cost->scale_tiles;
                         }
-                        codes = packed_b;
+                        scale = sb;
+                        if (!layout->rows) {
+                            if (q4)
+                                pack_q4(src, stride, nr, packed_b);
+                            else
+                                pack_q6(src, stride, nr, packed_b);
+                            codes = packed_b;
+                        }
                     }
                     float *out = y + t * rows + r;
                     if (q4) {
@@ -436,5 +447,12 @@ void torq_rvv_quant_gemm(const void *weights, const float *x, float *y,
                 }
             }
         }
+    }
+    if (cost) {
+        cost->ticks += fine_cnt_read() - start;
+        if (tokens > 1)
+            ++cost->gemm;
+        else
+            ++cost->gemv;
     }
 }

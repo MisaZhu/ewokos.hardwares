@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "internal.h"
 #include "toqr.h"
+#include "profile.h"
 #include "tile_attention_rvv.h"
 #include "llama_ops_rvv.h"
 #include <ewoksys/sys.h>
@@ -22,6 +23,22 @@ struct span {
 
 static struct span *spans;
 static unsigned long launches[TOQR_OP_COUNT];
+
+static struct torq_phase *profile;
+static const int *generated;
+
+void torq_profile_set(struct torq_phase *phases, const int *output_count)
+{
+    profile = phases;
+    generated = output_count;
+}
+
+struct torq_phase *torq_profile_current(void)
+{
+    /* libllm appends its first sampled ID after prefill and before the
+     * first decode forward pass. A one-token launch can occur in either. */
+    return profile ? &profile[*generated > 0] : NULL;
+}
 
 /* Use KUDA's synchronous host services without its compute dispatch. */
 const struct kuda_backend *toqr_host_services(void);
@@ -489,9 +506,15 @@ static CUresult launch_gqa(CUcontext ctx, const uint8_t *args, uint64_t threads)
         return KUDA_ERROR_INVALID_VALUE;
 
     int active = threads < (uint64_t)heads ? (int)threads : heads;
-    return toqr_tile_attention_gqa(input(q), input(k), input(v), output(out),
-                                   heads, active, kv_heads, hd, plen, read_float(args, 52))
-        ? KUDA_SUCCESS : KUDA_ERROR_OUT_OF_MEMORY;
+    struct torq_phase *phase = torq_profile_current();
+    uint64_t start = phase ? fine_cnt_read() : 0;
+    int ok = toqr_tile_attention_gqa(input(q), input(k), input(v), output(out),
+                                     heads, active, kv_heads, hd, plen, read_float(args, 52));
+    if (phase) {
+        phase->attention_ticks += fine_cnt_read() - start;
+        ++phase->attention_calls;
+    }
+    return ok ? KUDA_SUCCESS : KUDA_ERROR_OUT_OF_MEMORY;
 }
 
 static CUresult launch(CUcontext ctx, CUfunction f, const struct kuda_launch_cfg *cfg)

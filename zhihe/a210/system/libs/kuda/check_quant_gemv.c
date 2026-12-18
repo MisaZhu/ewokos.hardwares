@@ -70,8 +70,9 @@ static int check_gemm(CUmodule mod, const struct gemv_case *test, CUfunction gem
     enum { max_tokens = 9 };
     const int batches[] = {2, 3, 4, 7, 8, max_tokens};
     const int k = test->cols;
+    const int q4 = test->type == GGML_TYPE_Q4_K;
     const size_t stride = (size_t)k * sizeof(float);
-    const char *name = test->type == GGML_TYPE_Q4_K ? "q4k_gemm" : "q6k_gemm";
+    const char *name = q4 ? "q4k_gemm" : "q6k_gemm";
     CUfunction gemm;
     CUdeviceptr dx, dy;
     static float x[max_cols];
@@ -86,10 +87,19 @@ static int check_gemm(CUmodule mod, const struct gemv_case *test, CUfunction gem
     for (int i = 0; i < max_tokens; ++i) {
         for (int j = 0; j < k; ++j)
             x[j] = ((int)next_random(&state) - 128) * i / 129.0f;
+        if (q4 && (i == 1 || i == 2))
+            for (int j = 0; j < k; ++j)
+                x[j] = i == 1 ? 127.0f : -127.0f;
         CHECK_CALL(kuMemcpyHtoD(dx + i * stride, x, stride));
         CHECK_CALL(launch(gemv, raw, dx + i * stride, dy + i * sizeof(result[0]), rows, k));
     }
     CHECK_CALL(kuMemcpyDtoH(reference, dy, sizeof(reference)));
+    /* Each 32-element U4 group can reach +/-60960 before scaling. */
+    if (q4 && (reference[1][0] != 0 || reference[2][0] != 0 ||
+               reference[1][1] != 127 * 15 * k || reference[2][1] != -127 * 15 * k)) {
+        puts("TORQ Q4_K extreme dot product mismatch");
+        return 1;
+    }
 
     for (int cached = 0; cached <= 1; ++cached) {
         CUdeviceptr dw = cached ? packed : raw;
@@ -98,9 +108,18 @@ static int check_gemm(CUmodule mod, const struct gemv_case *test, CUfunction gem
             unsigned long visits = tiles * ((t + 7) / 8);
             CHECK_CALL(kuMemsetD8(dy, 0xff, sizeof(result)));
             struct torq_pack_stats before = torq_pack_stats();
+            struct torq_q4_stats start = torq_q4_stats();
             CHECK_CALL(launch_gemm(gemm, dw, dx, dy, t, rows, k));
             CHECK_CALL(kuMemcpyDtoH(result, dy, sizeof(result)));
             struct torq_pack_stats after = torq_pack_stats();
+            struct torq_q4_stats end = torq_q4_stats();
+            /* One-row tails stay on the upstream single-row kernel. */
+            int shared = q4 ? t - (t % 4 == 1) : 0;
+            if (end.panels - start.panels != tiles * ((shared + 3) / 4) ||
+                end.rows - start.rows != tiles * shared) {
+                printf("TORQ %s shared panel mismatch T=%d K=%d cached=%d\n", name, t, k, cached);
+                return 1;
+            }
             if (memcmp(result, reference, t * sizeof(result[0])) ||
                 after.batch_reuses - before.batch_reuses != tiles * t - visits ||
                 after.scale_hits - before.scale_hits != (cached ? visits : 0) ||
@@ -114,6 +133,22 @@ static int check_gemm(CUmodule mod, const struct gemv_case *test, CUfunction gem
                     printf("TORQ %s wrote past token batch T=%d K=%d\n", name, t, k);
                     return 1;
                 }
+            }
+        }
+        if (q4) {
+            /* Exercise both a full panel and a three-row tail on the old path. */
+            CHECK_CALL(kuMemsetD8(dy, 0xff, sizeof(result)));
+            struct torq_q4_stats start = torq_q4_stats();
+            torq_q4_enable(0);
+            CUresult rc = launch_gemm(gemm, dw, dx, dy, 7, rows, k);
+            torq_q4_enable(1);
+            CHECK_CALL(rc);
+            CHECK_CALL(kuMemcpyDtoH(result, dy, 7 * sizeof(result[0])));
+            struct torq_q4_stats end = torq_q4_stats();
+            if (memcmp(result, reference, 7 * sizeof(result[0])) ||
+                end.panels != start.panels || end.rows != start.rows) {
+                puts("TORQ Q4_K serial comparison failed");
+                return 1;
             }
         }
     }
@@ -170,6 +205,18 @@ static int check_case(const struct gemv_case *test, CUmodule rvv_mod)
     CUfunction rvv_fn;
 
     make_weights(weights, rows * blocks_per_row, block_size, test->type, &random_state);
+    if (test->type == GGML_TYPE_Q4_K) {
+        /* First two output rows are exactly 0 and 15, with unit scales
+         * and zero minima. Leave the other rows random. */
+        for (size_t b = 0; b < 2 * blocks_per_row; ++b) {
+            uint8_t *block = weights + b * block_size;
+            memset(block, 0, 16);
+            block[1] = 0x3c; /* FP16 1.0 */
+            memset(block + 4, 1, 4);
+            memset(block + 12, 1, 4);
+            memset(block + 16, b < blocks_per_row ? 0 : 0xff, block_size - 16);
+        }
+    }
     for (int i = 0; i < k; ++i)
         x[i] = ((int)next_random(&random_state) - 128) / 129.0f;
 
@@ -329,6 +376,7 @@ static int check_case(const struct gemv_case *test, CUmodule rvv_mod)
 
 static int check_modules(void)
 {
+    torq_q4_enable(1);
     static const struct gemv_case cases[] = {
         {GGML_TYPE_Q4_K, "q4k_gemv", block_cols},
         {GGML_TYPE_Q4_K, "q4k_gemv", max_cols},

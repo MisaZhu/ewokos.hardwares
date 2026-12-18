@@ -33,6 +33,13 @@ walks contiguous packed weights within each row group. Each 256-column
 block keeps its original FP32 accumulation order. `--no-gemv-stream`
 restores the block-first traversal for comparison.
 
+For Q4_K, the A210 build specializes the inner 4×1VL loop of TORQ-Tile.
+Each 256-column panel covers two, three or four token rows. A single RVV
+load supplies both nibbles to every row, with independent accumulators.
+Eight tokens therefore need two passes over these weights. A single row
+uses the original kernel. The build keeps TORQ-Tile's packing, GEMM driver
+and public interface and leaves the fetched sources untouched.
+
 The conversion scratch limit is 256 KiB. Suballocations, oversized groups
 and scratch allocation failures keep the per-tile RVV packing path.
 TORQ also caches FP32 scale data for whole prepacked matrices in upload
@@ -91,6 +98,8 @@ reference. Both commands exercise raw and prepacked GEMM, tails, embedding
 reads and cache invalidation. They compare all 768 logits from three
 single-token steps against one three-token call. Flags select the fixture's
 execution mode. The standalone operator checks always exercise both paths.
+They include extreme activation and weight codes and compare the shared
+and serial paths on complete and partial panels.
 
 ```text
 TORQ_VEC_ADD_OK vec_add count=259 launches=2
@@ -173,6 +182,37 @@ Qwen3 fixture after the RVV build. Use it as the input to `model-rootfs`.
 ```sh
 system/build_riscv/a210/toqr-obj/gen-fixture --qwen3 ./tiny-qwen3.gguf
 ```
+
+### Isolate Q4_K weight sharing and profile both phases
+
+Run the first pair without profiling to compare throughput on the same
+image. `--q4-serial` selects TORQ-Tile's original row loop while keeping
+GEMM, scale caching and single-token GEMV unchanged. Check both output IDs
+before comparing times. Use the second pair for attribution.
+
+```sh
+/bin/a210-rvv-bench /models/model.gguf torq-tile 256+1 --q4-serial
+/bin/a210-rvv-bench /models/model.gguf torq-tile 256+1
+/bin/a210-rvv-bench /models/model.gguf torq-tile 256+1 --q4-serial --profile
+/bin/a210-rvv-bench /models/model.gguf torq-tile 256+1 --profile
+```
+
+- `TORQ_HART` reports the firmware hart ID passed in a0 to the single
+  running hart. Rebuild both the kernel and filesystem. An older kernel
+  or a multi-hart configuration reports `unknown`.
+- `TORQ_Q4` counts shared inner panels and the token rows they cover.
+  `saved_passes = panel_rows - panels` counts avoided logical traversals.
+  Actual memory traffic depends on the hardware caches.
+- `--profile` records `TORQ_PHASE` and `TORQ_CALLS` for prefill and decode.
+  The first sampled ID marks the boundary, so the final prompt GEMV
+  belongs to prefill. `q4k_ms` and `q6k_ms` include activation work and
+  exclude scale expansion. `attention_ms` covers the GQA operator.
+  Normalization, RoPE and sampling are outside these counters.
+- `scale_ms` is the sum of `q4_scale_ms` and `q6_scale_ms` on cache misses
+  during inference. A fully cached run can report zero. Append
+  `--no-scale-cache` to a profiled command to measure every expansion.
+  Cache construction is part of model loading. Counter reads add overhead,
+  especially when many tiles miss the cache.
 
 ## Measure Llama-3.2-1B on A210
 

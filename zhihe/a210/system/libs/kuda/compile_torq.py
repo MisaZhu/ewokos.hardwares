@@ -60,8 +60,13 @@ tile_cpp = [
     "tqt_gemm_1xnbias_clamp_f32_qsi8d256p_qsi6c16p_4x1vl_rvv.cpp",
 ]
 cpp_flags = [*tile_flags, "-std=c++17", "-fno-exceptions", "-fno-rtti"]
-common = [obj(Path(name).stem, tile / "src" / name, cpp_flags, vector=True)
-          for name in tile_cpp]
+common = []
+for name in tile_cpp:
+    extra = cpp_flags
+    # Specialize only the inner panel kernel of the pinned Q4_K driver.
+    if "qau4c32p" in name:
+        extra = [*extra, "-include", here / "tile_q4_rvv.h"]
+    common.append(obj(Path(name).stem, tile / "src" / name, extra, vector=True))
 common.extend(obj(name, here / (name + ".c"), [*tile_flags, "-DKUDA_SIM"], vector=True)
               for name in ("llama_ops_rvv", "quant_gemv_rvv"))
 common.append(obj("tile_attention_rvv", here / "tile_attention_rvv.c", tile_flags, vector=True))

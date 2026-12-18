@@ -12,12 +12,15 @@
 #define A210_BOOTFS_INITRD_MAX (896U * 1024U * 1024U)
 #define A210_SECTOR_SIZE 512U
 
-/* Passed from the BSP to privileged filesystem clients through platform_data. */
+/* Board information passed through sys_info_t.platform_data. */
 struct a210_ramdisk {
     uint32_t phys;
     uint32_t size;
     uint32_t user_vlenb;
     uint32_t external;
+    /* Appended so older kernels leave hart_valid clear even for hart 0. */
+    unsigned long hart_id;
+    unsigned long hart_valid;
 };
 
 #endif

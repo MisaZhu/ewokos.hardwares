@@ -20,7 +20,22 @@ enum toqr_op {
 enum { TOQR_K_BLOCK = 256, TOQR_Q4_K_BYTES = 144, TOQR_Q6_K_BYTES = 210 };
 
 int toqr_rvv_available(void);
+int torq_current_hart(unsigned long *hart);
 unsigned long toqr_launches(enum toqr_op op);
+
+struct torq_q4_stats {
+    unsigned long panels, rows;
+};
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+void torq_q4_enable(int enabled);
+void torq_q4_reset(void);
+struct torq_q4_stats torq_q4_stats(void);
+#ifdef __cplusplus
+}
+#endif
 
 /* An empty layout denotes ordinary GGUF bytes. */
 struct torq_layout {

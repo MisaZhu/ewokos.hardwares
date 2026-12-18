@@ -42,6 +42,8 @@ void sys_info_init_arch(void)
 
     bootfs = (struct a210_ramdisk){
         .user_vlenb = riscv_probe_user_vector(),
+        .hart_id = a210_boot.hart_id,
+        .hart_valid = 1,
         .phys = V2P((uintptr_t)a210_ramdisk_start),
         .size = (uintptr_t)a210_ramdisk_end - (uintptr_t)a210_ramdisk_start,
     };

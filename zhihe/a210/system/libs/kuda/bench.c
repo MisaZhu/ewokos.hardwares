@@ -6,7 +6,9 @@
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
+#include <ewoksys/kernel_tic.h>
 #include "toqr.h"
+#include "profile.h"
 
 int toqr_check_quant_gemv(void);
 
@@ -39,13 +41,14 @@ static unsigned long total_calls(struct dispatch_counts calls)
 }
 
 struct options {
-    int prepack, gemm, cache, stream;
+    int prepack, gemm, cache, stream, shared_q4, profile;
 };
 
 static llm_engine *bench_load(const char *path, int context, struct options opts, double *load_ms)
 {
     /* Reset counters here so standalone GEMV checks do not affect the model. */
     torq_configure(opts.prepack, opts.cache, opts.stream);
+    torq_q4_enable(opts.shared_q4);
     if (setenv("LLM_PB", "8", 1) || setenv("LLM_MX", opts.gemm ? "1" : "0", 1))
         return NULL;
     struct timespec start, end;
@@ -61,6 +64,9 @@ static struct torq_pack_stats report_pack(struct options opts, double load_ms,
                                           struct dispatch_counts calls)
 {
     struct torq_pack_stats s = torq_pack_stats();
+    struct torq_q4_stats q4 = torq_q4_stats();
+    printf("TORQ_Q4 shared=%d panels=%lu panel_rows=%lu saved_passes=%lu\n",
+           opts.shared_q4, q4.panels, q4.rows, q4.rows - q4.panels);
     printf("TORQ_PACK enabled=%d load_ms=%.3f prepack_us=%lu matrices=%lu "
            "prepacked_tiles=%lu reused_tiles=%lu online_tiles=%lu scratch_bytes=%lu\n",
            opts.prepack, load_ms, s.prepack_us, s.matrices, s.prepacked_tiles,
@@ -71,6 +77,22 @@ static struct torq_pack_stats report_pack(struct options opts, double load_ms,
            s.batch_reuses, s.scale_bytes, s.scale_hits, s.scale_expansions);
     printf("TORQ_GEMV stream=%d streamed_tiles=%lu\n", opts.stream, s.streamed_tiles);
     return s;
+}
+
+static void report_phase(const char *name, const struct torq_phase *p, uint32_t hz)
+{
+    const double ms = 1000.0 / hz;
+    const struct torq_cost *a = &p->q4, *b = &p->q6;
+    /* Charge the nested scale intervals once, separately from projections. */
+    printf("TORQ_PHASE phase=%s q4k_ms=%.6f q6k_ms=%.6f attention_ms=%.6f "
+           "scale_ms=%.6f q4_scale_ms=%.6f q6_scale_ms=%.6f\n",
+           name, (a->ticks - a->scale_ticks) * ms, (b->ticks - b->scale_ticks) * ms,
+           p->attention_ticks * ms, (a->scale_ticks + b->scale_ticks) * ms,
+           a->scale_ticks * ms, b->scale_ticks * ms);
+    printf("TORQ_CALLS phase=%s q4_gemm=%lu q4_gemv=%lu q6_gemm=%lu q6_gemv=%lu "
+           "attention=%lu q4_scale_tiles=%lu q6_scale_tiles=%lu\n",
+           name, a->gemm, a->gemv, b->gemm, b->gemv, p->attention_calls,
+           a->scale_tiles, b->scale_tiles);
 }
 
 /* Deterministic libllm fixture. Golden logits use GGUF dequantization
@@ -162,7 +184,7 @@ static int check_fixture(struct options opts)
 
 int main(int argc, char **argv)
 {
-    struct options opts = {1, 1, 1, 1};
+    struct options opts = {1, 1, 1, 1, 1, 0};
     while (argc > 1) {
         const char *arg = argv[argc - 1];
         if (!strcmp(arg, "--no-prepack"))
@@ -173,16 +195,31 @@ int main(int argc, char **argv)
             opts.cache = 0;
         else if (!strcmp(arg, "--no-gemv-stream"))
             opts.stream = 0;
+        else if (!strcmp(arg, "--q4-serial"))
+            opts.shared_q4 = 0;
+        else if (!strcmp(arg, "--profile"))
+            opts.profile = 1;
         else
             break;
         --argc;
     }
-    if (argc == 2 && !strcmp(argv[1], "--check"))
+    unsigned long hart;
+    if (torq_current_hart(&hart))
+        printf("TORQ_HART hart_id=%lu source=firmware-a0 single_hart=1\n", hart);
+    else
+        puts("TORQ_HART hart_id=unknown");
+    /* Even resetting the tile counters may use vector stores. */
+    if (!toqr_rvv_available()) {
+        puts("TORQ: user RVV unavailable on this kernel");
+        return 1;
+    }
+    if (argc == 2 && !strcmp(argv[1], "--check") && !opts.profile)
         return toqr_check_quant_gemv() || check_fixture(opts);
     if ((argc != 3 && argc != 4) || (strcmp(argv[2], "torq-tile") && strcmp(argv[2], "rvv"))) {
         puts("usage: a210-rvv-bench model.gguf torq-tile [2-96 tokens | 256+1] [options]");
         puts("       a210-rvv-bench --check [options]");
         puts("options: --no-gemm --no-scale-cache --no-gemv-stream --no-prepack");
+        puts("         --q4-serial --profile (generation only)");
         return 1;
     }
     enum { max_tokens = 96, prompt_len = 256 };
@@ -210,8 +247,15 @@ int main(int argc, char **argv)
     llm_params params = {.max_tokens = tokens, .temperature = 0, .out_ids = ids,
                          .n_out_ids = &nids, .out_ids_cap = max_tokens};
     llm_stats stats = {0};
+    struct torq_phase phases[2] = {0};
+    uint32_t hz = opts.profile ? kernel_tic_fine_hz() : 0;
+    if (opts.profile && !hz) {
+        puts("TORQ: --profile requires the kernel fine counter");
+        llm_free(engine);
+        return 1;
+    }
     struct dispatch_counts start = dispatch_counts();
-    int rc;
+    int prompt[prompt_len];
     if (fixed) {
         const llm_cfg *cfg = llm_config(engine);
         printf("TORQ_CASE workload=pp256-tg1 arch=%s layers=%d embd=%d vocab=%d\n",
@@ -221,14 +265,20 @@ int main(int argc, char **argv)
             llm_free(engine);
             return 1;
         }
-        int prompt[prompt_len];
         for (int i = 0; i < prompt_len; ++i)
             prompt[i] = i;
-        rc = llm_generate_ids(engine, prompt, prompt_len, &params, &stats);
-    } else {
-        rc = llm_chat(engine, &turn, 1, &params, NULL, NULL, &stats);
     }
+    if (opts.profile)
+        torq_profile_set(phases, &nids);
+    int rc = fixed ? llm_generate_ids(engine, prompt, prompt_len, &params, &stats)
+                   : llm_chat(engine, &turn, 1, &params, NULL, NULL, &stats);
+    torq_profile_set(NULL, NULL);
     struct dispatch_counts calls = dispatch_delta(start);
+    if (opts.profile) {
+        printf("TORQ_PROFILE counter_hz=%u\n", (unsigned)hz);
+        report_phase("prefill", &phases[0], hz);
+        report_phase("decode", &phases[1], hz);
+    }
     report_pack(opts, load_ms, calls);
     if (rc || nids != tokens || stats.gen_tokens != tokens || !stats.decode_steps ||
         (fixed && (stats.prompt_tokens != prompt_len || stats.prompt_cached ||
