@@ -107,6 +107,56 @@ static void store_counter(nir_builder* b, nir_def* off, nir_def* val) {
     nir_builder_instr_insert(b, &st->instr);
 }
 
+static void test_shared_load_pipeline(unsigned mode) {
+    nir_shader* s = new_shader();
+    s->info.workgroup_size[0] = 32;
+    s->info.workgroup_size[1] = 1;
+    s->info.shared_size = 512;
+    nir_function_impl* impl = nir_function_impl_create(nir_function_create(s, "main"));
+    nir_builder b = nir_builder_create(impl);
+    b.cursor = nir_before_block(nir_start_block(impl));
+    nir_def* tid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+    nir_def* base = nir_imul_imm(&b, tid, 16);
+    nir_def* input = load_counter(&b, base);
+    for (unsigned j = 0; j < 4; j++)
+        nir_store_shared(&b, nir_iadd_imm(&b, input, j), nir_iadd_imm(&b, base, 4 * j),
+                         .align_mul = 4, .write_mask = 1);
+    nir_intrinsic_instr* barrier = nir_intrinsic_instr_create(s, nir_intrinsic_barrier);
+    nir_intrinsic_set_execution_scope(barrier, SCOPE_WORKGROUP);
+    nir_intrinsic_set_memory_scope(barrier, SCOPE_WORKGROUP);
+    nir_intrinsic_set_memory_semantics(barrier, NIR_MEMORY_ACQ_REL);
+    nir_intrinsic_set_memory_modes(barrier, nir_var_mem_shared);
+    nir_builder_instr_insert(&b, &barrier->instr);
+    nir_def* v[4];
+    nir_def* sum = nir_imm_float(&b, 0.0f);
+    for (unsigned j = 0; j < 4; j++) {
+        v[j] = nir_load_shared(&b, 1, 32, nir_iadd_imm(&b, base, 4 * j),
+                               .align_mul = 4, .access = mode == 2 ? ACCESS_VOLATILE : 0);
+        if (mode == 1)
+            sum = nir_fadd(&b, sum, nir_fmul_imm(&b, v[j], (float)(j + 1)));
+        if (mode == 3 && j == 0)
+            nir_store_shared(&b, input, nir_iadd_imm(&b, base, 4),
+                             .align_mul = 4, .write_mask = 1);
+    }
+    if (mode != 1)
+        for (unsigned j = 0; j < 4; j++)
+            sum = nir_fadd(&b, sum, nir_fmul_imm(&b, v[j], (float)(j + 1)));
+    store_counter(&b, base, sum);
+    struct nv_be_result be;
+    char err[1024] = {0};
+    CK(nv_be_compile_compute(s, &be, 1, err, sizeof(err)));
+    unsigned wide = 0;
+    for (unsigned i = 0; i < be.bin_words; i += 4) {
+        const uint32_t* w = be.bin + i;
+        if ((w[0] & 511) == 0x184 && nv_get_field(w, 73, 76) == 6)
+            wide++;
+    }
+    printf("  shared-load pipeline mode %u: %u LDS.128\n", mode, wide);
+    CK(mode ? wide == 0 : wide == 1);
+    nv_be_result_free(&be);
+    ralloc_free(s);
+}
+
 static void test_incoming_phi(unsigned threads) {
     nir_shader* s = new_shader();
     s->info.workgroup_size[0] = threads;
@@ -1558,6 +1608,8 @@ static void test_predicate_window(void) {
 }
 
 int main(void) {
+    for (unsigned mode = 0; mode < 4; mode++)
+        test_shared_load_pipeline(mode);
     test_predicate_window();
     for (unsigned mode = 0; mode < 27; mode++) test_quant_prefetch(mode);
     for (unsigned mode = 0; mode < 8; mode++) test_u8_weights(mode);

@@ -4512,6 +4512,16 @@ static bool expose_shared_load_offsets(nir_shader* nir) {
 }
 
 static bool merge_shared_loads(nir_shader* nir) {
+    bool tensor = false;
+    nir_foreach_function_impl(impl, nir) {
+        nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+                if (instr->type != nir_instr_type_intrinsic) continue;
+                nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
+                tensor |= op == nir_intrinsic_imma || op == nir_intrinsic_imma8;
+            }
+        }
+    }
     bool progress = false;
     nir_foreach_function_impl(impl, nir) {
         nir_builder b = nir_builder_create(impl);
@@ -4527,6 +4537,7 @@ static bool merge_shared_loads(nir_shader* nir) {
                 nir_intrinsic_instr* intr = nir_instr_as_intrinsic(instr);
                 if (intr->intrinsic != nir_intrinsic_load_shared ||
                     intr->def.num_components != 1 || intr->def.bit_size != 32 ||
+                    (nir_intrinsic_access(intr) & ACCESS_VOLATILE) ||
                     nir_intrinsic_align_mul(intr) < 4)
                     continue;
                 int32_t im = 0;
@@ -4561,6 +4572,33 @@ static bool merge_shared_loads(nir_shader* nir) {
                 }
                 if (!ok)
                     continue;
+                // Tensor fragments benefit from overlap; scalar consumers must retain their load pipeline.
+                if (!tensor) {
+                    nir_instr* last = &ld[idx[want - 1]]->instr;
+                    for (unsigned k = 0; k < want && ok; k++) {
+                        if (k && !nir_instr_is_before(&ld[idx[k - 1]]->instr, &ld[idx[k]]->instr)) {
+                            ok = false;
+                            break;
+                        }
+                        nir_foreach_use_including_if(use, &ld[idx[k]]->def) {
+                            if (nir_src_is_if(use)) { ok = false; break; }
+                            nir_instr* consumer = nir_src_use_instr(use);
+                            if (consumer->block == block && nir_instr_is_before(consumer, last)) {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    for (nir_instr* p = &ld[i]->instr; ok && p != last; p = nir_instr_next(p)) {
+                        if (p->type != nir_instr_type_intrinsic) continue;
+                        nir_intrinsic_instr* intr = nir_instr_as_intrinsic(p);
+                        if (intr->intrinsic != nir_intrinsic_load_shared ||
+                            (nir_intrinsic_access(intr) & ACCESS_VOLATILE))
+                            ok = false;
+                    }
+                    if (!ok)
+                        continue;
+                }
                 b.cursor = nir_before_instr(&ld[i]->instr);
                 nir_def* off = imm[i] ? nir_iadd_imm(&b, base[i], (uint64_t)imm[i])
                                       : base[i];
@@ -5607,11 +5645,6 @@ static bool reassoc_aligned_add(nir_builder* b, nir_alu_instr* mask, void* data)
     uint32_t k;
     if (mask->op != nir_op_iand || mask->def.num_components != 1 || mask->def.bit_size != 32 ||
         !src_const(mask, 1, &k) || k != 0xfffffffcu) return false;
-    nir_def* inner = mask->src[0].src.ssa;
-    if (nir_alu_has_trivial_src(mask, 0) && off_align_in(mask->instr.block, inner, 0) >= 2) {
-        nir_def_replace(&mask->def, inner);
-        return true;
-    }
     nir_alu_instr* sum = src_alu(mask, 0, nir_op_iadd);
     if (!sum || sum->def.num_components != 1 || nir_src_is_const(sum->src[1].src) ||
         nir_src_is_const(sum->src[0].src)) return false;
@@ -5622,7 +5655,7 @@ static bool reassoc_aligned_add(nir_builder* b, nir_alu_instr* mask, void* data)
         ((x + y) & 3) || x + y > 0x7fffff) return false;
     b->cursor = nir_before_instr(&mask->instr);
     nir_def* base = nir_iadd(b, a, d);
-    if (off_align_in(mask->instr.block, base, 0) < 2) base = nir_iand_imm(b, base, k);
+    if (off_align_bits(base, 0) < 2) base = nir_iand_imm(b, base, k);
     nir_def_replace(&mask->def, nir_iadd_imm(b, base, x+y));
     return true;
 }
