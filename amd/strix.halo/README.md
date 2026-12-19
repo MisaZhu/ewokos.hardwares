@@ -195,30 +195,29 @@ directly against non-prof runs.
 
 ## Performance baseline
 
-Llama-3.2-1B-Instruct Q4_K_M, `--raw --prof --tokens 32 --ctx 128`, measured
-on real hardware:
+Llama-3.2-1B-Instruct Q4_K_M, `--raw --tokens 32 --ctx 128`, measured on
+real hardware with the default 64 KiB GART fragments:
 
 | Metric | Value |
 |---|---|
-| decode | 81.5 tok/s (381 ms / 32 tokens) |
-| pure copy bandwidth | 196.4 GB/s |
-| gemv q4k (fused) | 74.4 GB/s, 1888 calls |
-| gemv q6k | 59.0 GB/s |
-| lm_head | 151.2 GB/s |
-| attention | 20.4 µs/call |
+| decode | 127.0 tok/s (244 ms / 32 tokens) |
+| pure copy bandwidth | 195.6 GB/s |
+| GART fragment | 64 KiB (`GART_FRAG=4`, default) |
+| 4 KiB comparison | 77.9 tok/s (`GART_FRAG=0`) |
+| 2 MiB comparison | 122.4 tok/s (`GART_FRAG=9`) |
 
-The 1 GiB GART aperture keeps ~0.74 GiB of weights resident, avoiding
-per-token remapping; fused Q4K merges q/k/v and gate/up into a single launch,
-dropping q4k calls from 3168 to 1888. With fusion disabled (`KUDA_GEMV3=0`)
-the same build reaches ~75.1 tok/s, and the earlier 512 MiB aperture baseline
-was ~70.5 tok/s.
+The 1 GiB GART aperture keeps ~0.74 GiB of weights resident, while 64 KiB
+fragments keep the weight translations inside the L1 TLB. Fused Q4K merges
+q/k/v and gate/up into a single launch, dropping q4k calls from 3168 to 1888.
+The earlier 512 MiB aperture baseline was ~70.5 tok/s.
 
 ## Known limits
 
 - Only one GPU cold initialization per boot; re-running the MES cold boot
   within the same system session fails, so reboot between test configurations.
-- GART uses 4 KiB page mappings with a 1 GiB capacity; beyond that the mapping
-  function evicts unreferenced entries.
+- GART uses 64 KiB fragments by default with a 1 GiB capacity; `GART_FRAG=0`
+  restores 4 KiB mappings, and `GART_FRAG=9` selects 2 MiB fragments. Beyond
+  the capacity the mapping function evicts unreferenced entries.
 - Display/G3D only covers the ported portablegl backend; the general GLSL
   geometry and texture pipelines are not finished.
 - NPU mailbox and context-configuration forensics are done; general inference
