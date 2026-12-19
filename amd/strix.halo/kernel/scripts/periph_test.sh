@@ -5,7 +5,7 @@
 #   NVMe: nvme 设备 + nvmefsd → /mnt/nvme (TCG 下已知首命令完成延迟, KVM 预期通过)
 set -u
 DIR="$(cd "$(dirname "$0")" && pwd)"
-KDIR="$DIR/.."   # machines/x86/kernel
+KDIR="$DIR/.."   # hardwares/amd/strix.halo/kernel
 OVMF_SRC="${OVMF:-/opt/homebrew/share/qemu/edk2-x86_64-code.fd}"
 
 run_uefi() {  # $1=log

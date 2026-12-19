@@ -91,7 +91,7 @@ class ConsoleRunTests(unittest.TestCase):
         self.assert_exchange(command)  # One prompt wait, not an expected-text retry.
 
     def test_real_output_without_newline_before_prompt(self):
-        command = "cat /home/root/aimax-nvme.txt"
+        command = "cat /home/root/nvme-test.txt"
         self.reply = command + "\n" + DATA + ROOT_PROMPT
         self.assertEqual(self.run(command, DATA), DATA)
         self.assert_exchange(command)
@@ -110,14 +110,14 @@ class ConsoleRunTests(unittest.TestCase):
         self.assert_exchange(command)
 
     def test_read_without_output_ignores_stale_pending(self):
-        command = "cat /home/root/aimax-nvme.txt"
+        command = "cat /home/root/nvme-test.txt"
         self.reply = command + "\n" + ROOT_PROMPT
         with self.assertRaisesRegex(RuntimeError, "without expected output"):
             self.run(command, DATA)
         self.assert_exchange(command)
 
     def test_commands_without_expected_reject_errors(self):
-        command = "echo test > /home/root/aimax-nvme.txt"
+        command = "echo test > /home/root/nvme-test.txt"
         for error in ("open failed", "write failed", "not found", "inexecutable",
                       "OPEN FAILED"):
             with self.subTest(error=error):
@@ -145,7 +145,7 @@ class ConsoleRunTests(unittest.TestCase):
                 self.assert_exchange(command)
 
     def test_silent_write_is_legal_and_serial_bytes_are_exact(self):
-        command = "echo 中文 > /home/root/aimax-nvme.txt"
+        command = "echo 中文 > /home/root/nvme-test.txt"
         self.reply = command + "\n" + ROOT_PROMPT
         self.assertEqual(self.run(command), "")
         self.assert_exchange(command)
@@ -171,7 +171,7 @@ class ProductionWaitTests(unittest.TestCase):
         return load_console(namespace, real_wait=True), namespace, console
 
     def test_waits_for_whole_fragmented_root_prompt_after_unterminated_output(self):
-        command = "cat /home/root/aimax-nvme.txt"
+        command = "cat /home/root/nvme-test.txt"
         chunks = [
             (command + "\r\n").encode(), DATA.encode(),
             b"[/dev/tty0:root]", b":/home/root#", b" ",
@@ -184,7 +184,7 @@ class ProductionWaitTests(unittest.TestCase):
         self.assertEqual(namespace["raw"], b"".join(chunks).decode())
 
     def test_stale_prompt_and_expected_do_not_complete_a_new_command(self):
-        command = "cat /home/root/aimax-nvme.txt"
+        command = "cat /home/root/nvme-test.txt"
         chunks = [(command + "\r\n").encode(), ROOT_PROMPT.encode()]
         run, namespace, console = self.make_console(chunks, DATA + ROOT_PROMPT)
         with self.assertRaisesRegex(RuntimeError, "without expected output"):
@@ -199,7 +199,7 @@ class ProductionWaitTests(unittest.TestCase):
                 run, _, console = self.make_console(chunks)
                 # The virtual clock advances instantly; no real timeout or sleep.
                 with self.assertRaisesRegex(TimeoutError, "timed out"):
-                    run("cat /home/root/aimax-nvme.txt", DATA)
+                    run("cat /home/root/nvme-test.txt", DATA)
                 self.assertEqual(console.recv.call_count, 1)
 
 

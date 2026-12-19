@@ -1,5 +1,5 @@
 /*
- * mm/mmu.h — x86 平台 overlay (machines/x86/kernel 位于内核构建 -I 首位,
+ * mm/mmu.h — x86 平台 overlay (hardwares/amd/strix.halo/kernel 位于内核构建 -I 首位,
  * 本文件先于共享 kernel/kernel/include/mm/mmu.h 命中)。
  *
  * 只承载 x86 内核的宏级修正; 共享定义经 #include_next 引入后按需覆盖。

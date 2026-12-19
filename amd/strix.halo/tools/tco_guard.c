@@ -1,9 +1,9 @@
-/* Optional TCO hardware watchdog guard for the aimax395 test initrd.
+/* Optional TCO hardware watchdog guard for the Strix Halo test initrd.
  * Arms the AMD FCH TCO timer via the EFCH PM / TCO MMIO windows and pets it
  * until the session lifetime expires or the OS stops running.  At expiry it
  * resets by itself (SYS_PLATFORM_CTL, then execv /bin/reboot without forking)
  * and if that cannot proceed it stops petting so hardware TCO resets.
- * Usage: aimax-guard [timeout_sec default=240] [pet_sec default=30]
+ * Usage: tco-guard [timeout_sec default=240] [pet_sec default=30]
  *                    [lifetime_sec default=600; 0 disables]
  */
 #include <stdint.h>
@@ -48,7 +48,7 @@ int main(int argc, char** argv) {
     volatile uint8_t* pm = map_page(PM_VA, PM_PHYS);
     volatile uint8_t* tco = map_page(TCO_VA, TCO_PHYS);
     if(pm == NULL || tco == NULL) {
-        printf("aimax-guard: mmio map failed pm=%p tco=%p\n",
+        printf("tco-guard: mmio map failed pm=%p tco=%p\n",
                 (const void*)pm, (const void*)tco);
         return 1;
     }
@@ -72,7 +72,7 @@ int main(int argc, char** argv) {
         ctrl = reg[0];
     }
     if((ctrl & 0x08u) != 0) {
-        printf("aimax-guard: tco disabled dec=%02x e3=%02x ctrl=%08x\n",
+        printf("tco-guard: tco disabled dec=%02x e3=%02x ctrl=%08x\n",
                 (unsigned)dec, (unsigned)e3, (unsigned)ctrl);
         return 1;
     }
@@ -83,7 +83,7 @@ int main(int argc, char** argv) {
     reg[1] = timeout;
     reg[0] = ctrl | 0x01u;
     reg[0] = ctrl | 0x01u | 0x80u;
-    printf("aimax-guard: tco armed dec=%02x e3=%02x base=%p ctrl=%08x "
+    printf("tco-guard: tco armed dec=%02x e3=%02x base=%p ctrl=%08x "
            "timeout=%u pet=%u lifetime=%u\n",
             (unsigned)dec, (unsigned)e3, (const void*)reg,
             (unsigned)reg[0], (unsigned)timeout, (unsigned)pet,
@@ -102,13 +102,13 @@ int main(int argc, char** argv) {
         reg[0] = reg[0] | 0x80u;
     }
 
-    printf("aimax-guard: lifetime %u s reached, resetting\n",
+    printf("tco-guard: lifetime %u s reached, resetting\n",
             (unsigned)elapsed);
     ewokos_addr_t ret = syscall3(SYS_PLATFORM_CTL, PLATFORM_RESET_OP, 0, 0);
-    printf("aimax-guard: direct reset returned %lld, exec /bin/reboot\n",
+    printf("tco-guard: direct reset returned %lld, exec /bin/reboot\n",
             (long long)ret);
     char* rargv[2] = { "/bin/reboot", NULL };
     execv("/bin/reboot", rargv);
-    printf("aimax-guard: exec /bin/reboot failed, leaving tco to expire\n");
+    printf("tco-guard: exec /bin/reboot failed, leaving tco to expire\n");
     return 1;
 }

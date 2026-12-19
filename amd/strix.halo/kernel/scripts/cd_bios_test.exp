@@ -3,7 +3,8 @@
 # stage-1 -> INT13h CD 扩展读 -> KERNEL.IMG (0x100000) + ROOTFS.IMG
 # (0x18000000 内存盘) -> bootinfo v3 -> 完整启动到登录 (无 hd-emulation)
 set timeout 200
-cd /Users/tony/work/ewokos/machines/x86/kernel
+set here [file dirname [file normalize [info script]]]
+cd [file normalize "$here/.."]
 if {![file exists ewokos.iso]} {
     puts "FAIL: ewokos.iso 不存在, 先 make iso"
     exit 1

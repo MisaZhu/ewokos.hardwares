@@ -32,7 +32,7 @@ $(TARGET_DIR)/include/%.h: $(PGLC_FE_DIR)/include/%.h
 	@mkdir -p $(dir $@)
 	cp $< $@
 
-$(OBJDIR)/gfx1151_pglc.o: gfx1151_pglc.c ocean_gfx1151.h $(HDRS)
+$(OBJDIR)/gfx1151_pglc.o: gfx1151_pglc.c ocean_gfx1151.h gfx1151_kernels.h vk_gfx1151_kernels.h $(HDRS)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c $< -o $@
 

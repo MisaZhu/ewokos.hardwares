@@ -7,7 +7,8 @@ set timeout 90
 set quiet [lindex $argv 0]
 if {$quiet eq ""} { set quiet 20 }
 
-cd /Users/tony/work/ewokos/machines/x86/kernel
+set here [file dirname [file normalize [info script]]]
+cd [file normalize "$here/.."]
 file delete /tmp/xhci_mon.sock /tmp/xhci_qmp.sock
 spawn qemu-system-x86_64 -accel tcg -M pc -m 512 -display none \
     -no-reboot -no-shutdown -serial stdio \

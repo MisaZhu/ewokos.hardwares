@@ -10,7 +10,8 @@
 # 用法: expect scripts/iso_matrix.exp bios|uefi
 # 前置: make iso 产物 ewokos.iso 就绪; 结果写 /tmp/iso_matrix/<tag>.log
 set timeout 300
-cd /Users/tony/work/ewokos/machines/x86/kernel
+set here [file dirname [file normalize [info script]]]
+cd [file normalize "$here/.."]
 
 if {![file exists ewokos.iso]} {
     puts "FAIL: ewokos.iso 不存在, 先 make iso"

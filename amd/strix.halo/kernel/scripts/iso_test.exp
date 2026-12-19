@@ -6,7 +6,8 @@
 #                内核日志后 sd init 失败停机 (设计内行为, 见 README)
 # 前置: make iso 产物 ewokos.iso 就绪; OVMF 用 boot/uefi/OVMF.fd
 set timeout 240
-cd /Users/tony/work/ewokos/machines/x86/kernel
+set here [file dirname [file normalize [info script]]]
+cd [file normalize "$here/.."]
 
 if {![file exists ewokos.iso]} {
     puts "FAIL: ewokos.iso 不存在, 先 make iso"

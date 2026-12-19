@@ -1,6 +1,6 @@
 /* AMD amdgpu foundation for the Strix Halo Radeon 8060S (1002:1586).
  *
- * Register window, measured on the real machine (aimax, 2026-12-15):
+ * Register window, measured on Strix Halo hardware:
  *   journalctl -k: amdgpu 0000:c6:00.0: register mmio base: 0xA0200000
  *                  amdgpu 0000:c6:00.0: register mmio size: 1048576
  *   /sys/bus/pci/devices/0000:c6:00.0/resource:

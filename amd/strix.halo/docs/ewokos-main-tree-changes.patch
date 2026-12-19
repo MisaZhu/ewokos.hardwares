@@ -97,7 +97,7 @@ index 030fdf2da..a91c40e89 100644
      printf("[ok]\n");
  
 +#ifdef __x86_64__
-+    /* 控制台移交 (x86 BSP, 见 machines/x86/kernel/bsp/uart.c): 用户态
++    /* 控制台移交 (x86 BSP, 见 hardwares/amd/strix.halo/kernel/bsp/uart.c): 用户态
 +     * 启动后内核 VGA 镜像停写, 屏幕保留最后一屏内核日志 —— 引导阶段
 +     * 的挂死点在无串口平台上依然全程可见 */
 +    console_handoff();

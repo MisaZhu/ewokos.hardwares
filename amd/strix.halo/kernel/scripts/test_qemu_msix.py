@@ -536,7 +536,7 @@ def main():
                     raise RuntimeError("guest boot log does not establish the virtual NVMe root path")
                 run("echo AIMAX_MSIX_BOOT_7e8ae434", "AIMAX_MSIX_BOOT_7e8ae434")
                 result = exercise_driver(server)
-                filename = "/mnt/nvme/home/root/aimax-msix.txt" if "sd: ramdisk " in boot else "/home/root/aimax-msix.txt"
+                filename = "/mnt/nvme/home/root/msix-test.txt" if "sd: ramdisk " in boot else "/home/root/msix-test.txt"
                 run("echo AIMAX_MSIX_RETURNED_7e8ae434", "AIMAX_MSIX_RETURNED_7e8ae434")
                 run(f"echo AIMAX_MSIX_NVME_DATA_7e8ae434 > {filename}")
                 body = run(f"cat {filename}", "AIMAX_MSIX_NVME_DATA_7e8ae434")

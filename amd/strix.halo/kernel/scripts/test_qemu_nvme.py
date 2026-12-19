@@ -202,13 +202,13 @@ with (out / "qemu.log").open("wb") as log:
             capture_input("/dev/keyb0", 1, "sendkey z 800", r"(?:^|\n)z")
             run("echo AIMAX_USB_TEST_COMPLETE_7e8ae434", "AIMAX_USB_TEST_COMPLETE_7e8ae434")
             print(f"PASS: actual xHCI keyboard/mouse input and keyboard hotplug in the {args.smp}-core guest", flush=True)
-        filename = "/mnt/nvme/home/root/aimax-nvme.txt" if "sd: ramdisk " in boot else "/home/root/aimax-nvme.txt"
+        filename = "/mnt/nvme/home/root/nvme-test.txt" if "sd: ramdisk " in boot else "/home/root/nvme-test.txt"
         if args.acpi_tables:
             if args.ovmf:
                 ivrs = run("/drivers/strix.halo/acpiinfo IVRS", "acpiinfo: IVHD type=0x10")
                 if "acpiinfo: IVHD type=0x11" not in ivrs or re.search(r"malformed|unsupported|exceeded|invalid", ivrs):
                     raise RuntimeError("IVRS diagnostic did not fully parse the virtual IOMMU definitions")
-                rawname = filename.replace("aimax-nvme.txt", "aimax-ivrs.bin")
+                rawname = filename.replace("nvme-test.txt", "ivrs-test.bin")
                 run(f"/drivers/strix.halo/acpiinfo IVRS {rawname}", "raw table saved to new file")
                 run(f"/drivers/strix.halo/acpiinfo IVRS {rawname}", "existing files are never overwritten")
                 print("PASS: generated IVRS query/fetch/typed decode and exclusive raw export; no IOMMU programming", flush=True)
@@ -218,7 +218,7 @@ with (out / "qemu.log").open("wb") as log:
             vfct = run("/drivers/strix.halo/acpiinfo VFCT", "ATOM structure/signature valid")
             if re.search(r"malformed|unsupported|exceeded|invalid", vfct):
                 raise RuntimeError("Synthetic VFCT diagnostic reported an error")
-            rawname = filename.replace("aimax-nvme.txt", "aimax-vfct.bin")
+            rawname = filename.replace("nvme-test.txt", "vfct-test.bin")
             run(f"/drivers/strix.halo/acpiinfo VFCT {rawname}", "raw table saved to new file")
             print("PASS: synthetic VFCT/ATOM acquisition and export only; no real GPU/board VBIOS claim", flush=True)
         elif args.acpi_tables:
@@ -236,7 +236,7 @@ with (out / "qemu.log").open("wb") as log:
                 raise RuntimeError("IOMMU live diagnostic reported a partial failure")
             if "DeviceTable=0x0000000000000000" in live:
                 run(cmd + " 0", "DeviceTable=0; DTE is not readable")
-            record = filename.replace("aimax-nvme.txt", "aimax-iommu.txt")
+            record = filename.replace("nvme-test.txt", "iommu-test.txt")
             run(f"/drivers/strix.halo/iommuinfo > {record}")
             run(f"chmod 600 {record}")
             run(f"cat {record}", "early immutable snapshot")
@@ -250,7 +250,7 @@ with (out / "qemu.log").open("wb") as log:
                 raise RuntimeError("RAM log missing runtime xHCI messages")
             if re.search(r"^kmsg: (?:allocation failed|kernel log unavailable|write failed)", messages, re.M):
                 raise RuntimeError("kmsg reported a failure after partial log output")
-            logname = filename.replace("aimax-nvme.txt", "aimax-kmsg.txt")
+            logname = filename.replace("nvme-test.txt", "kmsg-test.txt")
             run(f"/drivers/strix.halo/kmsg > {logname}")
             run(f"chmod 600 {logname}")
             run(f"cat {logname}", "=== ewokos booting ===")

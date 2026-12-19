@@ -54,10 +54,14 @@ static const uint32_t _add3_code[] = {
 #define PSP_MBOX_MASK     0x8000ffffU
 
 #define GCVM_GART_OFF     0x400000ULL
-#define GCVM_DUMMY_OFF    0x500000ULL
-#define GCVM_GART_SIZE    0x00100000U
+/* The dummy PTE target must not sit inside the enlarged GART table or the
+ * dynamic shader window (0x700000..0x900000). */
+#define GCVM_DUMMY_OFF    0x900000ULL
+/* 2 MiB of 8-byte PTEs = 1 GiB of GART VA.  The 512 MiB default forced the
+ * 0.74 GiB model to remap weights every token. */
+#define GCVM_GART_SIZE    0x00200000U
 #define GCVM_GART_START   0x7fff00000000ULL
-#define GCVM_GART_END     0x7fff1fffffffULL
+#define GCVM_GART_END     0x7fff3fffffffULL
 #define GCVM_PTE_FLAGS    (1ULL | (1ULL << 2) | (1ULL << 4) | (1ULL << 5) | \
                            (1ULL << 6) | (3ULL << 48))
 #define GCVM_PTE_SYS_FLAGS (GCVM_PTE_FLAGS | (1ULL << 1))
@@ -99,8 +103,8 @@ static const uint32_t _add3_code[] = {
 #define COMP_COPY_OFF     0x6a0800ULL
 #define COMP_KARG_OFF     0x6a1000ULL
 #define DYN_SHADER_OFF    0x700000ULL
-#define DYN_SHADER_SLOT   0x20000ULL
-#define DYN_SHADER_SLOTS  16u
+#define DYN_SHADER_SLOT   0x40000ULL
+#define DYN_SHADER_SLOTS  8u
 #define CP_RING_SIZE      0x4000U
 #define MES_RING_SIZE     0x8000U
 #define MES_EOP_SIZE      2048U
@@ -150,10 +154,22 @@ static const uint32_t *_dyn_src;
 static uint32_t _dyn_words, _dyn_slot, _dyn_next_slot;
 static uint32_t _dyn_rsrc1, _dyn_rsrc2, _dyn_rsrc3;
 static uint64_t _dyn_shader_mc;
+/* Persistent per-kernel code cache: alternating kernels in one token made
+ * the old single-entry cache copy every dispatch's machine code into VRAM.
+ * The whole gfx1151 image is ~200 KiB, so one immutable slot per kernel
+ * fits in the 2 MiB dynamic-shader window. */
+#define DYN_CODE_MAX 80u
+#define DYN_CODE_WORDS (DYN_SHADER_SLOT * DYN_SHADER_SLOTS / 4u)
+struct dyn_code_entry { const uint32_t *src; uint32_t words; uint64_t mc; };
+static struct dyn_code_entry _dyn_code[DYN_CODE_MAX];
+static uint32_t _dyn_code_n;
+static uint32_t _dyn_code_used; /* bytes */
 static volatile int _init_lock;
 static volatile int _gpu_lock;
 
-#define GART_CACHE_MAX 64u
+/* The LLM image has ~150 distinct tensors.  A 64-entry cache thrashed the
+ * PTE cache on every layer, so size it for the whole model plus scratch. */
+#define GART_CACHE_MAX 512u
 #define GART_FIRST_PAGE 0x100u
 struct gart_entry {
     uint64_t phy;
@@ -973,7 +989,7 @@ static uint32_t emit_cache_flush(volatile uint32_t *ring, uint32_t pos) {
 }
 static uint32_t emit_compute_state_l(volatile uint32_t *ring, uint32_t pos,
         uint64_t shader_mc, uint32_t rsrc1, uint32_t rsrc2, uint32_t rsrc3,
-        uint32_t lx, uint32_t ly, uint32_t lz) {
+        uint64_t karg_mc, uint32_t lx, uint32_t ly, uint32_t lz) {
     uint64_t src = shader_mc >> 8;
     uint32_t pgm[2] = { (uint32_t)src, (uint32_t)(src >> 32) };
     pos = emit_sh_regs(ring, pos, 0x1bacu, pgm, 2);
@@ -989,12 +1005,13 @@ static uint32_t emit_compute_state_l(volatile uint32_t *ring, uint32_t pos,
     uint32_t se[5] = { 0xffffffffu, 0xffffffffu, 0, 0xffffffffu,
                        0xffffffffu };
     pos = emit_sh_regs(ring, pos, 0x1bb6u, se, 5);
-    uint32_t ud[2] = { (uint32_t)_karg_mc, (uint32_t)(_karg_mc >> 32) };
+    uint32_t ud[2] = { (uint32_t)karg_mc, (uint32_t)(karg_mc >> 32) };
     return emit_sh_regs(ring, pos, 0x1be0u, ud, 2);
 }
 static uint32_t emit_compute_state(volatile uint32_t *ring, uint32_t pos,
         uint64_t shader_mc, uint32_t rsrc1, uint32_t rsrc2, uint32_t rsrc3) {
-    return emit_compute_state_l(ring, pos, shader_mc, rsrc1, rsrc2, rsrc3, 64, 1, 1);
+    return emit_compute_state_l(ring, pos, shader_mc, rsrc1, rsrc2, rsrc3,
+            _karg_mc, 64, 1, 1);
 }
 static uint32_t emit_fill_state(volatile uint32_t *ring, uint32_t pos) {
     return emit_compute_state(ring, pos, _shader_mc,
@@ -1807,13 +1824,20 @@ static void gpu_submit_unlock(void) {
 static int wait_fence(volatile uint32_t *fence, uint32_t fv, int timeout_ms) {
     /* first spin in short precise bursts (usleep<=200 busy-spins on x86),
        then fall back to tick-parked sleeps for long GPU stalls */
-    int spin = timeout_ms * 20;
-    if(spin > 200)
-        spin = 200;
-    for(int i = 0; i < spin; i++) {
+    /* most dispatches complete well below 1 ms; a 50 us poll interval put
+     * a fixed quarter-decile delay on every launch.  Spin on pause first,
+     * then use 10 us sleeps so short kernels are not rounded to 50 us. */
+    for(uint32_t i = 0; i < 200000u; i++) {
         if(*fence == fv)
             return 0;
-        usleep(50);
+#if defined(__x86_64__)
+        __asm__ __volatile__("pause");
+#endif
+    }
+    for(int i = 0; i < timeout_ms * 100; i++) {
+        if(*fence == fv)
+            return 0;
+        usleep(10);
     }
     for(int i = 0; i < timeout_ms; i++) {
         if(*fence == fv)
@@ -1821,6 +1845,24 @@ static int wait_fence(volatile uint32_t *fence, uint32_t fv, int timeout_ms) {
         usleep(1000);
     }
     return *fence == fv ? 0 : -3;
+}
+
+/* Monotonic fence wait: later releases may overwrite the same word before a
+ * caller reaps an older token, so equality is not enough. */
+static int wait_fence_ge(volatile uint32_t *fence, uint32_t fv, int timeout_ms) {
+    for(uint32_t i = 0; i < 200000u; i++) {
+        if((int32_t)(*fence - fv) >= 0)
+            return 0;
+#if defined(__x86_64__)
+        __asm__ __volatile__("pause");
+#endif
+    }
+    for(int i = 0; i < timeout_ms * 100; i++) {
+        if((int32_t)(*fence - fv) >= 0)
+            return 0;
+        usleep(10);
+    }
+    return (int32_t)(*fence - fv) >= 0 ? 0 : -3;
 }
 
 static int32_t fill_phys_impl(uint64_t phys, uint32_t bytes,
@@ -2094,34 +2136,47 @@ static int32_t launch_impl(const uint32_t* code, uint32_t code_words,
         return -1;
     if(karg_bytes > 512u || (karg_bytes != 0 && karg == NULL))
         return -1;
-    if(_dyn_src != code || _dyn_words != code_words ||
-            _dyn_rsrc1 != rsrc1 || _dyn_rsrc2 != rsrc2 ||
-            _dyn_rsrc3 != rsrc3) {
-        uint32_t slot = _dyn_next_slot++ % DYN_SHADER_SLOTS;
-        uint64_t off = DYN_SHADER_OFF + (uint64_t)slot * DYN_SHADER_SLOT;
+    uint64_t shader_mc = 0;
+    for(uint32_t i = 0; i < _dyn_code_n; i++) {
+        if(_dyn_code[i].src == code && _dyn_code[i].words == code_words) {
+            shader_mc = _dyn_code[i].mc;
+            break;
+        }
+    }
+    if(shader_mc == 0) {
+        uint32_t bytes = code_words * 4u;
+        uint32_t off = (_dyn_code_used + 255u) & ~255u;
+        if(_dyn_code_n >= DYN_CODE_MAX ||
+                (uint64_t)off + bytes > (uint64_t)DYN_CODE_WORDS * 4u)
+            return -1;
         volatile uint32_t *dst =
-                (volatile uint32_t *)(_vram + off);
+                (volatile uint32_t *)(_vram + DYN_SHADER_OFF + off);
         for(uint32_t i = 0; i < code_words; i++)
             dst[i] = code[i];
         __sync_synchronize();
-        _dyn_src = code;
-        _dyn_words = code_words;
-        _dyn_slot = slot;
-        _dyn_rsrc1 = rsrc1;
-        _dyn_rsrc2 = rsrc2;
-        _dyn_rsrc3 = rsrc3;
-        _dyn_shader_mc = comp_mc(off);
+        _dyn_code[_dyn_code_n].src = code;
+        _dyn_code[_dyn_code_n].words = code_words;
+        _dyn_code[_dyn_code_n].mc = comp_mc(DYN_SHADER_OFF + off);
+        _dyn_code_n++;
+        _dyn_code_used = off + bytes;
+        shader_mc = _dyn_code[_dyn_code_n - 1].mc;
     }
-    volatile uint8_t *kb = _vram + COMP_KARG_OFF;
-    for(uint32_t i = 0; i < 512u; i++)
-        kb[i] = 0;
-    for(uint32_t i = 0; i < karg_bytes; i++)
-        kb[i] = ((const uint8_t*)karg)[i];
+    volatile uint32_t *kb = (volatile uint32_t *)(_vram + COMP_KARG_OFF);
+    uint32_t kwords = (karg_bytes + 3u) / 4u;
+    const uint8_t *ks = (const uint8_t *)karg;
+    for(uint32_t i = 0; i < kwords; i++) {
+        uint32_t v = 0;
+        uint32_t n = karg_bytes - i * 4u;
+        if(n > 4u) n = 4u;
+        for(uint32_t j = 0; j < n; j++)
+            v |= (uint32_t)ks[i * 4u + j] << (8u * j);
+        kb[i] = v;
+    }
     volatile uint32_t *ring = _comp_ring;
     volatile uint32_t *fence =
             (volatile uint32_t *)(_wb_va + MES_WB_FENCE);
-    *fence = 0;
-    __sync_synchronize();
+    /* The fence is monotonic: keep the last released value instead of
+     * clearing it, so a later wait can never observe a stale zero. */
     const uint32_t ring_words = CP_RING_SIZE / 4u;
     uint32_t abs_start = _ring_wptr;
     uint32_t off = abs_start & (ring_words - 1u);
@@ -2139,8 +2194,8 @@ static int32_t launch_impl(const uint32_t* code, uint32_t code_words,
     }
     uint32_t pos = off;
     pos = emit_cache_flush(ring, pos);
-    pos = emit_compute_state_l(ring, pos, _dyn_shader_mc,
-            rsrc1, rsrc2, rsrc3, local_x, local_y, local_z);
+    pos = emit_compute_state_l(ring, pos, shader_mc,
+            rsrc1, rsrc2, rsrc3, _karg_mc, local_x, local_y, local_z);
     pos = emit_dispatch_xyz(ring, pos, groups_x, groups_y, groups_z);
     uint32_t fv = ++_fence_seq;
     if(fv == 0)
@@ -2150,8 +2205,10 @@ static int32_t launch_impl(const uint32_t* code, uint32_t code_words,
     __sync_synchronize();
     _ring_wptr = abs_start + (pos - off);
     cp_wptr_write(1, 0, _ring_wptr);
-    return wait_fence(fence, fv, 5000);
+    return wait_fence_ge(fence, fv, 5000);
 }
+
+
 
 int32_t bsp_amdgpu_gpu_launch_lsize(const uint32_t* code, uint32_t code_words,
         uint32_t rsrc1, uint32_t rsrc2, uint32_t rsrc3,

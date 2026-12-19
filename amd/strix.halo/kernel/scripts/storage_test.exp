@@ -3,7 +3,8 @@
 set timeout 90
 set log scripts/../build_storage_interaction.log
 
-cd /Users/tony/work/ewokos/machines/x86/kernel
+set here [file dirname [file normalize [info script]]]
+cd [file normalize "$here/.."]
 spawn qemu-system-x86_64 -M pc -m 512 -display none -no-reboot -no-shutdown \
     -serial mon:stdio -drive if=pflash,format=raw,file=boot/uefi/OVMF.fd,readonly=on \
     -boot c -drive file=kernel.hdd,format=raw,if=ide,index=0,media=disk \

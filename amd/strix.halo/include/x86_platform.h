@@ -1,7 +1,7 @@
 /*
  * x86_platform.h — x86 平台 sys_info.platform_data 布局定义。
  *
- * 内核侧 (machines/x86/kernel/bsp) 与用户态驱动 (bsp_fb/bsp_sd/vgacond)
+ * 内核侧 (hardwares/amd/strix.halo/kernel/bsp) 与用户态驱动 (bsp_fb/bsp_sd/vgacond)
  * 共用本头文件解析 sys_info_t.platform_data 字节区; 内核侧另提供
  * 全局实例 x86_platform_data (定义于 bsp/hw_info_arch.c)。
  */
@@ -69,7 +69,7 @@ typedef struct {
 /* 用户态: 从 SYS_GET_SYS_INFO 拷贝出的 sys_info_t 解析平台数据 */
 #define x86_platform_data_of(si) ((const x86_platform_data_t *)(si).platform_data)
 
-/* 内核侧全局实例 (定义于 machines/x86/kernel/bsp/hw_info_arch.c);
+/* 内核侧全局实例 (定义于 hardwares/amd/strix.halo/kernel/bsp/hw_info_arch.c);
  * 用户态不引用 (经上方宏解析自己的 sysinfo 拷贝) */
 extern x86_platform_data_t x86_platform_data;
 

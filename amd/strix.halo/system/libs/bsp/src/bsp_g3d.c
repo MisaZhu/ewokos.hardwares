@@ -23,7 +23,7 @@
 /* xform_texcol writes 12 floats per vertex (pos xy, z, w, uv, rgba4, pad2);
  * other geometry variants use 8 floats.  Size the scratch for the widest
  * layout so a full-size batch can never overflow the shared vout buffer. */
-#define SCRATCH_VOUT_BYTES (GFX1151_MAX_VERTS * 48u)
+#define SCRATCH_VOUT_BYTES (GFX1151_MAX_VERTS * 64u)
 #define SCRATCH_UNIF_BYTES 4096u
 
 typedef struct __attribute__((packed)) {
@@ -71,6 +71,8 @@ typedef struct {
 	uint32_t split_dwords;
 	uint32_t main_unif_span;
 	uint32_t xform_unif_span;
+	uint32_t vout_stride;
+	uint32_t attr_stride;
 } g3d_prog_t;
 
 static g3d_prog_t _progs[BSP_G3D_MAX_PROGS];
@@ -207,11 +209,14 @@ static int32_t draw_fullscreen(const g3d_prog_t* p,
 				K.tex_flags[i] = ctex->ctex_arrstride64[i] * 16u;
 		}
 	}
-	uint32_t gx = ((uint32_t)w + 63u) / 64u;
+	uint32_t lx = p->main_local[0] ? p->main_local[0] : 64u;
+	uint32_t ly = p->main_local[1] ? p->main_local[1] : 1u;
+	uint32_t gx = ((uint32_t)w + lx - 1u) / lx;
+	uint32_t gy = ((uint32_t)h + ly - 1u) / ly;
 	int32_t rc = bsp_amdgpu_gpu_launch_lsize(p->main_code, p->main_words,
 			p->main_rsrc[0], p->main_rsrc[1], p->main_rsrc[2],
-			p->main_local[0], p->main_local[1], p->main_local[2],
-			gx, (uint32_t)h, 1u, &K, sizeof(K));
+			lx, ly, p->main_local[2] ? p->main_local[2] : 1u,
+			gx, gy, 1u, &K, sizeof(K));
 	ret = rc_to_g2d(rc);
 out:
 	for(uint32_t i = 0; i < 4u; i++)
@@ -236,7 +241,7 @@ static int32_t draw_geom(const g3d_prog_t* p,
 	if(p->xform_code == NULL || p->xform_words == 0)
 		return G2D_ERR_NOT_SUPPORTED;
 	uint32_t kind = p->geom_kind;
-	if(kind < 1u || kind > 4u)
+	if(kind < 1u || kind > 5u)
 		return G2D_ERR_NOT_SUPPORTED;
 	if(ensure_scratch() != 0)
 		return G2D_ERR_FAILED;
@@ -247,10 +252,15 @@ static int32_t draw_geom(const g3d_prog_t* p,
 	case 2: pos_bytes = (uint64_t)nverts * 24u; break;
 	case 3: pos_bytes = (uint64_t)nverts * 16u; col_bytes = (uint64_t)nverts * 12u; break;
 	case 4: pos_bytes = (uint64_t)nverts * 40u; break;
+	case 5: pos_bytes = (uint64_t)nverts * (p->attr_stride ? p->attr_stride : 1u) * 4u; break;
 	}
 	if(fb_bytes == 0 || fb_bytes > 0xffffffffULL || pos_bytes > 0xffffffffULL)
 		return G2D_ERR_FAILED;
 	uint64_t fb_gva = 0, pos_gva = 0, col_gva = 0, z_gva = 0, tex0_gva = 0;
+	uint64_t tex_gva[4] = {0, 0, 0, 0};
+	uint32_t tex_w[4] = {0, 0, 0, 0}, tex_h[4] = {0, 0, 0, 0};
+	uint32_t tex_st[4] = {0, 0, 0, 0}, tex_filt[4] = {0, 0, 0, 0};
+	uint32_t tex_flag[4] = {0, 0, 0, 0};
 	int32_t ret = G2D_ERR_FAILED;
 	if(first_frame) {
 		uint32_t c = clear_rgba;
@@ -289,6 +299,28 @@ static int32_t draw_geom(const g3d_prog_t* p,
 			tex0_gva = bsp_amdgpu_gpu_map_phys((uint64_t)ctex->ctex_phy[0], sz);
 			if(tex0_gva == 0) goto out;
 		}
+	} else if(kind == 5u && ctex) {
+		for(uint32_t i = 0; i < 4u; i++) {
+			if(ctex->ctex_phy[i] == 0)
+				continue;
+			uint32_t tw = ctex->ctex_w[i], th = ctex->ctex_h[i];
+			if(tw == 0u || th == 0u)
+				continue;
+			uint32_t ts = ctex->ctex_stride[i] ? ctex->ctex_stride[i] : tw * 4u;
+			uint64_t sz = (uint64_t)ts * (uint64_t)th;
+			if(ctex->ctex_depth[i] > 1u && ctex->ctex_arrstride64[i])
+				sz = (uint64_t)ctex->ctex_arrstride64[i] * 64ULL * ctex->ctex_depth[i];
+			if(sz == 0 || sz > 0xffffffffULL) goto out;
+			tex_gva[i] = bsp_amdgpu_gpu_map_phys((uint64_t)ctex->ctex_phy[i], (uint32_t)sz);
+			if(tex_gva[i] == 0) goto out;
+			tex_w[i] = tw; tex_h[i] = th; tex_st[i] = ts;
+			uint32_t lin = (ctex->ctex_ub_pad[i] >> 4) & 0xfu;
+			if(ctex->ctex_sampler[i] & 1u)
+				lin = 1u;
+			tex_filt[i] = lin ? 1u : 0u;
+			if(ctex->ctex_depth[i] > 1u && ctex->ctex_arrstride64[i])
+				tex_flag[i] = ctex->ctex_arrstride64[i] * 16u;
+		}
 	}
 	memset(_unif_cpu, 0, GFX1151_MAX_UNIF_DWORDS * 4u);
 	if(unif && num_uniforms > 0u) {
@@ -302,20 +334,29 @@ static int32_t draw_geom(const g3d_prog_t* p,
 		split = GFX1151_MAX_UNIF_DWORDS;
 	pgl_karg_t K;
 	memset(&K, 0, sizeof(K));
-	K.bufs[0] = _vout_gva;
-	if(kind == 1u || kind == 3u) {
+	if(kind == 5u) {
+		K.bufs[0] = _vout_gva;
 		K.bufs[1] = pos_gva;
-		K.bufs[2] = col_gva;
-		if(kind == 3u)
-			K.bufs[3] = tex0_gva;
 	} else {
-		K.bufs[1] = pos_gva;
+		K.bufs[0] = _vout_gva;
+		if(kind == 1u || kind == 3u) {
+			K.bufs[1] = pos_gva;
+			K.bufs[2] = col_gva;
+			if(kind == 3u)
+				K.bufs[3] = tex0_gva;
+		} else {
+			K.bufs[1] = pos_gva;
+		}
 	}
 	K.unif = _unif_gva;
-	uint32_t gx = (nverts + 63u) / 64u;
+	uint32_t xl = p->xform_local[0] ? p->xform_local[0] : 8u;
+	uint32_t xly = p->xform_local[1] ? p->xform_local[1] : 8u;
+	uint32_t xthreads = xl * xly * (p->xform_local[2] ? p->xform_local[2] : 1u);
+	if(xthreads == 0u) xthreads = 64u;
+	uint32_t gx = (nverts + xthreads - 1u) / xthreads;
 	int32_t rc = bsp_amdgpu_gpu_launch_lsize(p->xform_code, p->xform_words,
 			p->xform_rsrc[0], p->xform_rsrc[1], p->xform_rsrc[2],
-			p->xform_local[0], p->xform_local[1], p->xform_local[2],
+			xl, xly, p->xform_local[2] ? p->xform_local[2] : 1u,
 			gx, 1u, 1u, &K, sizeof(K));
 	if(rc != 0) {
 		ret = rc_to_g2d(rc);
@@ -325,17 +366,31 @@ static int32_t draw_geom(const g3d_prog_t* p,
 	K.bufs[0] = fb_gva;
 	K.bufs[1] = _vout_gva;
 	K.bufs[2] = z_gva;
-	if(kind == 2u || kind == 4u)
+	if(kind == 5u) {
+		for(uint32_t i = 0; i < 4u; i++) {
+			K.bufs[3u + i] = tex_gva[i];
+			K.tex_w[i] = tex_w[i];
+			K.tex_h[i] = tex_h[i];
+			K.tex_stride[i] = tex_st[i];
+			K.tex_filter[i] = tex_filt[i];
+			K.tex_flags[i] = tex_flag[i];
+		}
+	} else if(kind == 2u || kind == 4u) {
 		K.bufs[3] = tex0_gva;
+	}
 	K.unif = _unif_gva + (uint64_t)split * 4ULL;
 	uint32_t ntris = nverts / 3u;
 	uint32_t rgx = (p->geom_tpw == 256u) ? ((ntris + 255u) / 256u) : ntris;
 	rc = bsp_amdgpu_gpu_launch_lsize(p->main_code, p->main_words,
 			p->main_rsrc[0], p->main_rsrc[1], p->main_rsrc[2],
-			p->main_local[0], p->main_local[1], p->main_local[2],
+			p->main_local[0] ? p->main_local[0] : 8u,
+			p->main_local[1] ? p->main_local[1] : 8u,
+			p->main_local[2] ? p->main_local[2] : 1u,
 			rgx, 1u, 1u, &K, sizeof(K));
 	ret = rc_to_g2d(rc);
 out:
+	for(uint32_t i = 0; i < 4u; i++)
+		if(tex_gva[i]) bsp_amdgpu_gpu_unmap_phys(tex_gva[i]);
 	if(tex0_gva) bsp_amdgpu_gpu_unmap_phys(tex0_gva);
 	if(z_gva) bsp_amdgpu_gpu_unmap_phys(z_gva);
 	if(col_gva) bsp_amdgpu_gpu_unmap_phys(col_gva);
@@ -402,6 +457,10 @@ int32_t bsp_g3d_program(const void* blob, uint32_t size) {
 		return G2D_ERR_NOT_SUPPORTED;
 	if(hdr->cs_is_geom != 0 && xform_bytes == 0)
 		return G2D_ERR_NOT_SUPPORTED;
+	if(hdr->cs_is_geom == 5u &&
+			(hdr->cs2_vout_stride < 8u || hdr->cs2_vout_stride > 64u ||
+			 hdr->vk_attr_stride == 0u || hdr->vk_attr_stride > 64u))
+		return G2D_ERR_NOT_SUPPORTED;
 	pthread_mutex_lock(&_g3d_lock);
 	int slot = -1;
 	for(int i = 0; i < BSP_G3D_MAX_PROGS; i++) {
@@ -451,6 +510,8 @@ int32_t bsp_g3d_program(const void* blob, uint32_t size) {
 	p->split_dwords = hdr->cs2_uniform_blob_dwords ? hdr->cs2_uniform_blob_dwords : tr->xform_unif_span;
 	p->main_unif_span = tr->main_unif_span;
 	p->xform_unif_span = tr->xform_unif_span;
+	p->vout_stride = hdr->cs2_vout_stride;
+	p->attr_stride = hdr->vk_attr_stride;
 	p->used = 1;
 	pthread_mutex_unlock(&_g3d_lock);
 	return slot;

@@ -1,5 +1,5 @@
 /* bootinfo.h — UEFI stub 与内核之间的交接协议
- * 与 machines/x86/kernel/bsp/x86_bootinfo.h 布局保持一致。
+ * 与 hardwares/amd/strix.halo/kernel/bsp/x86_bootinfo.h 布局保持一致。
  * 跳转约定: rdi = bootinfo 物理地址 (SysV 第1参)。
  */
 #ifndef BOOTINFO_H

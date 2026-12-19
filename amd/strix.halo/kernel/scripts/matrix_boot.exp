@@ -7,7 +7,8 @@ if {[info exists ::env(TIMEOUT)]} { set timeout $::env(TIMEOUT) }
 set name [lindex $argv 0]
 if {$name eq ""} { set name "test" }
 
-cd /Users/tony/work/ewokos/machines/x86/kernel
+set here [file dirname [file normalize [info script]]]
+cd [file normalize "$here/.."]
 spawn qemu-system-x86_64 {*}$::env(QEMU_ARGS)
 log_file -noappend /tmp/matrix_$name.log
 

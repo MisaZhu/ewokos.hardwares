@@ -1,5 +1,5 @@
 /* x86_bootinfo.h — 内核侧 bootinfo 交接协议 (UEFI stub → 内核)
- * 与 machines/x86/kernel/boot/uefi/bootinfo.h 布局保持一致 (wire format);
+ * 与 hardwares/amd/strix.halo/kernel/boot/uefi/bootinfo.h 布局保持一致 (wire format);
  * 内核侧经 hw_info_arch.c 的 x86_parse_bootinfo() 消费。
  */
 #ifndef X86_BOOTINFO_H

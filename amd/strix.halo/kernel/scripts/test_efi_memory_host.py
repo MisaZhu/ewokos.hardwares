@@ -6,11 +6,14 @@ import subprocess
 import tempfile
 
 board = Path(__file__).resolve().parents[2]
-linux_header = Path("/Users/tony/work/linux-7.3.9/include/linux/efi.h").read_text()
-for name, value in (("EFI_BOOT_SERVICES_CODE", 3), ("EFI_RUNTIME_SERVICES_CODE", 5),
-                    ("EFI_ACPI_RECLAIM_MEMORY", 9), ("EFI_PERSISTENT_MEMORY", 14)):
-    match = re.search(r"^#define\s+" + name + r"\s+(\d+)\b", linux_header, re.M)
-    assert match and int(match.group(1)) == value, name
+# Optional cross-check against a Linux UEFI header when one is supplied.
+linux_efi = os.environ.get("LINUX_EFI_H")
+if linux_efi:
+    linux_header = Path(linux_efi).read_text()
+    for name, value in (("EFI_BOOT_SERVICES_CODE", 3), ("EFI_RUNTIME_SERVICES_CODE", 5),
+                        ("EFI_ACPI_RECLAIM_MEMORY", 9), ("EFI_PERSISTENT_MEMORY", 14)):
+        match = re.search(r"^#define\s+" + name + r"\s+(\d+)\b", linux_header, re.M)
+        assert match and int(match.group(1)) == value, name
 source = r'''
 #include <assert.h>
 #include <stdio.h>

@@ -10,7 +10,8 @@ if {$mode eq "uefi"} {
     set fw ""
 }
 
-cd /Users/tony/work/ewokos/machines/x86/kernel
+set here [file dirname [file normalize [info script]]]
+cd [file normalize "$here/.."]
 set args {-M pc -m 512 -display none -no-reboot -no-shutdown -serial mon:stdio -boot c -drive file=kernel.hdd,format=raw,if=ide,index=0,media=disk -usb}
 if {$mode eq "uefi"} {
     set args [linsert $args 10 -drive if=pflash,format=raw,file=boot/uefi/OVMF.fd,readonly=on]

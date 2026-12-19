@@ -13,6 +13,7 @@
 #include <g2dclient/g2dclient.h>
 
 #include "gfx1151_kernels.h"
+#include "vk_gfx1151_kernels.h"
 
 #define GFX1151_G2D_VERSION 1151u
 #define GFX1151_BLOB_TRAILER_MAGIC 0x35313147u
@@ -96,6 +97,10 @@ static const gfx1151_kernel_desc_t* find_kernel(const char* src) {
 	for(size_t i = 0; i < GFX1151_KERNEL_COUNT; i++) {
 		if(gfx1151_kernels[i].src_hash == h)
 			return &gfx1151_kernels[i];
+	}
+	for(size_t i = 0; i < GFX1151_VK_KERNEL_COUNT; i++) {
+		if(gfx1151_vk_kernels[i].src_hash == h)
+			return &gfx1151_vk_kernels[i];
 	}
 	return NULL;
 }
@@ -222,6 +227,10 @@ uint32_t pglc_program_serialize(const struct pglc_program *main_prog,
 	hdr.cs_single_seg = 1u;
 	hdr.cs_is_geom = (opts && opts->geom_kind) ? (uint8_t)opts->geom_kind : 0u;
 	hdr.cs_geom_tpw = (opts && opts->geom_kind) ? (uint16_t)opts->geom_tpw : 0u;
+	if(opts && (opts->geom_kind == 5u || opts->geom_kind == 6u)) {
+		hdr.cs2_vout_stride = opts->vout_stride;
+		hdr.vk_attr_stride = opts->attr_stride;
+	}
 	if(xs) {
 		hdr.cs2_qpu_words = xs->code_words;
 		hdr.cs2_num_uniforms = 0u;

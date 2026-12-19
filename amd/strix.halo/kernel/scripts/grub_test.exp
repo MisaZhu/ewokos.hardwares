@@ -14,7 +14,8 @@
 #     && tar xf data.tar.xz usr/lib/grub-rescue/grub-rescue-cdrom.iso \
 #     && mv usr/lib/grub-rescue/grub-rescue-cdrom.iso .
 set timeout 60
-cd /Users/tony/work/ewokos/machines/x86/kernel
+set here [file dirname [file normalize [info script]]]
+cd [file normalize "$here/.."]
 
 if {![file exists ewokos.iso]} {
     puts "FAIL: ewokos.iso 不存在, 先 make iso"
