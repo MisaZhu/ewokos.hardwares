@@ -9,6 +9,7 @@
 #include <ewoksys/syscall.h>
 #include <ewoksys/interrupt.h>
 #include <ewoksys/kernel_tic.h>
+#include <sys/errno.h>
 
 #include "pcm_lib.h"
 #include "miyoo-dais.h"
@@ -28,12 +29,8 @@ typedef unsigned short  U16;
 typedef short           S16;
 
 #define UNUSED(v)	((void)v)
-#define ENOMEM		(12)
-#define	EINVAL		(22)
-#define ETIMEDOUT	(116)
-#define	EBADF		(9)
-#define	EPIPE		(32)
-#define	EBUSY		(16)
+/* E* error numbers come from <sys/errno.h>, same as pcm_lib.c and the
+ * PCM clients - no local Linux-numbered overrides. */
 
 #define ARRAY_SIZE(A) ((sizeof(A)/sizeof(*A)))
 

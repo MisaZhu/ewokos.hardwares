@@ -13,13 +13,9 @@
 #include "pcm_lib.h"
 
 #define UNUSED(v)	((void)v)
-//define EAGAIN		1 /* defined in errno.h */
-#define ENOMEM		12
-#define	EINVAL		22
-#define ETIMEDOUT	23
-#define	EBADF		9
-#define	EPIPE		32
-#define	EBUSY		16
+/* E* error numbers come from <sys/errno.h> (EwokOS numbering): the PCM
+ * clients (wavplayer/mp3player/oggplayer) compare against the same libc
+ * EPIPE, so local Linux-numbered overrides would break XRUN recovery. */
 
 #define WRITE_LONG(a, v)	(*(volatile int32_t *)(a) = (v))
 #define READ_LONG(a)		(*(volatile int32_t *)(a))
