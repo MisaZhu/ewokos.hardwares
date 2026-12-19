@@ -11,7 +11,17 @@ static ewokos_addr_t client_mem_vbase(void) {
     static ewokos_addr_t base;
     if (base == 0) {
         sys_info_t info;
-        if (sys_get_sys_info(&info) != 0) {
+        /* Legacy Orin kernels require exactly 504 bytes; newer kernels accept a prefix. */
+        enum { legacy_size = 504 };
+        _Static_assert(sizeof(info) >= legacy_size &&
+                       __builtin_offsetof(sys_info_t, sys_dma) + sizeof(info.sys_dma) <= legacy_size,
+                       "legacy sys_info prefix must cover sys_dma");
+        memset(&info, 0, sizeof(info));
+        int rc = (int)syscall2(SYS_GET_SYS_INFO, (ewokos_addr_t)&info,
+                               (ewokos_addr_t)legacy_size);
+        if (rc < 0)
+            rc = sys_get_sys_info(&info);
+        if (rc != 0) {
             klog("ga10b: client_mem sys_get_sys_info failed (sizeof=%u)\n",
                  (uint32_t)sizeof(sys_info_t));
             return 0;
