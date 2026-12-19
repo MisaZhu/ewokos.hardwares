@@ -67,6 +67,8 @@ static const uint32_t _add3_code[] = {
 #define GCVM_PTE_SYS_FLAGS (GCVM_PTE_FLAGS | (1ULL << 1))
 #define GCVM_PTE_VRAM_FLAGS (1ULL | (1ULL << 4) | (1ULL << 5) | \
                            (1ULL << 6) | (3ULL << 48))
+/* GPUVM PTE fragment field: page granularity is 4 KiB << frag. */
+#define GCVM_PTE_FRAG(x) (((uint64_t)(x) & 0x1fULL) << 7)
 
 #define COMP_KIQ_RING_OFF 0x600000ULL
 #define COMP_KIQ_MQD_OFF  0x610000ULL
@@ -179,6 +181,7 @@ struct gart_entry {
     uint64_t lru;
     uint32_t pin;
     uint8_t vram;
+    uint8_t frag;
     uint8_t used;
 };
 static struct gart_entry _gart_cache[GART_CACHE_MAX];
@@ -1079,24 +1082,37 @@ static inline void gart_bit_set(uint32_t p) {
 static inline void gart_bit_clr(uint32_t p) {
     _gart_bits[p >> 3] &= (uint8_t)~(1u << (p & 7u));
 }
-static int gart_alloc_pages(uint32_t pages, uint32_t* out_slot) {
+static uint32_t gart_fragment(void) {
+    static int frag = -1;
+    if(frag < 0) {
+        const char *e = getenv("GART_FRAG");
+        /* 64 KiB fragments keep the 0.74 GiB model inside the L1 TLB;
+         * GART_FRAG=0 restores the 4 KiB mapping for comparison. */
+        frag = e ? atoi(e) : 4;
+        if(frag < 0 || frag > 9)
+            frag = 4;
+    }
+    return (uint32_t)frag;
+}
+
+static int gart_alloc_pages(uint32_t pages, uint32_t align_pages,
+        uint32_t* out_slot) {
     uint32_t total = GCVM_GART_SIZE / 8u;
-    uint32_t run = 0, run_start = 0;
     for(uint32_t i = GART_FIRST_PAGE; i < total; i++) {
-        if(!gart_bit_get(i)) {
-            if(run == 0)
-                run_start = i;
-            run++;
-            if(run >= pages) {
-                for(uint32_t j = 0; j < pages; j++)
-                    gart_bit_set(run_start + j);
-                *out_slot = run_start;
-                return 0;
-            }
+        if(align_pages > 1u)
+            i = (i + align_pages - 1u) & ~(align_pages - 1u);
+        if(i >= total || pages > total - i)
+            break;
+        uint32_t j = 0;
+        while(j < pages && !gart_bit_get(i + j))
+            j++;
+        if(j == pages) {
+            for(uint32_t k = 0; k < pages; k++)
+                gart_bit_set(i + k);
+            *out_slot = i;
+            return 0;
         }
-        else {
-            run = 0;
-        }
+        i += j;
     }
     return -1;
 }
@@ -1120,17 +1136,25 @@ static struct gart_entry* gart_evict_one(void) {
     return best;
 }
 static uint64_t gart_map_phys_flags(uint64_t phy, uint32_t bytes, bool vram) {
+    uint32_t frag = gart_fragment();
+    uint32_t frag_pages = 1u << frag;
+    uint64_t frag_mask = (uint64_t)frag_pages * 4096ULL - 1ULL;
     uint64_t base = phy & ~0xfffULL;
     uint32_t pages = ((phy & 0xfffULL) + bytes + 4095u) >> 12;
+    if(frag != 0) {
+        base = phy & ~frag_mask;
+        uint64_t end = (phy + bytes + frag_mask) & ~frag_mask;
+        pages = (uint32_t)((end - base) >> 12);
+    }
     if(pages == 0)
         return 0;
     for(uint32_t i = 0; i < GART_CACHE_MAX; i++) {
         struct gart_entry* e = &_gart_cache[i];
         if(e->used && e->phy == base && e->vram == (uint8_t)vram &&
-                e->pages >= pages) {
+                e->frag == (uint8_t)frag && e->pages >= pages) {
             e->lru = ++_gart_lru_seq;
             e->pin++;
-            return e->gva + (phy & 0xfffULL);
+            return e->gva + (phy - base);
         }
     }
     struct gart_entry* ent = NULL;
@@ -1146,7 +1170,7 @@ static uint64_t gart_map_phys_flags(uint64_t phy, uint32_t bytes, bool vram) {
             return 0;
     }
     uint32_t slot = 0;
-    while(gart_alloc_pages(pages, &slot) != 0) {
+    while(gart_alloc_pages(pages, frag_pages, &slot) != 0) {
         if(gart_evict_one() == NULL)
             return 0;
     }
@@ -1158,10 +1182,13 @@ static uint64_t gart_map_phys_flags(uint64_t phy, uint32_t bytes, bool vram) {
     ent->lru = ++_gart_lru_seq;
     ent->pin = 1;
     ent->vram = (uint8_t)vram;
+    ent->frag = (uint8_t)frag;
     ent->used = 1;
     volatile uint64_t *gart = (volatile uint64_t *)
             (_vram + GCVM_GART_OFF);
     uint64_t flags = vram ? GCVM_PTE_VRAM_FLAGS : GCVM_PTE_SYS_FLAGS;
+    if(frag != 0)
+        flags |= GCVM_PTE_FRAG(frag);
     uint64_t page_base = base;
     if(vram && _fb_mc_base != 0 && base >= _fb_mc_base)
         page_base = base - _fb_mc_base + _vram_pa_off;
@@ -1174,7 +1201,7 @@ static uint64_t gart_map_phys_flags(uint64_t phy, uint32_t bytes, bool vram) {
         if(bsp_amdgpu_rreg(_gc0 + 0x16d2u) & 1u)
             break;
     }
-    return gva + (phy & 0xfffULL);
+    return gva + (phy - base);
 }
 static void gart_unmap_phys(uint64_t gva) {
     if(gva == 0)
