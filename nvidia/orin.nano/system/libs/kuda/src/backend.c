@@ -53,8 +53,40 @@ static void nc_read_copy(void *dst, const void *src, size_t n)
     for (; i < n; i++)
         d[i] = s[i];
 }
+static void nc_write_copy(void *dst, const void *src, size_t n)
+{
+    const uint8_t *s = (const uint8_t *)src;
+    uint8_t *d = (uint8_t *)dst;
+    size_t i = 0;
+    for (; i + 128 <= n; i += 128) {
+        uint8x16_t a0 = vld1q_u8(s + i);
+        uint8x16_t a1 = vld1q_u8(s + i + 16);
+        uint8x16_t a2 = vld1q_u8(s + i + 32);
+        uint8x16_t a3 = vld1q_u8(s + i + 48);
+        uint8x16_t a4 = vld1q_u8(s + i + 64);
+        uint8x16_t a5 = vld1q_u8(s + i + 80);
+        uint8x16_t a6 = vld1q_u8(s + i + 96);
+        uint8x16_t a7 = vld1q_u8(s + i + 112);
+        vst1q_u8(d + i, a0);
+        vst1q_u8(d + i + 16, a1);
+        vst1q_u8(d + i + 32, a2);
+        vst1q_u8(d + i + 48, a3);
+        vst1q_u8(d + i + 64, a4);
+        vst1q_u8(d + i + 80, a5);
+        vst1q_u8(d + i + 96, a6);
+        vst1q_u8(d + i + 112, a7);
+    }
+    for (; i + 16 <= n; i += 16)
+        vst1q_u8(d + i, vld1q_u8(s + i));
+    for (; i < n; i++)
+        d[i] = s[i];
+}
 #else
 static void nc_read_copy(void *dst, const void *src, size_t n)
+{
+    memcpy(dst, src, n);
+}
+static void nc_write_copy(void *dst, const void *src, size_t n)
 {
     memcpy(dst, src, n);
 }
@@ -75,6 +107,7 @@ struct ga10b_ctx {
      * around CPU writes/reads), not per launch — back-to-back launches
      * share L2 state. */
     int cpu_dirty;
+    int gpu_dirty;
 };
 
 static void ga10b_alloc_release(struct ga10b_alloc *a);
@@ -198,6 +231,7 @@ static CUresult ga10b_mem_alloc(CUcontext ctx, CUdeviceptr *dptr, size_t n)
     /* the driver zero-fills through the CPU alias; flush any dirty L2 lines
      * a previous life of these pool pages may have left */
     ga10b_dev_sync_to_cpu();
+    gc->gpu_dirty = 0;
     if (ga10b_dev_alloc((uint32_t)n, &a->cpu_va, &a->gpu_va) != 0) {
         free(a);
         return KUDA_ERROR_OUT_OF_MEMORY;
@@ -262,9 +296,13 @@ static void *ga10b_range(CUcontext ctx, CUdeviceptr dptr, size_t n)
  * writeback / invalidate and land in DRAM out of order. */
 static void ga10b_cpu_write_begin(CUcontext ctx)
 {
+    struct ga10b_ctx *gc = (struct ga10b_ctx *)ctx->be_priv;
     __asm__ volatile("dsb sy" ::: "memory");
-    ga10b_dev_sync_to_cpu();
-    ((struct ga10b_ctx *)ctx->be_priv)->cpu_dirty = 1;
+    if (gc->gpu_dirty) {
+        ga10b_dev_sync_to_cpu();
+        gc->gpu_dirty = 0;
+    }
+    gc->cpu_dirty = 1;
 }
 
 static CUresult ga10b_memcpy_h2d(CUcontext ctx, CUdeviceptr dst, const void *src, size_t n)
@@ -275,7 +313,7 @@ static CUresult ga10b_memcpy_h2d(CUcontext ctx, CUdeviceptr dst, const void *src
     /* NC streaming write measured faster than cached-alias write+clean
      * (7.3 vs 6.1 GB/s: write-allocate reads + clean overhead) */
     ga10b_cpu_write_begin(ctx);
-    memcpy(p, src, n);
+    nc_write_copy(p, src, n);
     return KUDA_SUCCESS;
 }
 
@@ -285,6 +323,7 @@ static int ga10b_dev_read(CUcontext ctx, void *dst, CUdeviceptr src, size_t n)
 {
     if (ga10b_dev_sync_to_cpu() != 0)
         return -1; /* a queued launch failed: the data is not there */
+    ((struct ga10b_ctx *)ctx->be_priv)->gpu_dirty = 0;
     __asm__ volatile("dsb sy" ::: "memory");
     void *p = ga10b_range(ctx, src, n);
     if (p != NULL)
@@ -314,6 +353,7 @@ static CUresult ga10b_memcpy_d2d(CUcontext ctx, CUdeviceptr dst, CUdeviceptr src
         return KUDA_ERROR_INVALID_VALUE;
     }
     ga10b_dev_sync_to_cpu();
+    ((struct ga10b_ctx *)ctx->be_priv)->gpu_dirty = 0;
     __asm__ volatile("dsb sy" ::: "memory");
     /* NC source reads benefit from MLP; overlapping ranges keep memmove. */
     uint8_t *dl = (uint8_t *)d, *sl = (uint8_t *)s;
@@ -376,7 +416,11 @@ static CUresult ga10b_launch(CUcontext ctx, CUfunction f, const struct kuda_laun
         gc->cpu_dirty = 0;
     }
     int r = ga10b_dev_launch_async(m, kid, cfg->grid, cfg->block, args, dyn);
-    return r == 0 ? KUDA_SUCCESS : ga10b_launch_error();
+    if (r == 0) {
+        gc->gpu_dirty = 1;
+        return KUDA_SUCCESS;
+    }
+    return ga10b_launch_error();
 }
 
 static CUresult ga10b_stream_create(CUstream s)
@@ -556,9 +600,14 @@ static CUresult ga10b_graph_exec(CUcontext ctx, struct CUgraphExec_st *exec,
         ga10b_dev_sync_to_gpu();
         gc->cpu_dirty = 0;
     }
-    if (gp->devg)
-        return ga10b_dev_graph_exec(gp->devg, gp->nodes) == 0
-                   ? KUDA_SUCCESS : ga10b_launch_error();
+    if (gp->devg) {
+        int r = ga10b_dev_graph_exec(gp->devg, gp->nodes);
+        if (r == 0) {
+            gc->gpu_dirty = 1;
+            return KUDA_SUCCESS;
+        }
+        return ga10b_launch_error();
+    }
     for (size_t i = 0; i < n; i++) {
         const ga10b_dev_graph_node_t *nd = &gp->nodes[i];
         if (!nd->m)
@@ -567,6 +616,7 @@ static CUresult ga10b_graph_exec(CUcontext ctx, struct CUgraphExec_st *exec,
         void *args[KUDA_MAX_PARAMS];
         for (unsigned p = 0; p < k->nparams; p++)
             args[p] = (uint8_t *)nd->params + k->params[p].offset;
+        gc->gpu_dirty = 1;
         if (ga10b_dev_launch_async(nd->m, nd->kernel, nd->grid, nd->block,
                                    args, nd->dyn_smem) != 0)
             return ga10b_launch_error();

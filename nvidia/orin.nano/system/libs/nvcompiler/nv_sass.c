@@ -1280,6 +1280,16 @@ void nv_retime_straight(nv_asm* a) {
                 for (int t = 0; t < 4; t++) rd[t] = wr[t] = 0;
                 rdp = wrp = 0;
             }
+            /* R4 is the pinned unit multiplier; only an adjacent LDG gets the high-half bypass. */
+            int bypass = -1;
+            if (!has_imma && q && s2f(w, 0, 16) == 0x7981 && s2f(w, 90, 91)) {
+                const uint32_t* pw = a->w[i + q - 1];
+                unsigned dst = s2f(pw, 16, 24);
+                if (s2f(pw, 0, 16) == 0x7625 && s2f(pw, 64, 72) == 4 &&
+                    !s2f(pw, 73, 74) && !s2f(pw, 54, 59) && !s2f(pw, 38, 41) &&
+                    dst < 254 && !(dst & 1) && s2f(w, 24, 32) == dst)
+                    bypass = (int)dst + 1;
+            }
             int need = -1024;
             if (cls < 0) {
                 for (int r = 0; r < 256; r++) if (rdy[r] > need) need = rdy[r];
@@ -1289,8 +1299,10 @@ void nv_retime_straight(nv_asm* a) {
                     uint64_t m = rd[t] | wr[t];
                     while (m) {
                         int b = __builtin_ctzll(m); m &= m - 1;
-                        int r = t * 64 + b;
-                        if (r < 256 && rdy[r] > need) need = rdy[r];
+                        int r = t * 64 + b, ready = rdy[r];
+                        if (r == bypass && !(wr[t] & (1ull << b)))
+                            ready -= 7;
+                        if (ready > need) need = ready;
                     }
                 }
                 for (int b = 0; b < 8; b++)

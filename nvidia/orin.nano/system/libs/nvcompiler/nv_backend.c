@@ -560,6 +560,8 @@ static void pred_for_cond(nv_ctx* c, nir_def* d, opnd x) {
         c->pred_def[c->pred_depth] == (int)d->index)
         return;
     pred_from_bool(c, x);
+    if (!c->failed && d && d->index < c->ndefs)
+        c->pred_def[c->pred_depth] = (int)d->index;
 }
 
 /* dst = Pn ? ~0 : 0 (SEL src0 is register-only, hence the inverted select) */
@@ -1896,7 +1898,7 @@ static void emit_intrinsic(nv_ctx* c, nir_intrinsic_instr* intr, load_batch* bat
         nv_ctrl ic = ct_alu();
         /* nvcc's IMMA carries a wait mask (wt=0x04 on its B2 loads): it waits
          * for the fragment loads.  Our loads use B5, so wait B5. */
-        ic.delay = 7; ic.yld = 1; ic.reuse = 0; ic.wt_mask = 0;
+        ic.delay = 11; ic.yld = 1; ic.reuse = 0; ic.wt_mask = 0;
         enum nv_imma_size isz = NV_IMMA_16864;
         enum nv_imma_fmt ifa = NV_IMMA_U4, ifb = NV_IMMA_S4;
         if (intr->intrinsic == nir_intrinsic_imma8) {
@@ -1940,11 +1942,12 @@ static void emit_intrinsic(nv_ctx* c, nir_intrinsic_instr* intr, load_batch* bat
                     compact = true;
                 }
             }
-            int npad = paired ? 0 : compact ? 1 : 5;
+            /* Non-compact IMMA needs 32 cycles before its D window is read; compact pairs already have 24. */
+            int npad = paired ? 0 : compact ? 1 : 2;
             for (int i = 0; i < npad; i++) {
                 uint32_t nw[4];
                 nv_ctrl nc = ct_alu();
-                nc.delay = compact ? 13 : 15; nc.yld = !compact; nc.wt_mask = 0;
+                nc.delay = i ? 8 : 13; nc.yld = !compact; nc.wt_mask = 0;
                 nv_nop(nw, nc);
                 emit(c, nw);
             }
@@ -2368,6 +2371,7 @@ static nir_instr* emit_exp_group(nv_ctx* c, nir_instr* first) {
 }
 
 static void emit_block(nv_ctx* c, nir_block* block, bool copy_phis) {
+    pred_forget_all(c);
     /* pair validity is a runtime property: a block can be entered by a
      * back-edge from a path that never computed the pair, and that branch may
      * be emitted after this block in program order.  Only reuse a pair inside
@@ -3311,6 +3315,20 @@ static void liveness_list(nv_ctx* c, struct exec_list* list) {
             touch(c, nif->condition.ssa, c->block_end[prev->index]);
             liveness_list(c, &nif->then_list);
             liveness_list(c, &nif->else_list);
+            if (!exec_list_is_singular(&nif->then_list) || !exec_list_is_singular(&nif->else_list))
+                break;
+            nir_block* tb = nir_if_last_then_block(nif);
+            nir_block* eb = nir_if_last_else_block(nif);
+            nir_block* merge = tb->successors[0];
+            if (!merge || merge != eb->successors[0] || exec_list_is_empty(&eb->instr_list) ||
+                !branch_value_only(tb) || !branch_value_only(eb))
+                break;
+            /* SEL reads incoming then values after the else arm, outside arms_regs_disjoint's def sets. */
+            nir_foreach_phi(phi, merge) {
+                nir_phi_src* s = nir_phi_get_src_from_block(phi, tb);
+                if (s && nir_def_instr(s->src.ssa)->block != tb)
+                    touch(c, s->src.ssa, c->block_end[eb->index]);
+            }
             break;
         }
         case nir_cf_node_loop: {
@@ -3574,6 +3592,45 @@ static void group_accumulators(nv_ctx* c, nir_block* head, nir_block* tail) {
     }
 }
 
+/* Give an ALU loop update the same register as its phi when the old value is
+ * dead by the latch, so the backedge needs no copy. */
+static void group_phi_updates(nv_ctx* c, nir_block* head, nir_block* tail) {
+    nir_foreach_phi(phi, head) {
+        nir_phi_src* latch = nir_phi_get_src_from_block(phi, tail);
+        if (!latch || exec_list_length(&phi->srcs) != 2 ||
+            phi->def.bit_size != 32 || phi->def.num_components != 1)
+            continue;
+        nir_def* next = latch->src.ssa;
+        if (!next || next == &phi->def || !list_is_singular(&next->uses))
+            continue;
+        nir_instr* update = nir_def_instr(next);
+        if (!update || update->block != tail || update->type != nir_instr_type_alu)
+            continue;
+        unsigned hi = phi->def.index, bi = next->index;
+        if (hi >= c->ndefs || bi >= c->ndefs) continue;
+        if (c->iv[hi].ncomp != 1 || c->iv[bi].ncomp != 1 ||
+            c->grp_leader[hi] >= 0 || c->grp_leader[bi] >= 0 ||
+            c->iv[hi].start > c->iv[bi].start)
+            continue;
+        bool safe = true;
+        nir_foreach_use_including_if(use, &phi->def) {
+            if (nir_src_is_if(use)) { safe = false; break; }
+            nir_instr* consumer = nir_src_use_instr(use);
+            if (consumer == update) continue;
+            if (consumer->type == nir_instr_type_phi) { safe = false; break; }
+            if (consumer->block->index < tail->index) continue;
+            if (consumer->block == tail && nir_instr_is_before(consumer, update)) continue;
+            if (consumer->block->index > tail->index) continue;
+            safe = false;
+            break;
+        }
+        if (!safe) continue;
+        if (c->iv[hi].end < c->iv[bi].end) c->iv[hi].end = c->iv[bi].end;
+        c->iv[bi].ncomp = 0;
+        c->grp_leader[bi] = (int)hi;
+    }
+}
+
 /* A nested conditional update can share the loop register only if no other use observes the old value. */
 static void group_loop_updates(nv_ctx* c) {
     if (!c->grp_leader || !c->grp_slot || !c->impl) return;
@@ -3583,8 +3640,10 @@ static void group_loop_updates(nv_ctx* c) {
         nir_loop* loop = nir_cf_node_as_loop(parent);
         if (nir_loop_has_continue_construct(loop) || cf_has_continue(&loop->body)) continue;
         nir_block* tail = nir_loop_last_block(loop);
-        if (tail != head && tail->successors[0] == head && !tail->successors[1])
+        if (tail != head && tail->successors[0] == head && !tail->successors[1]) {
             group_accumulators(c, head, tail);
+            group_phi_updates(c, head, tail);
+        }
         nir_block* after = nir_loop_successor_block(loop);
         if (tail->successors[0] != head || tail->successors[1] ||
             !exec_list_is_empty(&after->instr_list) || after->cf_node.parent->type != nir_cf_node_if ||
@@ -4188,6 +4247,24 @@ static unsigned off_align_in(nir_block* block, nir_def* d, int depth) {
         return v ? (unsigned)__builtin_ctz(v) : 32;
     }
     if (block && aligned_uniform(block, d)) return 2;
+    if (di->type == nir_instr_type_phi) {
+        nir_phi_instr* phi = nir_instr_as_phi(di);
+        unsigned best = 32;
+        nir_foreach_phi_src(ps, phi) {
+            nir_def* s = ps->src.ssa;
+            if (s == d) continue;
+            unsigned a;
+            nir_alu_instr* al = nir_def_as_alu_or_null(s);
+            if (al && (al->op == nir_op_iadd || al->op == nir_op_isub) &&
+                (al->src[0].src.ssa == d || al->src[1].src.ssa == d))
+                a = off_align_in(block, al->src[0].src.ssa == d ?
+                                 al->src[1].src.ssa : al->src[0].src.ssa, depth + 1);
+            else
+                a = off_align_in(block, s, depth + 1);
+            if (a < best) best = a;
+        }
+        return best;
+    }
     if (di->type != nir_instr_type_alu)
         return 0;
     nir_alu_instr* a = nir_instr_as_alu(di);
@@ -5530,6 +5607,11 @@ static bool reassoc_aligned_add(nir_builder* b, nir_alu_instr* mask, void* data)
     uint32_t k;
     if (mask->op != nir_op_iand || mask->def.num_components != 1 || mask->def.bit_size != 32 ||
         !src_const(mask, 1, &k) || k != 0xfffffffcu) return false;
+    nir_def* inner = mask->src[0].src.ssa;
+    if (nir_alu_has_trivial_src(mask, 0) && off_align_in(mask->instr.block, inner, 0) >= 2) {
+        nir_def_replace(&mask->def, inner);
+        return true;
+    }
     nir_alu_instr* sum = src_alu(mask, 0, nir_op_iadd);
     if (!sum || sum->def.num_components != 1 || nir_src_is_const(sum->src[1].src) ||
         nir_src_is_const(sum->src[0].src)) return false;
@@ -5540,7 +5622,7 @@ static bool reassoc_aligned_add(nir_builder* b, nir_alu_instr* mask, void* data)
         ((x + y) & 3) || x + y > 0x7fffff) return false;
     b->cursor = nir_before_instr(&mask->instr);
     nir_def* base = nir_iadd(b, a, d);
-    if (off_align_bits(base, 0) < 2) base = nir_iand_imm(b, base, k);
+    if (off_align_in(mask->instr.block, base, 0) < 2) base = nir_iand_imm(b, base, k);
     nir_def_replace(&mask->def, nir_iadd_imm(b, base, x+y));
     return true;
 }
@@ -6095,8 +6177,11 @@ static bool pair_byte_rows(nir_shader* shader, nir_function_impl* impl, nir_bloc
     if (count != 4 || !nir_def_is_alu(st[0]->src[2].ssa)) return false;
     nir_alu_instr* mask = nir_def_as_alu(st[0]->src[2].ssa);
     uint32_t v;
-    if (mask->op != nir_op_iand || !src_const(mask, 1, &v) || v != 0xfffffffcu) return false;
-    nir_def* first = mask->src[0].src.ssa;
+    nir_def* first = st[0]->src[2].ssa;
+    if (mask->op == nir_op_iand) {
+        if (!src_const(mask, 1, &v) || v != 0xfffffffcu) return false;
+        first = mask->src[0].src.ssa;
+    }
     nir_alu_instr* inc = row_increment(block, first);
     if (!inc) return false;
     for (unsigned j = 1; j < 4; j++) {

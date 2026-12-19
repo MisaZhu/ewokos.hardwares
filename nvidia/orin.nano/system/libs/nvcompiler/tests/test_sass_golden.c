@@ -193,6 +193,36 @@ int main(void) {
         check("HADD2.F32 high half", w, hi, lo, dc_none);
     }
 
+    for (int variant = 0; variant < 4; variant++) {
+        nv_asm a;
+        nv_asm_init(&a);
+        nv_ctrl c = { .delay = 6, .wr_bar = 7, .rd_bar = 7 };
+        nv_imad_wide(w, 8, nv_gpr(12), nv_gpr(4), nv_cb(0, 0x180), variant == 3, c);
+        nv_asm_emit(&a, w);
+        if (variant == 2) {
+            nv_mov(w, 22, nv_imm(0), c);
+            nv_asm_emit(&a, w);
+        }
+        nv_ldg(w, 16, nv_gpr(8), 1, nv_ugpr(4), 0, NV_MT_B32,
+               NV_ORD_WEAK, NV_EV_NORMAL, 0, c);
+        nv_asm_emit(&a, w);
+        unsigned at = a.n;
+        for (int k = 0; k < 3; k++) {
+            nv_mov(w, (uint8_t)(20 + k), variant == 1 && k == 0 ? nv_gpr(9) : nv_imm(0), c);
+            nv_asm_emit(&a, w);
+        }
+        nv_retime_straight(&a);
+        unsigned delay = (unsigned)nv_get_field(a.w[at], 105, 109);
+        unsigned want = variant == 0 ? 1 : 6;
+        if (delay == want) {
+            g_pass++;
+            printf("  PASS address bypass variant %d\n", variant);
+        } else {
+            g_fail++;
+            printf("  FAIL address bypass variant %d delay=%u want=%u\n", variant, delay, want);
+        }
+    }
+
     printf("\n%d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

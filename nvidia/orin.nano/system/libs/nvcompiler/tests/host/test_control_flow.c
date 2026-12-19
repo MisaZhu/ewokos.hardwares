@@ -107,6 +107,66 @@ static void store_counter(nir_builder* b, nir_def* off, nir_def* val) {
     nir_builder_instr_insert(b, &st->instr);
 }
 
+static void test_incoming_phi(unsigned threads) {
+    nir_shader* s = new_shader();
+    s->info.workgroup_size[0] = threads;
+    s->info.workgroup_size[1] = 1;
+    nir_function* fn = nir_function_create(s, "main");
+    nir_function_impl* impl = nir_function_impl_create(fn);
+    nir_builder b = nir_builder_create(impl);
+    b.cursor = nir_before_block(nir_start_block(impl));
+    nir_def* tid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+    nir_def* off = nir_imul_imm(&b, tid, 12);
+    nir_def* x = load_counter(&b, off);
+    nir_def* y = load_counter(&b, nir_iadd_imm(&b, off, 4));
+    nir_if* cond = nir_push_if(&b, nir_ieq_imm(&b, nir_iand_imm(&b, tid, 1), 0));
+    nir_push_else(&b, cond);
+    nir_def* z = load_counter(&b, nir_iadd_imm(&b, off, 8));
+    nir_def* xy = nir_ior(&b, nir_ushr_imm(&b, x, 16), nir_ishl_imm(&b, y, 16));
+    nir_def* yz = nir_ior(&b, nir_ushr_imm(&b, y, 16), nir_ishl_imm(&b, z, 16));
+    nir_pop_if(&b, cond);
+    nir_def* first = nir_if_phi(&b, x, xy);
+    nir_def* second = nir_if_phi(&b, y, yz);
+    store_counter(&b, off, first);
+    store_counter(&b, nir_iadd_imm(&b, off, 4), second);
+
+    struct nv_be_result be;
+    char err[1024] = {0};
+    CK(nv_be_compile_compute(s, &be, 1, err, sizeof(err)));
+    uint32_t data[256][3];
+    for (unsigned i = 0; i < 256; ++i) {
+        data[i][0] = 0x31325566u + i;
+        data[i][1] = 0x77668899u + i;
+        data[i][2] = 0xaabbccddu + i;
+    }
+    uint8_t cb0[NV_CB0_SIZE] = {0};
+    uint64_t va = 0x10000;
+    memcpy(cb0 + NV_SSBO_BASE_OFF, &va, sizeof(va));
+    struct nv_emu_env env = {0};
+    env.code = be.bin;
+    env.ninstr = be.bin_words / 4;
+    env.num_gprs = be.meta.num_gprs;
+    env.cb0 = cb0;
+    env.cb0_size = sizeof(cb0);
+    env.mem[0] = (struct nv_emu_mem){va, (uint8_t*)data, sizeof(data)};
+    env.nmem = 1;
+    env.block[0] = threads;
+    env.block[1] = env.block[2] = 1;
+    struct nv_emu* e = nv_emu_create(&env, err, sizeof(err));
+    const uint32_t cta[3] = {0};
+    CK(e && nv_emu_run_cta(e, cta, err, sizeof(err)) == 0);
+    for (unsigned i = 0; i < 256; ++i) {
+        uint32_t x0 = 0x31325566u + i, y0 = 0x77668899u + i, z0 = 0xaabbccddu + i;
+        bool shift = i < threads && (i & 1);
+        CK(data[i][0] == (shift ? ((x0 >> 16) | (y0 << 16)) : x0));
+        CK(data[i][1] == (shift ? ((y0 >> 16) | (z0 << 16)) : y0));
+        CK(data[i][2] == z0);
+    }
+    nv_emu_destroy(e);
+    nv_be_result_free(&be);
+    ralloc_free(s);
+}
+
 static void test_loop_resume(unsigned threads) {
     nir_shader* s = new_shader();
     s->info.workgroup_size[0] = threads;
@@ -656,7 +716,7 @@ static void test_imma_fragments(bool live_a, bool split_b, bool extra_b, bool no
             CK(((be.bin[i-1] >> 9) & 15) == (live_a || split_b ? 6 : 7));
         }
         bool compact = !live_a && !split_b && !nonzero;
-        CK(((be.bin[i+3] >> 9) & 15) == (compact ? (dots ? 11 : 8) : 7));
+        CK(((be.bin[i+3] >> 9) & 15) == (compact ? (dots ? 11 : 8) : 11));
         CK(((be.bin[i+3] >> 26) & 15) == (compact && !dots ? 2 : 0));
         if (compact && dots) {
             CK(i + 7 < be.bin_words && (be.bin[i+4] & 0xfff) == 0x918);
@@ -1611,6 +1671,7 @@ int main(void) {
     }
     const unsigned sizes[] = {1, 17, 32, 64, 256};
     for (unsigned i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+        test_incoming_phi(sizes[i]);
         test_loop_resume(sizes[i]);
         test_pure_alu_loop(sizes[i]);
     }
