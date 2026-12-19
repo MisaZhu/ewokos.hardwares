@@ -6,8 +6,10 @@
  * kernarg layout.  Device allocations are physically contiguous NOCACHE shm
  * segments; at launch every pointer argument is mapped into the GPU GART
  * window, the kernarg buffer is filled (user args + clang hidden workgroup
- * args), and bsp_amdgpu_gpu_launch_lsize dispatches on the real MEC/MES
- * compute queue.  Launches are synchronous (the BSP waits the hardware fence).
+ * args), and the staged BSP calls dispatch the queued kernels on the real
+ * MEC/MES compute queue.  Launches are queued and submitted one at a time,
+ * each after the previous one retires; anything that reads or writes device
+ * memory from the CPU flushes first.
  */
 #include "internal.h"
 #include <kuda_sim.h>
@@ -49,6 +51,8 @@ struct gfx_ctx {
 };
 
 static uint32_t _shm_seq;
+
+static CUresult gfx_flush(void);
 
 #define GFX_POOL_BYTES (32u * 1024u * 1024u)
 #define GFX_ALLOC_ALIGN 256u
@@ -210,6 +214,9 @@ static CUresult gfx_ctx_create(CUcontext ctx)
 
 static CUresult gfx_ctx_destroy(CUcontext ctx)
 {
+    CUresult r = gfx_flush();
+    if (r != KUDA_SUCCESS)
+        return r;
     struct gfx_ctx *gc = (struct gfx_ctx *)ctx->be_priv;
     if (gc) {
         while (gc->allocs) {
@@ -233,7 +240,7 @@ static CUresult gfx_ctx_destroy(CUcontext ctx)
 static CUresult gfx_ctx_sync(CUcontext ctx)
 {
     (void)ctx;
-    return KUDA_SUCCESS;
+    return gfx_flush();
 }
 
 static CUresult gfx_module_load_image(CUmodule mod, const void *image, size_t size_hint)
@@ -348,7 +355,9 @@ static struct gfx_alloc *find_range(CUcontext ctx, CUdeviceptr ptr, size_t need,
 
 static CUresult gfx_mem_free(CUcontext ctx, CUdeviceptr dptr)
 {
-
+    CUresult r = gfx_flush();
+    if (r != KUDA_SUCCESS)
+        return r;
     struct gfx_ctx *gc = (struct gfx_ctx *)ctx->be_priv;
     for (struct gfx_alloc **pp = &gc->allocs; *pp; pp = &(*pp)->next) {
         struct gfx_alloc *a = *pp;
@@ -372,7 +381,9 @@ static CUresult gfx_mem_info(CUcontext ctx, size_t *free_bytes, size_t *total)
 
 static CUresult gfx_memcpy_h2d(CUcontext ctx, CUdeviceptr dst, const void *src, size_t n)
 {
-
+    CUresult r = gfx_flush();
+    if (r != KUDA_SUCCESS)
+        return r;
     size_t off;
     if (!find_range(ctx, dst, n, &off))
         return KUDA_ERROR_INVALID_VALUE;
@@ -382,7 +393,9 @@ static CUresult gfx_memcpy_h2d(CUcontext ctx, CUdeviceptr dst, const void *src, 
 }
 static CUresult gfx_memcpy_d2h(CUcontext ctx, void *dst, CUdeviceptr src, size_t n)
 {
-
+    CUresult r = gfx_flush();
+    if (r != KUDA_SUCCESS)
+        return r;
     size_t off;
     if (!find_range(ctx, src, n, &off))
         return KUDA_ERROR_INVALID_VALUE;
@@ -392,7 +405,9 @@ static CUresult gfx_memcpy_d2h(CUcontext ctx, void *dst, CUdeviceptr src, size_t
 }
 static CUresult gfx_memcpy_d2d(CUcontext ctx, CUdeviceptr dst, CUdeviceptr src, size_t n)
 {
-
+    CUresult r = gfx_flush();
+    if (r != KUDA_SUCCESS)
+        return r;
     size_t o1, o2;
     if (!find_range(ctx, src, n, &o1) || !find_range(ctx, dst, n, &o2))
         return KUDA_ERROR_INVALID_VALUE;
@@ -402,7 +417,9 @@ static CUresult gfx_memcpy_d2d(CUcontext ctx, CUdeviceptr dst, CUdeviceptr src, 
 }
 static CUresult gfx_memset_d8(CUcontext ctx, CUdeviceptr dst, unsigned char v, size_t n)
 {
-
+    CUresult r = gfx_flush();
+    if (r != KUDA_SUCCESS)
+        return r;
     size_t off;
     if (!find_range(ctx, dst, n, &off))
         return KUDA_ERROR_INVALID_VALUE;
@@ -412,7 +429,9 @@ static CUresult gfx_memset_d8(CUcontext ctx, CUdeviceptr dst, unsigned char v, s
 }
 static CUresult gfx_memset_d32(CUcontext ctx, CUdeviceptr dst, unsigned int v, size_t count)
 {
-
+    CUresult r = gfx_flush();
+    if (r != KUDA_SUCCESS)
+        return r;
     size_t off;
     if ((dst & 3u) || count > SIZE_MAX / 4u || !find_range(ctx, dst, count * 4u, &off))
         return KUDA_ERROR_INVALID_VALUE;
@@ -423,7 +442,65 @@ static CUresult gfx_memset_d32(CUcontext ctx, CUdeviceptr dst, unsigned int v, s
     return KUDA_SUCCESS;
 }
 
-static CUresult gfx_launch(CUcontext ctx, CUfunction f, const struct kuda_launch_cfg *cfg)
+/* Launches are queued so the CPU can prepare the next submission while the
+ * GPU runs the current one: a per-launch round trip costs more than most of
+ * the small kernels in a token.  The queue is flushed before anything touches
+ * device memory behind the GPU's back. */
+#define GFX_PEND_MAX 48u
+
+static uint32_t pend_max(void)
+{
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("KUDA_PEND_MAX");
+        v = e ? atoi(e) : (int)GFX_PEND_MAX;
+        if (v < 1)
+            v = 1;
+        if (v > (int)GFX_PEND_MAX)
+            v = (int)GFX_PEND_MAX;
+    }
+    return (uint32_t)v;
+}
+
+struct gfx_pending {
+    bsp_amdgpu_gpu_launch_t desc;
+    uint8_t karg[GFX_MAX_KARG];
+    uint64_t mapped[GFX1151_KUDA_MAX_PARAMS];
+    uint32_t nmapped;
+};
+
+static struct gfx_pending _pend[GFX_PEND_MAX];
+static uint32_t _pend_n;
+
+static CUresult gfx_flush(void)
+{
+    if (_pend_n == 0)
+        return KUDA_SUCCESS;
+    int32_t rc = 0;
+    for (uint32_t i = 0; i < _pend_n && rc == 0; i++) {
+        uint32_t flags = BSP_LAUNCH_INVALIDATE;
+        if (i + 1 == _pend_n)
+            flags |= BSP_LAUNCH_WRITEBACK;
+        rc = bsp_amdgpu_gpu_launch_staged(&_pend[i].desc, flags);
+        if (rc == 0)
+            rc = bsp_amdgpu_gpu_submit_staged();
+    }
+    int32_t wrc = bsp_amdgpu_gpu_wait_staged();
+    if (rc == 0)
+        rc = wrc;
+    for (uint32_t i = 0; i < _pend_n; i++)
+        for (uint32_t j = 0; j < _pend[i].nmapped; j++)
+            bsp_amdgpu_gpu_unmap_phys(_pend[i].mapped[j]);
+    _pend_n = 0;
+    if (rc == 0)
+        return KUDA_SUCCESS;
+    slog("kuda: gfx1151 queued launch rc=%d\n", rc);
+    return KUDA_ERROR_LAUNCH_FAILED;
+}
+
+static CUresult gfx_prepare(CUcontext ctx, CUfunction f,
+                            const struct kuda_launch_cfg *cfg,
+                            struct gfx_pending *p)
 {
     if (f->be_id < 0)
         f->be_id = (int)(f->kernel - f->mod->kernels);
@@ -439,8 +516,8 @@ static CUresult gfx_launch(CUcontext ctx, CUfunction f, const struct kuda_launch
         return KUDA_ERROR_INVALID_VALUE;
     if (cfg->smem > rec->shared_size + 32768u)
         return KUDA_ERROR_LAUNCH_OUT_OF_RESOURCES;
-    uint8_t karg[GFX_MAX_KARG];
-    if (rec->kernarg_size > sizeof(karg))
+    uint8_t *karg = p->karg;
+    if (rec->kernarg_size > GFX_MAX_KARG)
         return KUDA_ERROR_LAUNCH_OUT_OF_RESOURCES;
     memset(karg, 0, rec->kernarg_size);
     if (cfg->params && cfg->params_size > 0) {
@@ -473,16 +550,15 @@ static CUresult gfx_launch(CUcontext ctx, CUfunction f, const struct kuda_launch
         }
         memcpy(karg + hd->offset, &val, hd->size < sizeof(val) ? hd->size : sizeof(val));
     }
-    uint64_t mapped[GFX1151_KUDA_MAX_PARAMS];
     uint32_t nmapped = 0;
     for (uint16_t i = 0; i < rec->nparams; i++) {
-        const struct gfx1151_kuda_param *p = &rec->params[i];
-        if (p->kind != GFX1151_PARAM_POINTER)
+        const struct gfx1151_kuda_param *prm = &rec->params[i];
+        if (prm->kind != GFX1151_PARAM_POINTER)
             continue;
-        if ((size_t)p->offset + 8 > rec->kernarg_size)
+        if ((size_t)prm->offset + 8 > rec->kernarg_size)
             continue;
         CUdeviceptr ptr = 0;
-        memcpy(&ptr, karg + p->offset, 8);
+        memcpy(&ptr, karg + prm->offset, 8);
         if (ptr == 0)
             continue;
         size_t off = 0;
@@ -490,36 +566,86 @@ static CUresult gfx_launch(CUcontext ctx, CUfunction f, const struct kuda_launch
         if (!a) {
             slog("kuda: gfx1151 launch %s arg %u bad ptr %llx\n", rec->name,
                  i, (unsigned long long)ptr);
-            return KUDA_ERROR_INVALID_VALUE;
+            goto fail;
         }
         size_t rem = a->size - off;
         if (rem > UINT32_MAX)
             rem = UINT32_MAX;
         uint64_t gva = bsp_amdgpu_gpu_map_phys(a->phy + (uint64_t)off, (uint32_t)rem);
+        if (gva == 0 && _pend_n > 0) {
+            /* queued launches are pinning GART entries; drain them and retry */
+            if (gfx_flush() != KUDA_SUCCESS)
+                goto fail;
+            gva = bsp_amdgpu_gpu_map_phys(a->phy + (uint64_t)off, (uint32_t)rem);
+        }
         if (gva == 0) {
             slog("kuda: gfx1151 launch %s arg %u map failed (phys=%llx rem=%zu)\n",
                  rec->name, i, (unsigned long long)(a->phy + off), rem);
-            for (uint32_t j = 0; j < nmapped; j++)
-                bsp_amdgpu_gpu_unmap_phys(mapped[j]);
-            return KUDA_ERROR_LAUNCH_OUT_OF_RESOURCES;
+            goto fail;
         }
-        mapped[nmapped++] = gva;
-        memcpy(karg + p->offset, &gva, 8);
+        p->mapped[nmapped++] = gva;
+        memcpy(karg + prm->offset, &gva, 8);
     }
-    const uint32_t *code = (const uint32_t *)(img + rec->code_offset);
-    int32_t rc = bsp_amdgpu_gpu_launch_lsize(code, rec->code_words,
-            rec->rsrc1, rec->rsrc2, rec->rsrc3,
-            cfg->block[0], cfg->block[1], cfg->block[2],
-            cfg->grid[0], cfg->grid[1], cfg->grid[2],
-            karg, rec->kernarg_size);
+    p->nmapped = nmapped;
+    p->desc.code = (const uint32_t *)(img + rec->code_offset);
+    p->desc.code_words = rec->code_words;
+    p->desc.rsrc1 = rec->rsrc1;
+    p->desc.rsrc2 = rec->rsrc2;
+    p->desc.rsrc3 = rec->rsrc3;
+    p->desc.local_x = cfg->block[0];
+    p->desc.local_y = cfg->block[1];
+    p->desc.local_z = cfg->block[2];
+    p->desc.groups_x = cfg->grid[0];
+    p->desc.groups_y = cfg->grid[1];
+    p->desc.groups_z = cfg->grid[2];
+    p->desc.karg = karg;
+    p->desc.karg_bytes = rec->kernarg_size;
+    return KUDA_SUCCESS;
+fail:
     for (uint32_t j = 0; j < nmapped; j++)
-        bsp_amdgpu_gpu_unmap_phys(mapped[j]);
-    if (rc == 0)
-        return KUDA_SUCCESS;
-    slog("kuda: gfx1151 launch %s rc=%d grid=%u,%u,%u block=%u,%u,%u\n",
-         rec->name, rc, cfg->grid[0], cfg->grid[1], cfg->grid[2],
-         cfg->block[0], cfg->block[1], cfg->block[2]);
-    return KUDA_ERROR_LAUNCH_FAILED;
+        bsp_amdgpu_gpu_unmap_phys(p->mapped[j]);
+    p->nmapped = 0;
+    return KUDA_ERROR_LAUNCH_OUT_OF_RESOURCES;
+}
+
+static int sync_launch(void)
+{
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("KUDA_SYNC_LAUNCH");
+        v = (e && e[0] == '1' && e[1] == '\0') ? 1 : 0;
+    }
+    return v;
+}
+
+static CUresult gfx_launch(CUcontext ctx, CUfunction f, const struct kuda_launch_cfg *cfg)
+{
+    if (sync_launch()) {
+        struct gfx_pending *p = &_pend[0];
+        CUresult r = gfx_prepare(ctx, f, cfg, p);
+        if (r != KUDA_SUCCESS)
+            return r;
+        int32_t rc = bsp_amdgpu_gpu_launch_lsize(p->desc.code,
+                p->desc.code_words, p->desc.rsrc1, p->desc.rsrc2,
+                p->desc.rsrc3, p->desc.local_x, p->desc.local_y,
+                p->desc.local_z, p->desc.groups_x, p->desc.groups_y,
+                p->desc.groups_z, p->desc.karg, p->desc.karg_bytes);
+        for (uint32_t j = 0; j < p->nmapped; j++)
+            bsp_amdgpu_gpu_unmap_phys(p->mapped[j]);
+        p->nmapped = 0;
+        if (rc == 0)
+            return KUDA_SUCCESS;
+        slog("kuda: gfx1151 launch %s rc=%d\n", f->kernel->name, rc);
+        return KUDA_ERROR_LAUNCH_FAILED;
+    }
+    struct gfx_pending *p = &_pend[_pend_n];
+    CUresult r = gfx_prepare(ctx, f, cfg, p);
+    if (r != KUDA_SUCCESS)
+        return r;
+    _pend_n++;
+    if (_pend_n >= pend_max())
+        return gfx_flush();
+    return KUDA_SUCCESS;
 }
 
 static size_t total_mem_avail(struct gfx_ctx *gc)
@@ -528,7 +654,7 @@ static size_t total_mem_avail(struct gfx_ctx *gc)
 }
 
 static CUresult gfx_stream_nop(CUstream s) { (void)s; return KUDA_SUCCESS; }
-static CUresult gfx_stream_sync(CUcontext c, CUstream s) { (void)c; (void)s; return KUDA_SUCCESS; }
+static CUresult gfx_stream_sync(CUcontext c, CUstream s) { (void)c; (void)s; return gfx_flush(); }
 static CUresult gfx_stream_wait(CUcontext c, CUstream s, CUevent e, unsigned f)
 { (void)c; (void)s; (void)e; (void)f; return KUDA_SUCCESS; }
 static CUresult gfx_event_create(CUevent e) { e->be_priv = NULL; return KUDA_SUCCESS; }
@@ -536,6 +662,9 @@ static CUresult gfx_event_destroy(CUevent e) { free(e->be_priv); e->be_priv = NU
 static CUresult gfx_event_record(CUevent e, CUstream s)
 {
     (void)s;
+    CUresult r = gfx_flush();
+    if (r != KUDA_SUCCESS)
+        return r;
     struct timespec *ts = (struct timespec *)e->be_priv;
     if (!ts) {
         ts = (struct timespec *)malloc(sizeof(*ts));

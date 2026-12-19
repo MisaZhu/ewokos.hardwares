@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <sys/shm.h>
 #include <ewoksys/shm.h>
+#include <time.h>
 #include "copy_rect_gfx1151.h"
 
 /* Embedded gfx1151 clear kernel (clang -x cl -mcpu=gfx1151 -O2):
@@ -104,6 +105,12 @@ static const uint32_t _add3_code[] = {
 #define COMP_ADD3_OFF     0x6a0400ULL
 #define COMP_COPY_OFF     0x6a0800ULL
 #define COMP_KARG_OFF     0x6a1000ULL
+/* Every dispatch gets its own kernarg slot: a staged dispatch is written
+ * while the previous kernel may still be reading its own arguments.  64 slots
+ * of 512 bytes fit between the single-slot area and the dynamic shader
+ * window. */
+#define KARG_SLOT_BYTES   512u
+#define KARG_SLOT_MAX     64u
 #define DYN_SHADER_OFF    0x700000ULL
 #define DYN_SHADER_SLOT   0x40000ULL
 #define DYN_SHADER_SLOTS  8u
@@ -1957,6 +1964,12 @@ int32_t bsp_amdgpu_gpu_fill_phys(uint64_t phys, uint32_t bytes,
     return r;
 }
 
+/* Upper bound of CP words one dispatch needs (state + dispatch + flushes +
+ * end-of-pipeline event), and of the release-fence tail that closes a
+ * submission. */
+#define LAUNCH_WORDS_MAX  72u
+#define SUBMIT_TAIL_WORDS 24u
+
 static int32_t add3_phys_impl(uint64_t a_phys, uint64_t b_phys,
         uint64_t c_phys, uint32_t bytes) {
     if(!a_phys || !b_phys || !c_phys || bytes < 4)
@@ -2149,6 +2162,49 @@ void bsp_amdgpu_gpu_unmap_phys(uint64_t gva) {
     gpu_submit_unlock();
 }
 
+/* Resolve a kernel's machine code to its resident VRAM address, copying it
+ * into the dynamic shader window on first use.  Returns 0 when the window is
+ * full. */
+static uint64_t resolve_shader_mc(const uint32_t* code, uint32_t code_words) {
+    for(uint32_t i = 0; i < _dyn_code_n; i++) {
+        if(_dyn_code[i].src == code && _dyn_code[i].words == code_words)
+            return _dyn_code[i].mc;
+    }
+    uint32_t bytes = code_words * 4u;
+    uint32_t off = (_dyn_code_used + 255u) & ~255u;
+    if(_dyn_code_n >= DYN_CODE_MAX ||
+            (uint64_t)off + bytes > (uint64_t)DYN_CODE_WORDS * 4u)
+        return 0;
+    volatile uint32_t *dst =
+            (volatile uint32_t *)(_vram + DYN_SHADER_OFF + off);
+    for(uint32_t i = 0; i < code_words; i++)
+        dst[i] = code[i];
+    __sync_synchronize();
+    _dyn_code[_dyn_code_n].src = code;
+    _dyn_code[_dyn_code_n].words = code_words;
+    _dyn_code[_dyn_code_n].mc = comp_mc(DYN_SHADER_OFF + off);
+    _dyn_code_n++;
+    _dyn_code_used = off + bytes;
+    return _dyn_code[_dyn_code_n - 1].mc;
+}
+
+/* Copy a kernarg payload into one of the karg slots. */
+static void write_karg_slot(uint32_t slot, const void* karg,
+        uint32_t karg_bytes) {
+    volatile uint32_t *kb = (volatile uint32_t *)
+            (_vram + COMP_KARG_OFF + (uint64_t)slot * KARG_SLOT_BYTES);
+    uint32_t kwords = (karg_bytes + 3u) / 4u;
+    const uint8_t *ks = (const uint8_t *)karg;
+    for(uint32_t i = 0; i < kwords; i++) {
+        uint32_t v = 0;
+        uint32_t n = karg_bytes - i * 4u;
+        if(n > 4u) n = 4u;
+        for(uint32_t j = 0; j < n; j++)
+            v |= (uint32_t)ks[i * 4u + j] << (8u * j);
+        kb[i] = v;
+    }
+}
+
 static int32_t launch_impl(const uint32_t* code, uint32_t code_words,
         uint32_t rsrc1, uint32_t rsrc2, uint32_t rsrc3,
         uint32_t local_x, uint32_t local_y, uint32_t local_z,
@@ -2163,42 +2219,10 @@ static int32_t launch_impl(const uint32_t* code, uint32_t code_words,
         return -1;
     if(karg_bytes > 512u || (karg_bytes != 0 && karg == NULL))
         return -1;
-    uint64_t shader_mc = 0;
-    for(uint32_t i = 0; i < _dyn_code_n; i++) {
-        if(_dyn_code[i].src == code && _dyn_code[i].words == code_words) {
-            shader_mc = _dyn_code[i].mc;
-            break;
-        }
-    }
-    if(shader_mc == 0) {
-        uint32_t bytes = code_words * 4u;
-        uint32_t off = (_dyn_code_used + 255u) & ~255u;
-        if(_dyn_code_n >= DYN_CODE_MAX ||
-                (uint64_t)off + bytes > (uint64_t)DYN_CODE_WORDS * 4u)
-            return -1;
-        volatile uint32_t *dst =
-                (volatile uint32_t *)(_vram + DYN_SHADER_OFF + off);
-        for(uint32_t i = 0; i < code_words; i++)
-            dst[i] = code[i];
-        __sync_synchronize();
-        _dyn_code[_dyn_code_n].src = code;
-        _dyn_code[_dyn_code_n].words = code_words;
-        _dyn_code[_dyn_code_n].mc = comp_mc(DYN_SHADER_OFF + off);
-        _dyn_code_n++;
-        _dyn_code_used = off + bytes;
-        shader_mc = _dyn_code[_dyn_code_n - 1].mc;
-    }
-    volatile uint32_t *kb = (volatile uint32_t *)(_vram + COMP_KARG_OFF);
-    uint32_t kwords = (karg_bytes + 3u) / 4u;
-    const uint8_t *ks = (const uint8_t *)karg;
-    for(uint32_t i = 0; i < kwords; i++) {
-        uint32_t v = 0;
-        uint32_t n = karg_bytes - i * 4u;
-        if(n > 4u) n = 4u;
-        for(uint32_t j = 0; j < n; j++)
-            v |= (uint32_t)ks[i * 4u + j] << (8u * j);
-        kb[i] = v;
-    }
+    uint64_t shader_mc = resolve_shader_mc(code, code_words);
+    if(shader_mc == 0)
+        return -1;
+    write_karg_slot(0, karg, karg_bytes);
     volatile uint32_t *ring = _comp_ring;
     volatile uint32_t *fence =
             (volatile uint32_t *)(_wb_va + MES_WB_FENCE);
@@ -2257,4 +2281,134 @@ int32_t bsp_amdgpu_gpu_launch(const uint32_t* code, uint32_t code_words,
         const void* karg, uint32_t karg_bytes) {
     return bsp_amdgpu_gpu_launch_lsize(code, code_words, rsrc1, rsrc2, rsrc3,
             64, 1, 1, groups_x, groups_y, groups_z, karg, karg_bytes);
+}
+
+/* Staged dispatch: the packets and a release fence go into the ring now, but
+ * the CP write pointer only moves in bsp_amdgpu_gpu_submit_staged(), after the
+ * previously submitted dispatch has retired.  Kernels still run strictly one
+ * after another, while the CPU gets the next submission ready in the
+ * meantime.  Each staged dispatch gets its own karg slot: the previous kernel
+ * may still be reading its arguments from the slot it was launched with. */
+static uint32_t _staged_fence, _submitted_fence, _staged_slot;
+static uint32_t _staged_wptr_before;
+
+static int32_t launch_staged_impl(const bsp_amdgpu_gpu_launch_t* d,
+        uint32_t flags) {
+    if(d == NULL)
+        return -1;
+    if(d->local_x == 0 || d->local_y == 0 || d->local_z == 0)
+        return -1;
+    if(d->code == NULL || d->code_words == 0 ||
+            (uint64_t)d->code_words * 4ULL > DYN_SHADER_SLOT)
+        return -1;
+    if(d->groups_x == 0 || d->groups_y == 0 || d->groups_z == 0)
+        return -1;
+    if(d->karg_bytes > KARG_SLOT_BYTES ||
+            (d->karg_bytes != 0 && d->karg == NULL))
+        return -1;
+    if(_staged_fence != 0)
+        return -1;
+    uint64_t shader_mc = resolve_shader_mc(d->code, d->code_words);
+    if(shader_mc == 0)
+        return -1;
+    uint32_t slot = _staged_slot;
+    _staged_slot = (_staged_slot + 1u) % KARG_SLOT_MAX;
+    write_karg_slot(slot, d->karg, d->karg_bytes);
+    volatile uint32_t *ring = _comp_ring;
+    const uint32_t ring_words = CP_RING_SIZE / 4u;
+    _staged_wptr_before = _ring_wptr;
+    uint32_t abs_start = _ring_wptr;
+    uint32_t off = abs_start & (ring_words - 1u);
+    if(off + LAUNCH_WORDS_MAX + SUBMIT_TAIL_WORDS > ring_words) {
+        uint32_t pad = ring_words - off;
+        if(pad == 1u) {
+            ring[off] = 0xFFFF1000u;
+        } else {
+            ring[off] = 0xC0000000u | (0x10u << 8) | ((pad - 2u) << 16);
+            for(uint32_t i = 1; i < pad; i++)
+                ring[off + i] = 0;
+        }
+        abs_start += pad;
+        off = 0;
+    }
+    uint32_t pos = off;
+    if(flags & BSP_LAUNCH_INVALIDATE)
+        pos = emit_cache_flush(ring, pos);
+    pos = emit_compute_state_l(ring, pos, shader_mc,
+            d->rsrc1, d->rsrc2, d->rsrc3,
+            comp_mc(COMP_KARG_OFF + (uint64_t)slot * KARG_SLOT_BYTES),
+            d->local_x, d->local_y, d->local_z);
+    pos = emit_dispatch_xyz(ring, pos,
+            d->groups_x, d->groups_y, d->groups_z);
+    /* The writeback is only needed before the CPU reads device memory again;
+     * the invalidate in front of every dispatch is not optional: without it
+     * the CP can fetch a stale kernarg and the dispatch never retires. */
+    if(flags & BSP_LAUNCH_WRITEBACK)
+        pos = emit_cache_flush(ring, pos);
+    uint32_t fv = ++_fence_seq;
+    if(fv == 0)
+        fv = ++_fence_seq;
+    pos = emit_release_fence(ring, pos, fv);
+    __sync_synchronize();
+    _ring_wptr = abs_start + (pos - off);
+    _staged_fence = fv;
+    return 0;
+}
+
+static int32_t submit_staged_impl(void) {
+    if(_staged_fence == 0)
+        return -1;
+    volatile uint32_t *fence =
+            (volatile uint32_t *)(_wb_va + MES_WB_FENCE);
+    if(_submitted_fence != 0 &&
+            wait_fence_ge(fence, _submitted_fence, 5000) != 0) {
+        /* the previous dispatch never retired: drop the staged packets so a
+         * later submission cannot pick them up, and forget both fences */
+        _ring_wptr = _staged_wptr_before;
+        _staged_fence = 0;
+        _submitted_fence = 0;
+        return -3;
+    }
+    cp_wptr_write(1, 0, _ring_wptr);
+    _submitted_fence = _staged_fence;
+    _staged_fence = 0;
+    return 0;
+}
+
+static int32_t wait_staged_impl(void) {
+    if(_submitted_fence == 0)
+        return 0;
+    volatile uint32_t *fence =
+            (volatile uint32_t *)(_wb_va + MES_WB_FENCE);
+    int32_t r = wait_fence_ge(fence, _submitted_fence, 5000);
+    _submitted_fence = 0;
+    return r;
+}
+
+int32_t bsp_amdgpu_gpu_launch_staged(const bsp_amdgpu_gpu_launch_t* d,
+        uint32_t flags) {
+    if(bsp_amdgpu_gpu_init() != 0)
+        return -1;
+    gpu_submit_lock();
+    int32_t r = launch_staged_impl(d, flags);
+    gpu_submit_unlock();
+    return r;
+}
+
+int32_t bsp_amdgpu_gpu_submit_staged(void) {
+    if(bsp_amdgpu_gpu_init() != 0)
+        return -1;
+    gpu_submit_lock();
+    int32_t r = submit_staged_impl();
+    gpu_submit_unlock();
+    return r;
+}
+
+int32_t bsp_amdgpu_gpu_wait_staged(void) {
+    if(bsp_amdgpu_gpu_init() != 0)
+        return -1;
+    gpu_submit_lock();
+    int32_t r = wait_staged_impl();
+    gpu_submit_unlock();
+    return r;
 }

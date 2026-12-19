@@ -200,16 +200,23 @@ real hardware with the default 64 KiB GART fragments:
 
 | Metric | Value |
 |---|---|
-| decode | 127.0 tok/s (244 ms / 32 tokens) |
+| decode | 146 tok/s (213 ms / 32 tokens) |
 | pure copy bandwidth | 195.6 GB/s |
 | GART fragment | 64 KiB (`GART_FRAG=4`, default) |
-| 4 KiB comparison | 77.9 tok/s (`GART_FRAG=0`) |
-| 2 MiB comparison | 122.4 tok/s (`GART_FRAG=9`) |
+| 4 KiB comparison | 82 tok/s (`GART_FRAG=0`) |
+| 2 MiB comparison | 150 tok/s (`GART_FRAG=9`) |
 
 The 1 GiB GART aperture keeps ~0.74 GiB of weights resident, while 64 KiB
 fragments keep the weight translations inside the L1 TLB. Fused Q4K merges
 q/k/v and gate/up into a single launch, dropping q4k calls from 3168 to 1888.
 The earlier 512 MiB aperture baseline was ~70.5 tok/s.
+
+Kernels are submitted one at a time, each one only after the previous
+dispatch has retired, but the CPU writes the next submission while the GPU
+runs the current one. A launch measured 14.1 us with a full CPU round trip
+against 8.8 us of GPU-side dispatch, so overlapping that work takes decode
+from 117 to 146 tok/s. The numbers above come from back-to-back runs in one
+session; a cold first run after boot measures about 135 tok/s.
 
 ## Known limits
 
