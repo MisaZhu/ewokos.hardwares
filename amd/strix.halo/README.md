@@ -200,7 +200,7 @@ real hardware with the default 64 KiB GART fragments:
 
 | Metric | Value |
 |---|---|
-| decode | 148 tok/s (210 ms / 32 tokens) |
+| decode | 154 tok/s (771 ms / 120 tokens) |
 | pure copy bandwidth | 195.6 GB/s |
 | GART fragment | 64 KiB (`GART_FRAG=4`, default) |
 | 4 KiB comparison | 82 tok/s (`GART_FRAG=0`) |
@@ -215,8 +215,8 @@ Kernels are submitted one at a time, each one only after the previous
 dispatch has retired, but the CPU writes the next submission while the GPU
 runs the current one. A launch measured 14.1 us with a full CPU round trip
 against 8.8 us of GPU-side dispatch, so overlapping that work takes decode
-from 117 to 148 tok/s. Decode varies between 135 and 148 tok/s from run to
-run with the board's clock state; 2 MiB fragments land in the same band.
+from 117 to 154 tok/s. Decode varies by a few percent from run to run with the
+board's clock state; 2 MiB fragments land in the same band.
 
 ## Known limits
 
