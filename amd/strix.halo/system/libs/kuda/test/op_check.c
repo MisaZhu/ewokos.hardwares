@@ -220,6 +220,100 @@ static int test_q4k(const char *kname)
 }
 
 
+/* Q6_K gemv against the ggml reference decode.  The kernel takes 16 weights
+ * per lane out of 64-bit ql/qh loads, so this pins the lane mapping and the
+ * odd-block-count guard; K=768 gives nb=3, which exercises both. */
+static float half_to_float_test(uint16_t h)
+{
+    uint32_t sign = (uint32_t)(h >> 15) << 31;
+    uint32_t exp = (h >> 10) & 0x1f;
+    uint32_t man = h & 0x3ff;
+    uint32_t bits;
+    if (exp == 0) {
+        if (man == 0) bits = sign;
+        else {
+            int e = -1;
+            do { e++; man <<= 1; } while (!(man & 0x400));
+            bits = sign | ((uint32_t)(127 - 15 - e) << 23) | ((man & 0x3ff) << 13);
+        }
+    } else if (exp == 31) {
+        bits = sign | 0x7f800000u | (man << 13);
+    } else {
+        bits = sign | ((exp + 127 - 15) << 23) | (man << 13);
+    }
+    float f;
+    memcpy(&f, &bits, 4);
+    return f;
+}
+
+static int test_q6k(void)
+{
+    const int N = 3, K = 768, nb = K / 256;
+    size_t wbytes = (size_t)N * nb * 210;
+    uint8_t *W = malloc(wbytes);
+    float *x = malloc((size_t)K * 4), *y = malloc((size_t)N * 4);
+    float *ref = malloc((size_t)N * 4);
+    if (!W || !x || !y || !ref) return 1;
+    for (size_t i = 0; i < wbytes; i++)
+        W[i] = (uint8_t)((i * 7u + 3u) & 0xFFu);
+    /* a random d half can be NaN, which would hide the comparison */
+    for (size_t b = 0; b < (size_t)N * nb; b++) {
+        W[b * 210 + 208] = 0x00;
+        W[b * 210 + 209] = 0x3c;
+    }
+    for (int i = 0; i < K; i++)
+        x[i] = (float)((i % 11) - 5) * 0.25f;
+    for (int r = 0; r < N; r++) {
+        float acc = 0.0f;
+        for (int b = 0; b < nb; b++) {
+            const uint8_t *blk = W + ((size_t)r * nb + b) * 210;
+            float d = half_to_float_test((uint16_t)(blk[208] | (blk[209] << 8)));
+            for (int c = 0; c < 2; c++) {
+                const uint8_t *ql = blk + c * 64;
+                const uint8_t *qh = blk + 128 + c * 32;
+                const int8_t *sc = (const int8_t *)(blk + 192) + c * 8;
+                for (int l = 0; l < 32; l++) {
+                    int is = l / 16;
+                    float q1 = (float)(((ql[l] & 0xF) |
+                               (((qh[l] >> 0) & 3) << 4)) - 32);
+                    float q2 = (float)(((ql[l + 32] & 0xF) |
+                               (((qh[l] >> 2) & 3) << 4)) - 32);
+                    float q3 = (float)(((ql[l] >> 4) |
+                               (((qh[l] >> 4) & 3) << 4)) - 32);
+                    float q4 = (float)(((ql[l + 32] >> 4) |
+                               (((qh[l] >> 6) & 3) << 4)) - 32);
+                    acc += d * (float)sc[is] * q1 * x[b * 256 + c * 128 + l];
+                    acc += d * (float)sc[is + 2] * q2 *
+                           x[b * 256 + c * 128 + l + 32];
+                    acc += d * (float)sc[is + 4] * q3 *
+                           x[b * 256 + c * 128 + l + 64];
+                    acc += d * (float)sc[is + 6] * q4 *
+                           x[b * 256 + c * 128 + l + 96];
+                }
+            }
+        }
+        ref[r] = acc;
+    }
+    CUdeviceptr dW, dx, dy;
+    if (alloc_copy(&dW, W, wbytes) || alloc_copy(&dx, x, (size_t)K * 4) ||
+        alloc_copy(&dy, NULL, (size_t)N * 4)) return 1;
+    CUfunction f;
+    if (kuModuleGetFunction(&f, mod, "q6k_gemv") != KUDA_SUCCESS) {
+        printf("opcheck: q6k_gemv SKIP (absent)\n");
+        kuMemFree(dW); kuMemFree(dx); kuMemFree(dy);
+        free(W); free(x); free(y); free(ref);
+        return 0;
+    }
+    int nn = N, kk = K;
+    void *p[5] = { &dW, &dx, &dy, &nn, &kk };
+    CHECK(kuLaunchKernel(f, 1, 1, 1, 32, 1, 1, 0, 0, p, 0));
+    CHECK(kuMemcpyDtoH(y, dy, (size_t)N * 4));
+    int bad = cmp_f32("q6k_gemv", y, ref, N, 1e-3f);
+    kuMemFree(dW); kuMemFree(dx); kuMemFree(dy);
+    free(W); free(x); free(y); free(ref);
+    return bad != 0;
+}
+
 static int test_argmax(void)
 {
     const int n = 4096;
@@ -360,6 +454,8 @@ int main(int argc, char **argv)
     fails += test_q4k("q4k_gemv");
     printf("opcheck: RUN q4k_gemvr8s1\n");
     fails += test_q4k("q4k_gemvr8s1");
+    printf("opcheck: RUN q6k_gemv\n");
+    fails += test_q6k();
     printf("opcheck: RUN argmax_f32\n");
     fails += test_argmax();
     printf("opcheck: RUN rope_qk\n");
