@@ -2,7 +2,7 @@
  * ev3test.cc - LEGO EV3 driver test suite (widget++ GUI).
  *
  * A multi-level, list-driven tester for every lego.ev3 vdevice driver,
- * modeled on system/xwin/apps/wDemo (a custom List subclass renders the
+ * modeled on system/xwin/apps/utils/wDemo (a custom List subclass renders the
  * menu; selecting an entry drills in, runs an action, or goes back).
  *
  * Navigation (3 levels + back):
