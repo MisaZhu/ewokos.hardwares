@@ -2355,6 +2355,17 @@ static int32_t launch_staged_impl(const bsp_amdgpu_gpu_launch_t* d,
     return 0;
 }
 
+/* Nothing else touches GC registers between two staged submits, so the
+ * doorbell keeps the compute pipe selected and skips the readback that only
+ * guards the deselect; that readback is a PCIe round trip per submission.
+ * wait_staged_impl() puts the default selection back. */
+static void cp_wptr_write_staged(uint32_t wptr) {
+    gc_grbm_select(1, 0, 0, 0);
+    bsp_amdgpu_wreg(_gc0 + 0x1fdfu, wptr);
+    bsp_amdgpu_wreg(_gc0 + 0x1fe0u, 0);
+    __sync_synchronize();
+}
+
 static int32_t submit_staged_impl(void) {
     if(_staged_fence == 0)
         return -1;
@@ -2369,13 +2380,14 @@ static int32_t submit_staged_impl(void) {
         _submitted_fence = 0;
         return -3;
     }
-    cp_wptr_write(1, 0, _ring_wptr);
+    cp_wptr_write_staged(_ring_wptr);
     _submitted_fence = _staged_fence;
     _staged_fence = 0;
     return 0;
 }
 
 static int32_t wait_staged_impl(void) {
+    gc_grbm_select(0, 0, 0, 0);
     if(_submitted_fence == 0)
         return 0;
     volatile uint32_t *fence =
