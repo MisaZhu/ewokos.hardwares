@@ -58,7 +58,39 @@ static void check(const char* name, const uint32_t out[4],
 /* ISETP unused GPR dst [16:24] is don't-care */
 #define DC_ISETP { 0x00ff0000u, 0, 0, 0 }
 
+static void test_hw_profile(void) {
+    const struct nv_hw_profile *p = nv_hw_ga10b();
+    int ok = !strcmp(p->name, "ga10b") && p->version == 1 && p->sm == 87 &&
+             p->resources.warp_lanes == 32 && p->resources.static_shared_bytes == 49152 &&
+             p->resources.allocatable_gprs == 253 && p->resources.reserved_gprs == 2 &&
+             p->resources.declared_gpr_granule == 8 && p->resources.min_declared_gprs == 32 &&
+             p->timing.alu_cycles == 6 && p->timing.predicate_cycles == 13 &&
+             p->timing.conversion_cycles == 17 && p->timing.wide_high_cycles == 13 &&
+             p->timing.imma_cycles == 82 && p->timing.issue_cycles == 1 &&
+             p->timing.lsu_address_slots == 8 && p->timing.predicate_guard_slots == 4 &&
+             p->policy.run_slots == NV_GA10B_SCHEDULE_RUN_SLOTS &&
+             p->policy.load_shadow_slots == 64 && p->policy.shared_load_shadow_slots == 64 &&
+             p->policy.imma_load_pairs == 8 && p->policy.compact_imma_load_pairs == 4 &&
+             p->resources.registers_per_sm == 65536 && p->resources.registers_per_block == 65536 &&
+             p->resources.registers_per_warp_unit == 256 && p->resources.sm_subpartitions == 4 &&
+             p->resources.max_threads_per_block == 1024 && p->resources.max_warps_per_sm == 48 &&
+             p->policy.max_unroll_iterations == NV_GA10B_MAX_UNROLL &&
+             p->policy.max_unroll_iterations_aggressive == NV_GA10B_MAX_UNROLL_AGGRESSIVE;
+    struct nv_hw_profile tuned = *p;
+    tuned.policy.shared_load_shadow_slots = 16;
+    if (nv_hw_load_shadow_slots(&tuned, 0) != 64 ||
+        nv_hw_load_shadow_slots(&tuned, 1) != 16) ok = 0;
+    for (uint32_t r = 0; r <= 253; r++) {
+        uint32_t expected = (r + 2 + 7) & ~7u;
+        if (expected < 32) expected = 32;
+        if (nv_hw_declared_gprs(p, r) != expected) ok = 0;
+    }
+    if (ok) { g_pass++; printf("  PASS GA10B profile and all GPR declaration boundaries\n"); }
+    else { g_fail++; printf("  FAIL GA10B hardware profile\n"); }
+}
+
 int main(void) {
+    test_hw_profile();
     uint32_t w[4];
     uint32_t dc_none[4] = DC_NONE;
     uint32_t dc_isetp[4] = DC_ISETP;

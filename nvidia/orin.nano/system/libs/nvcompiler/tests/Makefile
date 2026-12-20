@@ -19,6 +19,8 @@ all: $(TESTS)
 	@./test_i2fp
 	@./test_lea
 
+$(TESTS) emit_probe: ../nv_hw_profile.h
+
 test_sass_golden: test_sass_golden.c ../nv_sass.c ../nv_sass.h
 	$(CC) $(CFLAGS) test_sass_golden.c ../nv_sass.c -o $@
 

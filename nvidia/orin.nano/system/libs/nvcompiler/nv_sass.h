@@ -25,6 +25,7 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#include "nv_hw_profile.h"
 
 #ifdef __cplusplus
 extern "C" {

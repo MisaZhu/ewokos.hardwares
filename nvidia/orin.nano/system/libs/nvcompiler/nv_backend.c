@@ -48,12 +48,12 @@ static struct nir_shader_compiler_options s_options = {
      * unrolled iteration (plus a residual loop); each if consumes a BSSY/BSYNC
      * barrier register and GA10B has only 16.  Keep the unroll factor small so
      * an unrolled cascade plus real nesting stays within the barrier budget. */
-    .max_unroll_iterations = 4,
+    .max_unroll_iterations = NV_GA10B_MAX_UNROLL,
     /* Exact-trip-count loops whose body is straight-line indirect loads unroll
      * fully so the loads can issue back-to-back; GA10B needs many outstanding
      * LDGs to reach DRAM bandwidth.  The default 4 with LOOP_UNROLL_LIMIT 26
      * caps the cost at 104 and rejects the ~800-cost 32-trip inner loop. */
-    .max_unroll_iterations_aggressive = 64,
+    .max_unroll_iterations_aggressive = NV_GA10B_MAX_UNROLL_AGGRESSIVE,
 };
 
 const struct nir_shader_compiler_options *nv_be_nir_options(void) {
@@ -61,7 +61,7 @@ const struct nir_shader_compiler_options *nv_be_nir_options(void) {
 }
 
 /* ---- context ------------------------------------------------------------ */
-#define NV_GPR_LIMIT   253   /* R0..R252: the top two declared GPRs are the hardware's */
+#define NV_GPR_LIMIT   NV_GA10B_ALLOCATABLE_GPRS
 #define NV_NUM_SCRATCH 4     /* R0..R3: per-instruction temporaries */
 /* R4 holds the constant 1 for the whole kernel: ssbo_addr_pair widens a
  * 32-bit byte offset with IMAD.WIDE off*1+base, and without a pinned 1 it
@@ -215,14 +215,14 @@ static nv_ctrl ct_make(int has_dst, int has_src, int delay) {
     k.delay = (uint8_t)delay;
     return k;
 }
-static nv_ctrl ct_alu(void)   { return ct_make(1, 1, 6); }
+static nv_ctrl ct_alu(void)   { return ct_make(1, 1, nv_hw_ga10b()->timing.alu_cycles); }
 /* MUFU (EX2/LG2/RCP/RSQ/SQRT/SIN/COS) is a variable-latency unit like memory:
  * a fixed ALU delay lets the consumer read the destination before the result
  * lands, which silently yields the register's previous occupant. */
 static nv_ctrl ct_mio(void) {
     nv_ctrl k = nv_ctrl_none();
     k.wt_mask = g_mem_pending ? 0x20 : 0;
-    k.wr_bar = 5; k.rd_bar = 5; k.delay = 6;
+    k.wr_bar = 5; k.rd_bar = 5; k.delay = nv_hw_ga10b()->timing.alu_cycles;
     g_mem_pending = 1;
     return k;
 }
@@ -232,16 +232,16 @@ static nv_ctrl ct_shfl(unsigned slot) {
     k.wt_mask = slot ? 0 : 0x20;
     k.wr_bar = 5 - slot;
     k.rd_bar = slot ? 0 : 5;
-    k.delay = 2; k.yld = 1;
+    k.delay = nv_hw_ga10b()->timing.shuffle_issue_cycles; k.yld = 1;
     g_mem_pending = 1;
     return k;
 }
-static nv_ctrl ct_pred(void)  { return ct_make(1, 1, 13); }
-static nv_ctrl ct_nosrc(void) { return ct_make(1, 0, 6); }
+static nv_ctrl ct_pred(void)  { return ct_make(1, 1, nv_hw_ga10b()->timing.predicate_cycles); }
+static nv_ctrl ct_nosrc(void) { return ct_make(1, 0, nv_hw_ga10b()->timing.alu_cycles); }
 static nv_ctrl ct_store(void) {
     nv_ctrl k = nv_ctrl_none();
     k.wt_mask = 0x20;
-    k.rd_bar = 5; k.delay = 4;
+    k.rd_bar = 5; k.delay = nv_hw_ga10b()->timing.store_issue_cycles;
     g_mem_pending = 1;
     return k;
 }
@@ -255,14 +255,14 @@ static nv_ctrl ct_mem(void) {
      * address first; wr_bar (data, slow) and rd_bar (address read, fast) must
      * not share a counter. */
     k.wt_mask = 0;
-    k.wr_bar = 5; k.rd_bar = 0; k.delay = 6;
+    k.wr_bar = 5; k.rd_bar = 0; k.delay = nv_hw_ga10b()->timing.alu_cycles;
     g_mem_pending = 1;
     return k;
 }
 static nv_ctrl ct_branch(void) {
     nv_ctrl k = nv_ctrl_none();
     k.wt_mask = 0x20;
-    k.delay = 5; k.yld = 1;
+    k.delay = nv_hw_ga10b()->timing.branch_issue_cycles; k.yld = 1;
     return k;
 }
 static nv_ctrl ct_sync(int delay) {
@@ -3360,7 +3360,7 @@ static int iv_cmp(const void* a, const void* b) {
 static int alloc_run(nv_ctx* c, unsigned n, unsigned align) {
     if (align < 1) align = 1;
     int r0 = (c->first_alloc + (int)align - 1) & ~((int)align - 1);
-    for (int r = r0; r + (int)n <= NV_GPR_LIMIT; r += (int)align) {
+    for (int r = r0; r + (int)n <= (int)nv_hw_ga10b()->resources.allocatable_gprs; r += (int)align) {
         unsigned k = 0;
         while (k < n && !c->used[r + k]) k++;
         if (k < n) {
@@ -5808,7 +5808,9 @@ static void group_imma_loads(nir_shader* nir, bool dynamic, nir_block* packed) {
                     (nir_intrinsic_access(ld) & ACCESS_VOLATILE)) { first = NULL; continue; }
                 int32_t offset;
                 nir_def *d = peel_const_offset(ld->src[1].ssa, &offset);
-                unsigned limit = block == packed || (dynamic && ld->intrinsic == nir_intrinsic_load_global_offset) ? 4 : 8;
+                const struct nv_hw_profile *hw = nv_hw_ga10b();
+                unsigned limit = block == packed || (dynamic && ld->intrinsic == nir_intrinsic_load_global_offset) ?
+                                 hw->policy.compact_imma_load_pairs : hw->policy.imma_load_pairs;
                 if (!first || base != d || first->intrinsic != ld->intrinsic ||
                     first->src[0].ssa != ld->src[0].ssa || n >= limit) {
                     first = ld; last = p; base = d; n = 1; pairs = 0;
@@ -6512,7 +6514,7 @@ static bool lower(nir_shader* nir, bool* compact, bool* mixed) {
     /* sm_87 caps static shared at 48KB; a private array promoted to a
      * per-thread shared slice can silently push a kernel past it, and the
      * resulting cubin traps at launch instead of failing to build. */
-    if (nir->info.shared_size > 49152)
+    if (nir->info.shared_size > nv_hw_ga10b()->resources.static_shared_bytes)
         return false;
     nir_lower_vars_to_ssa(nir);
     nir_lower_system_values(nir);
@@ -7225,7 +7227,9 @@ bool nv_be_compile_compute(nir_shader* cs, struct nv_be_result* res,
     nv_ctx* c = calloc(1, sizeof(*c));
     c->store_guard = -1;
     c->mixed_weights = mixed;
-    c->bp_cap = mixed ? 4 : compact ? 2 : 8;
+    const struct nv_hw_profile *hw = nv_hw_ga10b();
+    c->bp_cap = mixed ? hw->policy.mixed_address_pairs :
+                compact ? hw->policy.compact_address_pairs : hw->policy.address_pairs;
     nv_asm* asmb = malloc(sizeof(*asmb));
     nv_asm_init(asmb);
     c->out = asmb;
@@ -7260,10 +7264,7 @@ bool nv_be_compile_compute(nir_shader* cs, struct nv_be_result* res,
         /* GA10B SM allocates GPRs per warp in granules with a minimum; a
          * declaration below the floor stalls CTA launch (SKED pc=0).  Round
          * up to a multiple of 8, minimum 32 (nvcc kernels never declare less). */
-        uint32_t ng = (uint32_t)c->max_reg + 2;
-        ng = (ng + 7u) & ~7u;
-        if (ng < 32u) ng = 32u;
-        res->meta.num_gprs = ng;
+        res->meta.num_gprs = nv_hw_declared_gprs(hw, (uint32_t)c->max_reg);
         res->meta.shared_bytes = nir->info.shared_size;
         res->meta.local_bytes = nir->scratch_size;
         res->meta.local_size[0] = nir->info.workgroup_size[0];

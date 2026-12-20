@@ -980,7 +980,7 @@ static void s2sets(const uint32_t w[4], uint64_t rd[4], uint64_t wr[4],
 }
 /* Minimum issue spacing. Also keeps the slot-counted LSU and predicate
  * spacing guards meaningful in cycles once stalls are demand-driven. */
-#define S2_FLOOR 1
+#define S2_FLOOR ((int)nv_hw_ga10b()->timing.issue_cycles)
 enum { S2_DEFAULT, S2_U4, S2_U8 };
 
 /* Replay the emitter's scoreboard protocol, then set each stall to what the
@@ -988,11 +988,12 @@ enum { S2_DEFAULT, S2_U4, S2_U8 };
 /* Returns the barrier mask still outstanding at the run exit.  Loads get
  * distinct write scoreboards so a consumer waits only for the loads it reads;
  * with one shared scoreboard every wait drains the whole load pipeline. */
-static unsigned s2retime(uint32_t w[96][4], const int cls[96], unsigned n,
-                         const uint64_t rd[96][4], const uint64_t wr[96][4],
-                         const unsigned rdp[96], const unsigned wrp[96],
+static unsigned s2retime(uint32_t w[NV_GA10B_SCHEDULE_RUN_SLOTS][4], const int cls[NV_GA10B_SCHEDULE_RUN_SLOTS], unsigned n,
+                         const uint64_t rd[NV_GA10B_SCHEDULE_RUN_SLOTS][4], const uint64_t wr[NV_GA10B_SCHEDULE_RUN_SLOTS][4],
+                         const unsigned rdp[NV_GA10B_SCHEDULE_RUN_SLOTS], const unsigned wrp[NV_GA10B_SCHEDULE_RUN_SLOTS],
                          unsigned entry_wait, int grouped, int* valid) {
     *valid = 1;
+    const struct nv_hw_profile *hw = nv_hw_ga10b();
     int rdy[256], prdy[8];
     for (int t = 0; t < 256; t++) rdy[t] = -64;
     for (int t = 0; t < 8; t++) prdy[t] = -64;
@@ -1069,7 +1070,8 @@ static unsigned s2retime(uint32_t w[96][4], const int cls[96], unsigned n,
         nv_set_field(w[q], 113, 116, rdb);
         nv_set_field(w[q], 116, 122, wt);
         T = issue;
-        int lat = cls[q] == 1 ? 13 : cls[q] == 2 ? 0 : cls[q] == 4 ? 17 : 6;
+        int lat = cls[q] == 1 ? hw->timing.predicate_cycles : cls[q] == 2 ? 0 :
+                  cls[q] == 4 ? hw->timing.conversion_cycles : hw->timing.alu_cycles;
         unsigned op = s2f(w[q], 0, 9);
         unsigned dst = s2f(w[q], 16, 24);
         for (int t = 0; t < 4; t++) {
@@ -1078,12 +1080,12 @@ static unsigned s2retime(uint32_t w[96][4], const int cls[96], unsigned n,
                 int b = __builtin_ctzll(m); m &= m - 1;
                 int r = t * 64 + b;
                 /* IMAD.WIDE carries into the high half a cycle later */
-                int l = (op == 0x025 && (unsigned)r == dst + 1) ? 13 : lat;
+                int l = (op == 0x025 && (unsigned)r == dst + 1) ? hw->timing.wide_high_cycles : lat;
                 if (r < 256) rdy[r] = T + l;
             }
         }
         for (int b = 0; b < 8; b++)
-            if (wrp[q] >> b & 1) prdy[b] = T + 13;
+            if (wrp[q] >> b & 1) prdy[b] = T + hw->timing.predicate_cycles;
         if (cls[q] == 2)
             for (int t = 0; t < 4; t++) pend[wrb][t] |= wr[q][t];
         else
@@ -1096,7 +1098,7 @@ static unsigned s2retime(uint32_t w[96][4], const int cls[96], unsigned n,
             if (pend[b][t]) outmask |= 1u << b;
     /* Values consumed after the run must also be ready by the time the
      * successor issues, so the exit stall covers every live-out result. */
-    int exitdelay = 6;
+    int exitdelay = hw->timing.alu_cycles;
     for (unsigned q = 0; q < n; q++) {
         for (int t = 0; t < 4; t++) {
             uint64_t m = wr[q][t];
@@ -1245,6 +1247,7 @@ static void prefetch_quant_vectors(nv_asm* a, const unsigned char* pinned) {
 /* Delay assignment does not reorder, so only real control flow bounds a
  * straight line -- not SHFL/IMMA/BAR, which bound the movable runs. */
 void nv_retime_straight(nv_asm* a) {
+    const struct nv_hw_profile *hw = nv_hw_ga10b();
     int has_imma = 0;
     unsigned char pinned[NV_ASM_MAX_INSTR];
     memset(pinned, 0, a->n);
@@ -1323,10 +1326,10 @@ void nv_retime_straight(nv_asm* a) {
             }
             unsigned dst = s2f(w, 16, 24);
             int lat;
-            if (op == 0x037) lat = 82;
-            else if (cls == 1) lat = 13;
-            else if (cls == 4) lat = 17;
-            else if (cls == 0) lat = 6;
+            if (op == 0x037) lat = hw->timing.imma_cycles;
+            else if (cls == 1) lat = hw->timing.predicate_cycles;
+            else if (cls == 4) lat = hw->timing.conversion_cycles;
+            else if (cls == 0) lat = hw->timing.alu_cycles;
             else lat = 0;
             if (cls >= 0) {
                 for (int t = 0; t < 4; t++) {
@@ -1334,19 +1337,19 @@ void nv_retime_straight(nv_asm* a) {
                     while (m) {
                         int b = __builtin_ctzll(m); m &= m - 1;
                         int r = t * 64 + b;
-                        int l = (op == 0x025 && (unsigned)r == dst + 1) ? 13 : lat;
+                        int l = (op == 0x025 && (unsigned)r == dst + 1) ? hw->timing.wide_high_cycles : lat;
                         if (r < 256) rdy[r] = T + l;
                     }
                 }
                 for (int b = 0; b < 8; b++)
-                    if (wrp >> b & 1) prdy[b] = T + 13;
+                    if (wrp >> b & 1) prdy[b] = T + hw->timing.predicate_cycles;
             } else if (s2_has_dst(op) && dst < 255) {
                 /* Grouped shuffles use a write scoreboard, not a fixed ALU latency. */
                 const uint32_t* next = q + 1 < n ? a->w[i + q + 1] : NULL;
                 int grouped = s2f(w, 0, 16) == 0x7f89 && s2f(w, 110, 113) < 6 &&
                               (s2f(w, 113, 116) == 0 || (next && s2f(next, 0, 16) == 0x7f89 &&
                                                         s2f(next, 113, 116) == 0));
-                rdy[dst] = T + (grouped ? 0 : 6);
+                rdy[dst] = T + (grouped ? 0 : hw->timing.alu_cycles);
             }
         }
         int exit = T + (int)s2f(a->w[j - 1], 105, 109);
@@ -1444,6 +1447,8 @@ static int order_fragment_pairs(const nv_asm* a, const unsigned char* pinned, un
 }
 
 void nv_schedule_runs(nv_asm* a) {
+    const struct nv_hw_profile *hw = nv_hw_ga10b();
+    const unsigned run = hw->policy.run_slots;
     unsigned char pinned[NV_ASM_MAX_INSTR];
     memset(pinned, 0, a->n);
     for (unsigned i = 0; i < a->npatch; i++)
@@ -1458,7 +1463,7 @@ void nv_schedule_runs(nv_asm* a) {
             chunk = 0; i++; continue;
         }
         unsigned j = i;
-        while (j < a->n && j - i < 96 && !pinned[j] &&
+        while (j < a->n && j - i < run && !pinned[j] &&
                s2class(s2f(a->w[j], 0, 9)) >= 0) j++;
         unsigned n = j - i;
         unsigned entry_wait = chunk ? s2f(a->w[i], 116, 122) : 0u;
@@ -1468,9 +1473,9 @@ void nv_schedule_runs(nv_asm* a) {
             if (pw == 5 || pr == 5) entry_wait = 0x20u;
         }
         if (n < 3) { chunk = 0; i = j; continue; }
-        uint64_t rd[96][4], wr[96][4];
-        unsigned rdp[96], wrp[96];
-        int cls[96];
+        uint64_t rd[NV_GA10B_SCHEDULE_RUN_SLOTS][4], wr[NV_GA10B_SCHEDULE_RUN_SLOTS][4];
+        unsigned rdp[NV_GA10B_SCHEDULE_RUN_SLOTS], wrp[NV_GA10B_SCHEDULE_RUN_SLOTS];
+        int cls[NV_GA10B_SCHEDULE_RUN_SLOTS];
         for (unsigned k = 0; k < n; k++) {
             s2sets(a->w[i + k], rd[k], wr[k], &rdp[k], &wrp[k]);
             cls[k] = s2class(s2f(a->w[i + k], 0, 9));
@@ -1479,8 +1484,8 @@ void nv_schedule_runs(nv_asm* a) {
         if (j < a->n && !pinned[j] && s2f(a->w[j], 0, 16) == 0x7237 &&
             s2f(a->w[j], 72, 88) == 0x7844 && s2f(a->w[j], 105, 109) == 8)
             weight = s2_weight_base(a->w + i, n, wr);
-        unsigned char done[96]; memset(done, 0, n);
-        unsigned order[96], no = 0;
+        unsigned char done[NV_GA10B_SCHEDULE_RUN_SLOTS]; memset(done, 0, n);
+        unsigned order[NV_GA10B_SCHEDULE_RUN_SLOTS], no = 0;
         while (no < n) {
             int best = -1; long bestscore = LONG_MIN;
             for (unsigned k = 0; k < n; k++) {
@@ -1498,12 +1503,12 @@ void nv_schedule_runs(nv_asm* a) {
                 if (ok) {
                     for (unsigned q = 0; q < no && ok; q++) {
                         unsigned p = order[q];
-                        if (cls[p] == 2 && no - q < 8) {
+                        if (cls[p] == 2 && no - q < hw->timing.lsu_address_slots) {
                             for (int t = 0; t < 4; t++)
                                 if (wr[k][t] & rd[p][t]) ok = 0;
                         }
                         /* predicate reach exceeds its 13-cycle stall */
-                        if (cls[p] == 1 && no - q < 4 &&
+                        if (cls[p] == 1 && no - q < hw->timing.predicate_guard_slots &&
                             ((rdp[k] | wrp[k]) & wrp[p])) ok = 0;
                     }
                 }
@@ -1517,17 +1522,19 @@ void nv_schedule_runs(nv_asm* a) {
                 for (unsigned q = no; q-- > 0; ) {
                     unsigned p = order[q];
                     unsigned dist = no - q;
-                    unsigned win = cls[p] == 2 ? 64 : 6;
+                    unsigned win = cls[p] == 2 ?
+                        nv_hw_load_shadow_slots(hw, s2f(a->w[i + p], 0, 9) == 0x184) :
+                        hw->timing.alu_cycles;
                     if (dist > win) break;
-                    long pen = 1000 * (long)(win + 1 - dist);
+                    long pen = hw->policy.dependency_penalty * (long)(win + 1 - dist);
                     for (int t = 0; t < 4; t++)
                         if (rd[k][t] & wr[p][t]) score -= pen;
                     if (rdp[k] & wrp[p]) score -= pen;
                 }
                 /* start memory as early as possible: with per-load
                  * scoreboards a batched run of loads overlaps */
-                if (cls[k] == 2) score += 20000;
-                if (k == weight) score += 10000;
+                if (cls[k] == 2) score += hw->policy.load_priority;
+                if (k == weight) score += hw->policy.weight_priority;
                 score -= (long)k;
                 if (score > bestscore) { bestscore = score; best = (int)k; }
             }
@@ -1537,10 +1544,10 @@ void nv_schedule_runs(nv_asm* a) {
         }
         if (no == n) {
             int group = weight < n ? S2_U4 : S2_DEFAULT;
-            if (!chunk && n < 96 && j < a->n && s2f(a->w[j], 0, 16) == 0x7237 &&
+            if (!chunk && n < run && j < a->n && s2f(a->w[j], 0, 16) == 0x7237 &&
                 s2f(a->w[j], 72, 88) == 0x404c && s2f(a->w[j], 64, 72) == NV_RZ &&
                 order_fragment_pairs(a, pinned, j, n, order, rd, wr)) group = S2_U8;
-            uint32_t tmp[96][4];
+            uint32_t tmp[NV_GA10B_SCHEDULE_RUN_SLOTS][4];
             for (unsigned k = 0; k < n; k++)
                 memcpy(tmp[k], a->w[i + order[k]], 16);
             /* Rejected schedules must leave original order and controls intact. */
@@ -1553,34 +1560,34 @@ void nv_schedule_runs(nv_asm* a) {
             unsigned brdp, bwrp;
             /* Stalls and entry waits do not replace slot-counted guards.
              * Check the previous (possibly rejected) chunk's actual tail. */
-            for (unsigned d = 1; chunk && d < 8 && valid; d++) {
+            for (unsigned d = 1; chunk && d < hw->timing.lsu_address_slots && valid; d++) {
                 int bc = s2class(s2f(a->w[i - d], 0, 9));
                 s2sets(a->w[i - d], brd, bwr, &brdp, &bwrp);
-                for (unsigned k = 0; k < n && d + k < 8; k++) {
+                for (unsigned k = 0; k < n && d + k < hw->timing.lsu_address_slots; k++) {
                     if (bc == 2)
                         for (int t = 0; t < 4; t++)
                             if (wr[k][t] & brd[t]) valid = 0;
-                    if (bc == 1 && d + k < 4 &&
+                    if (bc == 1 && d + k < hw->timing.predicate_guard_slots &&
                         ((rdp[k] | wrp[k]) & bwrp)) valid = 0;
                 }
             }
             /* Also protect the original successor prefix: if its candidate
              * fails or is too short, that prefix remains in place. */
-            for (unsigned k = 0; n == 96 && k < 7 && j + k < a->n && valid; k++) {
+            for (unsigned k = 0; n == run && k + 1 < hw->timing.lsu_address_slots && j + k < a->n && valid; k++) {
                 if (pinned[j + k] || s2class(s2f(a->w[j + k], 0, 9)) < 0) break;
                 s2sets(a->w[j + k], brd, bwr, &brdp, &bwrp);
-                for (unsigned d = 1; d + k < 8; d++) {
+                for (unsigned d = 1; d + k < hw->timing.lsu_address_slots; d++) {
                     unsigned p = n - d;
                     if (cls[p] == 2)
                         for (int t = 0; t < 4; t++)
                             if (bwr[t] & rd[p][t]) valid = 0;
-                    if (cls[p] == 1 && d + k < 4 &&
+                    if (cls[p] == 1 && d + k < hw->timing.predicate_guard_slots &&
                         ((brdp | bwrp) & wrp[p])) valid = 0;
                 }
             }
             if (j < a->n) {
                 unsigned guard = s2f(a->w[j], 12, 15);
-                for (unsigned d = 1; guard < 7 && d < 4 && d <= n; d++)
+                for (unsigned d = 1; guard < 7 && d < hw->timing.predicate_guard_slots && d <= n; d++)
                     if (wrp[n - d] & (1u << guard)) valid = 0;
             }
             if (valid) {
@@ -1600,7 +1607,7 @@ void nv_schedule_runs(nv_asm* a) {
                 }
             }
         }
-        chunk = n == 96;
+        chunk = n == run;
         i = j;
     }
 }
@@ -1664,7 +1671,7 @@ static int op_reads_regs(const uint32_t* w, unsigned d, unsigned n) {
  * the emitter's five delay-15 NOPs cover 82 cycles, but moving ALU work into
  * the shadow and collapsing the old stalls must not bring a D consumer below
  * this floor. */
-#define IMMA_D_MIN_LAT 82
+#define IMMA_D_MIN_LAT (nv_hw_ga10b()->timing.imma_cycles)
 
 static unsigned fill_load_slots(nv_asm* a, const uint8_t* blocked);
 
@@ -1749,7 +1756,7 @@ unsigned nv_fill_imma_slots(nv_asm* a) {
             if (j == 0) break;
             j--;
             elapsed += (unsigned)nv_get_field(a->w[j], 105, 109);
-            if (elapsed >= 82) break;
+            if (elapsed >= nv_hw_ga10b()->timing.imma_cycles) break;
         }
         if (!valid) continue;
         unsigned count = 0;
