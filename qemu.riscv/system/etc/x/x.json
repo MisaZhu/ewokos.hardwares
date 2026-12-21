@@ -2,7 +2,7 @@
     "displays": [0],
     "fps": 30,
     "theme": "ewokwm",
-    "xwm": "xwm_ewok",
+    "xwm": "ewok",
     "cursor": "mouse",
     "logo": "/usr/system/icons/xlogo.png",
     "gray_mode": 0,

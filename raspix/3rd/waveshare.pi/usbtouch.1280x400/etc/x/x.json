@@ -1,7 +1,7 @@
 {
     "fps": 60,
     "theme": "misawm",
-    "xwm": "xwm_misa",
+    "xwm": "misa",
     "##cursor": "mouse",
     "#cursor": "none",
     "cursor": "touch",
