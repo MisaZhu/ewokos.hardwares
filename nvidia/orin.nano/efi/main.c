@@ -1558,10 +1558,23 @@ static uint64_t memory_ram_size(void) {
         EFI_MEMORY_DESCRIPTOR* d =
             (EFI_MEMORY_DESCRIPTOR*)((uint8_t*)g_memmap + i * g_memmap_dsize);
         uint64_t start = d->PhysicalStart;
-        uint64_t end = start + d->NumberOfPages * EFI_PAGE_SIZE;
         if (start < ORIN_RAM_BASE || start >= (1ULL << 40))
             continue;
-        if (mem_usable(d->Type) && end > max_end)
+        if (d->NumberOfPages > (~(uint64_t)0 - start) / EFI_PAGE_SIZE)
+            continue;
+        /* RISK / EXPERIMENTAL: include reserved/firmware descriptors so the
+         * tail after the last UEFI usable span (e.g. the 64MiB CPUBL-params
+         * Reserved range) is inside the published DRAM size.  This only sizes
+         * the address window; the kernel BSP experimentally reclaims a bounded
+         * top window (ORIN_TOP_TAIL_WINDOW in hw_info_arch.c) and excludes
+         * known SNOC-firewalled MB1 CO blocks.  UEFI/Linux still reserve that
+         * tail, so firmware conflicts are possible. */
+        if (d->Type == EfiUnusableMemory ||
+                d->Type == EfiMemoryMappedIO ||
+                d->Type == EfiMemoryMappedIOPortSpace)
+            continue;
+        uint64_t end = start + d->NumberOfPages * EFI_PAGE_SIZE;
+        if (end > max_end)
             max_end = end;
     }
     if (max_end <= ORIN_RAM_BASE)

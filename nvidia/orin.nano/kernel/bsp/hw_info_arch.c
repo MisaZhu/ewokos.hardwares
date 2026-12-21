@@ -228,7 +228,8 @@ void arch_kernel_core_range(ewokos_addr_t* base, ewokos_addr_t* top) {
 /* The page allocator excludes every firmware/device reservation. DMA and SHM
    pages remain in the general heap and are claimed on demand. */
 #define ORIN_MAX_EXCL (ORIN_MAX_RESV + 8)
-static uint32_t memory_exclusions(orin_mem_range_t* ex) {
+static uint32_t memory_exclusions(orin_mem_range_t* ex,
+        ewokos_addr_t skip_resv_from) {
     uint32_t n = 0;
 #define ADD_EXCL(b, s) do { \
         ewokos_addr_t _b = (b); \
@@ -255,8 +256,14 @@ static uint32_t memory_exclusions(orin_mem_range_t* ex) {
         ADD_EXCL(orin_fb_base, orin_fb_size);
     if (_bi_valid) {
         for (uint32_t i = 0; i < _bi.resv_count &&
-                i < ORIN_MAX_RESV; i++)
+                i < ORIN_MAX_RESV; i++) {
+            /* Ranges inside the experimental top reclaim tail are published
+             * as allocatable below, so do not punch them back out here. */
+            if (skip_resv_from != 0 &&
+                    _bi.resv[i].base >= skip_resv_from)
+                continue;
             ADD_EXCL(_bi.resv[i].base, _bi.resv[i].size);
+        }
     }
     /* Firmware carveout allocated by MB1/BCT.  The 0xbe000000 TZDRAM
      * carveout is a hole in the UEFI memory map (and must also stay out of
@@ -265,6 +272,29 @@ static uint32_t memory_exclusions(orin_mem_range_t* ex) {
      * carveout is reported usable by UEFI and board-tested readable/writable
      * after ExitBootServices, so it stays allocatable. */
     ADD_EXCL(0x0be000000ULL, 0x04000000ULL);
+    /* Top-tail reclaim hardening: these MB1 CO blocks above 0x26b5a0000 are
+     * SNOC-firewalled (first-page read probes faulted with Carveout
+     * Uncorrectable); the remaining tail blocks stay allocatable. */
+    static const orin_mem_range_t tail_protected[] = {
+        {0x026b900000ULL, 0x026ba00000ULL}, /* CO:27 */
+        {0x026bc00000ULL, 0x026bd00000ULL}, /* CO:08 */
+        {0x026bd00000ULL, 0x026be00000ULL}, /* CO:05 */
+        {0x026be00000ULL, 0x026c000000ULL}, /* CO:23 */
+        {0x026c000000ULL, 0x026c100000ULL}, /* CO:01 */
+        {0x026c180000ULL, 0x026c400000ULL}, /* CO:19 */
+        {0x026c400000ULL, 0x026c800000ULL}, /* CO:33 */
+        {0x026d000000ULL, 0x026d800000ULL}, /* CO:06 */
+        {0x026d800000ULL, 0x026e000000ULL}, /* CO:03 */
+        {0x026e000000ULL, 0x0270000000ULL}, /* CO:35 */
+        {0x0270000000ULL, 0x0272000000ULL}, /* CO:24 */
+        {0x0274000000ULL, 0x0276000000ULL}, /* CO:20 */
+        {0x0276000000ULL, 0x0277000000ULL}, /* CO:22 */
+        {0x0277000000ULL, 0x0277800000ULL}, /* CO:02 */
+        {0x0277800000ULL, 0x0277c00000ULL}, /* CO:07 */
+        {0x0277c00000ULL, 0x0277e00000ULL}, /* CO:17 */
+    };
+    for (uint32_t i = 0; i < sizeof(tail_protected) / sizeof(tail_protected[0]); i++)
+        ADD_EXCL(tail_protected[i].base, tail_protected[i].top - tail_protected[i].base);
 
 #undef ADD_EXCL
     return n;
@@ -365,14 +395,64 @@ static int32_t walk_emit_interval(alloc_range_fn fn, ewokos_addr_t range_base,
  * large contiguous runs. */
 #define ORIN_MAX_WALK_SEGS 512
 static orin_mem_range_t _walk_segs[ORIN_MAX_WALK_SEGS];
+/*
+ * RISK / EXPERIMENTAL: manage the top 128MiB below the DRAM top
+ * (0x278000000..0x280000000).  This range is NOT UEFI-declared usable memory:
+ *   - 0x27c000000..0x280000000 (64MiB) is UEFI EfiReservedMemoryType (m161),
+ *     MB1 CO:28 "CPUBL-params" — UEFI/Linux reserve it for firmware;
+ *   - 0x278000000..0x27c000000 (64MiB) is undeclared by UEFI, spanning the
+ *     tail of MB1 CO:15 (30MiB) and all of CO:39 (34MiB), purpose not named
+ *     by firmware logs.
+ * Board tests show CPU read/write works (no SNOC firewall) and EwokOS boots
+ * and services stay up, but firmware may still expect these CO regions on
+ * other paths (device engines, warm reset, SC7/resume).  If GPU/display/audio/
+ * camera or power-state tests fail, first suspect and exclude this window
+ * (e.g. reduce ORIN_TOP_TAIL_WINDOW or drop the synthetic tail segment).
+ */
+#define ORIN_TOP_TAIL_WINDOW (128ULL * 1024ULL * 1024ULL)
+
+/* Highest end of a UEFI-usable descriptor clipped to [base, top).  Used to
+ * locate the tail above the last UEFI usable span that the experimental top
+ * reclaim adds to the allocator. */
+static ewokos_addr_t map_usable_end(ewokos_addr_t base, ewokos_addr_t top) {
+    if (!memory_map_valid())
+        return 0;
+    ewokos_addr_t best = 0;
+    for (uint32_t m = 0; m < _bi.memmap_count; m++) {
+        const orin_efi_memdesc_t* d = (const orin_efi_memdesc_t*)P2V(
+                _bi.memmap_addr + (uint64_t)m * _bi.memmap_dsize);
+        if (!ORIN_MEM_USABLE(d->type) || d->pages == 0)
+            continue;
+        if (d->pages > UINT64_MAX / 4096ULL)
+            continue;
+        ewokos_addr_t b = d->phys_start;
+        ewokos_addr_t e = b + d->pages * 4096ULL;
+        if (e < b)
+            continue;
+        if (b < base)
+            b = base;
+        if (e > top)
+            e = top;
+        if (e > b && e > best)
+            best = e;
+    }
+    return best;
+}
 
 static int32_t walk_alloc_ranges(alloc_range_fn fn, void* ctx) {
-    orin_mem_range_t ex[ORIN_MAX_EXCL];
-    uint32_t n = memory_exclusions(ex);
     ewokos_addr_t base = _sys_info.allocable_phy_mem_base;
     ewokos_addr_t top = _sys_info.allocable_phy_mem_top;
     if (top <= base)
         return 0;
+    ewokos_addr_t usable_top = map_usable_end(base, top);
+    ewokos_addr_t tail_base = usable_top;
+    if (top > ORIN_TOP_TAIL_WINDOW) {
+        ewokos_addr_t win_base = top - ORIN_TOP_TAIL_WINDOW;
+        if (win_base > tail_base)
+            tail_base = win_base;
+    }
+    orin_mem_range_t ex[ORIN_MAX_EXCL];
+    uint32_t n = memory_exclusions(ex, tail_base);
 
     /* insertion sort by base */
     for (uint32_t i = 1; i < n; i++) {
@@ -419,6 +499,22 @@ static int32_t walk_alloc_ranges(alloc_range_fn fn, void* ctx) {
         _walk_segs[segs].base = range_base;
         _walk_segs[segs].top = range_top;
         segs++;
+    }
+
+    /* RISK / EXPERIMENTAL: publish the top-window tail [tail_base, top) as
+     * allocatable even though it is outside the UEFI usable map.  Firewalled
+     * MB1 CO blocks are already excluded via tail_protected[], but the
+     * remaining CPUBL-params Reserved range (CO:28) and unnamed CO:15/CO:39
+     * memory are firmware-owned by convention; see ORIN_TOP_TAIL_WINDOW. */
+    if (map_valid && tail_base >= base && tail_base < top) {
+        if (segs >= ORIN_MAX_WALK_SEGS) {
+            if (walk_emit_interval(fn, tail_base, top, ex, n, ctx) != 0)
+                return -1;
+        } else {
+            _walk_segs[segs].base = tail_base;
+            _walk_segs[segs].top = top;
+            segs++;
+        }
     }
 
     /* sort usable spans, then coalesce touching/overlapping ones */
