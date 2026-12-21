@@ -18,6 +18,11 @@ $(TARGET): $(OBJS) $(BUILD_DIR)/lib/libewoksys.a $(BUILD_DIR)/lib/libwolfssl.a \
 	@if [ ! -f $(TARGET_DIR)/etc/wlan/network.json ]; then \
 		cp network.json $(TARGET_DIR)/etc/wlan/; \
 	fi
+	@# wlan runs as 'sys' (uid 1) and persists the joined network here on
+	@# link-ready; the rootfs provisioning owns /etc as a desktop uid, so the
+	@# config dir/file must be daemon-writable or wcn_config_save() fails EPERM.
+	@chmod 0777 $(TARGET_DIR)/etc/wlan
+	@chmod 0666 $(TARGET_DIR)/etc/wlan/network.json
 
 clean:
 	rm -f $(OBJS) $(OBJS:.o=.d) $(TARGET)
