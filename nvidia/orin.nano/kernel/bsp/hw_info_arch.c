@@ -228,8 +228,7 @@ void arch_kernel_core_range(ewokos_addr_t* base, ewokos_addr_t* top) {
 /* The page allocator excludes every firmware/device reservation. DMA and SHM
    pages remain in the general heap and are claimed on demand. */
 #define ORIN_MAX_EXCL (ORIN_MAX_RESV + 8)
-static uint32_t memory_exclusions(orin_mem_range_t* ex,
-        ewokos_addr_t skip_resv_from) {
+static uint32_t memory_exclusions(orin_mem_range_t* ex) {
     uint32_t n = 0;
 #define ADD_EXCL(b, s) do { \
         ewokos_addr_t _b = (b); \
@@ -254,17 +253,11 @@ static uint32_t memory_exclusions(orin_mem_range_t* ex,
         ADD_EXCL(orin_ramdisk_base, orin_ramdisk_size);
     if (orin_fb_size)
         ADD_EXCL(orin_fb_base, orin_fb_size);
-    if (_bi_valid) {
-        for (uint32_t i = 0; i < _bi.resv_count &&
-                i < ORIN_MAX_RESV; i++) {
-            /* Ranges inside the experimental top reclaim tail are published
-             * as allocatable below, so do not punch them back out here. */
-            if (skip_resv_from != 0 &&
-                    _bi.resv[i].base >= skip_resv_from)
-                continue;
-            ADD_EXCL(_bi.resv[i].base, _bi.resv[i].size);
-        }
-    }
+    /* RISK / EXPERIMENTAL: the loader resv[] list is no longer punched out.
+     * Its ranges (UEFI Reserved / RuntimeServices / ACPI NVS) are reclaimed
+     * as allocatable by map_reclaim_type() below and were board-tested
+     * readable/writable.  Roll back by re-adding the resv[] exclusions here
+     * and removing the extra types in map_reclaim_type(). */
     /* Firmware carveout allocated by MB1/BCT.  The 0xbe000000 TZDRAM
      * carveout is a hole in the UEFI memory map (and must also stay out of
      * the direct map so CPU speculation cannot touch it); touching it trips
@@ -439,6 +432,27 @@ static ewokos_addr_t map_usable_end(ewokos_addr_t base, ewokos_addr_t top) {
     return best;
 }
 
+/*
+ * RISK / EXPERIMENTAL: reclaim board-tested non-usable UEFI descriptors as
+ * well as normal usable memory:
+ *   type 0  EfiReservedMemoryType (m7 33.44MiB, CO:50 2MiB, small blocks)
+ *   type 5/6 EfiRuntimeServicesCode/Data (31.25MiB)
+ *   type 10 EfiACPIMemoryNVS (64KiB)
+ * These regions are outside UEFI-declared usable memory and violate UEFI
+ * ownership conventions (RuntimeServices/Reserved are supposed to be left
+ * alone), but CPU read/write scans and sample write/restore tests passed
+ * without SNOC on the board.  If firmware, device-engine or power-state
+ * regressions appear, remove the extra types here and re-add resv[]
+ * exclusions in memory_exclusions() to restore standard UEFI behavior.
+ */
+static int map_reclaim_type(uint32_t type) {
+    return ORIN_MEM_USABLE(type) ||
+            type == 0 ||   /* EfiReservedMemoryType */
+            type == 5 ||   /* EfiRuntimeServicesCode */
+            type == 6 ||   /* EfiRuntimeServicesData */
+            type == 10;    /* EfiACPIMemoryNVS */
+}
+
 static int32_t walk_alloc_ranges(alloc_range_fn fn, void* ctx) {
     ewokos_addr_t base = _sys_info.allocable_phy_mem_base;
     ewokos_addr_t top = _sys_info.allocable_phy_mem_top;
@@ -452,7 +466,7 @@ static int32_t walk_alloc_ranges(alloc_range_fn fn, void* ctx) {
             tail_base = win_base;
     }
     orin_mem_range_t ex[ORIN_MAX_EXCL];
-    uint32_t n = memory_exclusions(ex, tail_base);
+    uint32_t n = memory_exclusions(ex);
 
     /* insertion sort by base */
     for (uint32_t i = 1; i < n; i++) {
@@ -475,7 +489,7 @@ static int32_t walk_alloc_ranges(alloc_range_fn fn, void* ctx) {
         if (map_valid) {
             orin_efi_memdesc_t* d = (orin_efi_memdesc_t*)P2V(
                     _bi.memmap_addr + (uint64_t)m * _bi.memmap_dsize);
-            if (!ORIN_MEM_USABLE(d->type) || d->pages == 0)
+            if (!map_reclaim_type(d->type) || d->pages == 0)
                 continue;
             if (d->pages > UINT64_MAX / 4096ULL)
                 continue;
