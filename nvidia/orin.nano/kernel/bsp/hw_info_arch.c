@@ -258,13 +258,13 @@ static uint32_t memory_exclusions(orin_mem_range_t* ex) {
                 i < ORIN_MAX_RESV; i++)
             ADD_EXCL(_bi.resv[i].base, _bi.resv[i].size);
     }
-    /* Firmware carveouts allocated by MB1/BCT.  The 0xbe000000 TZDRAM
+    /* Firmware carveout allocated by MB1/BCT.  The 0xbe000000 TZDRAM
      * carveout is a hole in the UEFI memory map (and must also stay out of
-     * the direct map so CPU speculation cannot touch it); the 64 MiB top
-     * carveout at 0x267400000 is mis-reported as usable, so punch it out
-     * explicitly.  Touching either trips the T234 SNOC/firewall. */
+     * the direct map so CPU speculation cannot touch it); touching it trips
+     * the T234 SNOC/firewall.  The 0x267400000..0x26b400000 MB1 CPUBL
+     * carveout is reported usable by UEFI and board-tested readable/writable
+     * after ExitBootServices, so it stays allocatable. */
     ADD_EXCL(0x0be000000ULL, 0x04000000ULL);
-    ADD_EXCL(0x267400000ULL, 0x04000000ULL);
 
 #undef ADD_EXCL
     return n;
@@ -337,6 +337,35 @@ static int32_t walk_emit(alloc_range_fn fn, ewokos_addr_t base,
     return fn(base, top, ctx);
 }
 
+static int32_t walk_emit_interval(alloc_range_fn fn, ewokos_addr_t range_base,
+        ewokos_addr_t range_top, const orin_mem_range_t* ex, uint32_t n,
+        void* ctx) {
+    ewokos_addr_t cur = range_base;
+    for (uint32_t i = 0; i < n; i++) {
+        if (ex[i].top <= cur || ex[i].base >= range_top)
+            continue;
+        if (ex[i].base > cur) {
+            if (walk_emit(fn, cur, ex[i].base, ctx) != 0)
+                return -1;
+        }
+        if (ex[i].top > cur)
+            cur = ex[i].top;
+    }
+    if (cur < range_top) {
+        if (walk_emit(fn, cur, range_top, ctx) != 0)
+            return -1;
+    }
+    return 0;
+}
+
+/* UEFI splits physically contiguous usable RAM across allocation/type
+ * descriptors (e.g. BootServicesCode + BootServicesData + Conventional).
+ * Coalesce those adjacent spans BEFORE inward 16K alignment, otherwise every
+ * 4K-aligned descriptor seam creates a spurious sub-page hole and breaks
+ * large contiguous runs. */
+#define ORIN_MAX_WALK_SEGS 512
+static orin_mem_range_t _walk_segs[ORIN_MAX_WALK_SEGS];
+
 static int32_t walk_alloc_ranges(alloc_range_fn fn, void* ctx) {
     orin_mem_range_t ex[ORIN_MAX_EXCL];
     uint32_t n = memory_exclusions(ex);
@@ -358,6 +387,7 @@ static int32_t walk_alloc_ranges(alloc_range_fn fn, void* ctx) {
 
     int32_t map_valid = memory_map_valid();
     uint32_t ranges = map_valid ? _bi.memmap_count : 1;
+    uint32_t segs = 0;
     for (uint32_t m = 0; m < ranges; m++) {
         ewokos_addr_t range_base = base;
         ewokos_addr_t range_top = top;
@@ -381,21 +411,40 @@ static int32_t walk_alloc_ranges(alloc_range_fn fn, void* ctx) {
                 continue;
         }
 
-        ewokos_addr_t cur = range_base;
-        for (uint32_t i = 0; i < n; i++) {
-            if (ex[i].top <= cur || ex[i].base >= range_top)
-                continue;
-            if (ex[i].base > cur) {
-                if (walk_emit(fn, cur, ex[i].base, ctx) != 0)
-                    return -1;
-            }
-            if (ex[i].top > cur)
-                cur = ex[i].top;
-        }
-        if (cur < range_top) {
-            if (walk_emit(fn, cur, range_top, ctx) != 0)
+        if (segs >= ORIN_MAX_WALK_SEGS) {
+            if (walk_emit_interval(fn, range_base, range_top, ex, n, ctx) != 0)
                 return -1;
+            continue;
         }
+        _walk_segs[segs].base = range_base;
+        _walk_segs[segs].top = range_top;
+        segs++;
+    }
+
+    /* sort usable spans, then coalesce touching/overlapping ones */
+    for (uint32_t i = 1; i < segs; i++) {
+        orin_mem_range_t key = _walk_segs[i];
+        int32_t j = (int32_t)i - 1;
+        while (j >= 0 && _walk_segs[j].base > key.base) {
+            _walk_segs[j + 1] = _walk_segs[j];
+            j--;
+        }
+        _walk_segs[j + 1] = key;
+    }
+    uint32_t merged = 0;
+    for (uint32_t i = 0; i < segs; i++) {
+        orin_mem_range_t s = _walk_segs[i];
+        if (merged > 0 && s.base <= _walk_segs[merged - 1].top) {
+            if (s.top > _walk_segs[merged - 1].top)
+                _walk_segs[merged - 1].top = s.top;
+        } else {
+            _walk_segs[merged++] = s;
+        }
+    }
+    for (uint32_t i = 0; i < merged; i++) {
+        if (walk_emit_interval(fn, _walk_segs[i].base, _walk_segs[i].top,
+                ex, n, ctx) != 0)
+            return -1;
     }
     return 0;
 }
