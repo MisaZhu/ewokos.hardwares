@@ -1,5 +1,7 @@
 {
     "fps": 60,
+    "theme": "ewokwm",
+    "xwm": "xwm_ewok",
     "cursor": "mouse",
     "#cursor": "none",
     "##cursor": "touch",

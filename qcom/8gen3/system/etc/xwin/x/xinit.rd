@@ -1,5 +1,4 @@
-@export XTHEME=misawm
-@/bin/ipcserv /sbin/x/xwm_misa
+#xwm and theme are set by "xwm"/"theme" in /etc/x/x.json, xserverd starts the xwm
 
 @/bin/x/statusbar &
 @/bin/x/xlauncher &

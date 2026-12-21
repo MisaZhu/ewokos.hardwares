@@ -1,5 +1,7 @@
 {
     "fps": 32,
+    "theme": "opencde",
+    "xwm": "xwm_opencde",
     "cursor": "mouse",
     "#cursor": "none",
     "##cursor": "touch",
