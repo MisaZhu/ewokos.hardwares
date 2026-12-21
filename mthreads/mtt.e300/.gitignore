@@ -1,0 +1,11 @@
+# Build outputs for the MTT E300 machine.
+/kernel/*.bin
+/kernel/*.elf
+/kernel/*.asm
+/boot/kernel.bin
+/boot/initramfs.img
+/boot/build/
+/system/build_aarch64/
+**/*.o
+**/*.d
+**/.hw-current

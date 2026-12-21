@@ -1,0 +1,23 @@
+CFLAGS += -I./bsp
+
+# Shm/DMA contiguous window reach: all M1000 memory sits above 32GB so DMA
+# masters are 40-bit clean; 2GB matches the E300 bring-up budget.
+CFLAGS += -DCONTIG_PHY_RANGE_DEFAULT='(2ull*GB)'
+
+ARCH_OBJS += $(BSP_DIR)/hw_info_arch.o \
+	$(BSP_DIR)/start.o \
+	$(BSP_DIR)/dbg.o \
+	$(BSP_DIR)/sd.o \
+	$(BSP_DIR)/fdt.o \
+	$(BSP_DIR)/uart.o \
+	$(BSP_DIR)/irq.o \
+	$(BSP_DIR)/timer.o \
+	$(BSP_DIR)/gic_v3.o \
+	$(BSP_DIR)/early_vectors.o \
+	$(BSP_DIR)/e300_image_header.o \
+	$(BSP_DIR)/core.o
+
+ifeq ($(SMP),yes)
+ARCH_OBJS += $(BSP_DIR)/ipi.o \
+	$(BSP_DIR)/smccc-call.o
+endif
