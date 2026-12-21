@@ -1,6 +1,7 @@
 #ifndef QCOM8GEN3_MDT_LOAD_H
 #define QCOM8GEN3_MDT_LOAD_H
 #include <stdint.h>
+#include <string.h>
 
 typedef struct {
     uint32_t p_type, p_offset, p_vaddr, p_paddr;
@@ -34,7 +35,11 @@ static inline int qcom8gen3_mdt_validate_loads(uint32_t image_size,
 }
 
 /* Match qcom_mdt_load_no_init(): copy file bytes, zero each segment's BSS,
- * and preserve bytes outside PT_LOAD ranges. Never write hash-only metadata. */
+ * and preserve bytes outside PT_LOAD ranges. Never write hash-only metadata.
+ * The carveout window is Normal-NC RAM (not device registers), so block
+ * copies are safe; the caller's dsb before the SCM call orders them. The
+ * old byte-at-a-time loop took ~2.4s for the ADSP image while holding the
+ * BKL, starving every other core for the whole PAS boot. */
 static inline int qcom8gen3_mdt_stage(volatile uint8_t *destination,
         uint32_t capacity, const uint8_t *image, uint32_t image_size,
         const qcom8gen3_mdt_phdr *ph, uint32_t count, uint64_t base) {
@@ -45,10 +50,12 @@ static inline int qcom8gen3_mdt_stage(volatile uint8_t *destination,
         const qcom8gen3_mdt_phdr *p = &ph[i];
         if (!qcom8gen3_mdt_loadable(p)) continue;
         uint32_t offset = (uint32_t)((uint64_t)p->p_paddr - base);
-        for (uint32_t k = 0; k < p->p_filesz; k++)
-            destination[offset + k] = image[p->p_offset + k];
-        for (uint32_t k = p->p_filesz; k < p->p_memsz; k++)
-            destination[offset + k] = 0;
+        if (p->p_filesz)
+            memcpy((void *)(destination + offset), image + p->p_offset,
+                    p->p_filesz);
+        if (p->p_memsz > p->p_filesz)
+            memset((void *)(destination + offset + p->p_filesz), 0,
+                    p->p_memsz - p->p_filesz);
     }
     return 0;
 }
