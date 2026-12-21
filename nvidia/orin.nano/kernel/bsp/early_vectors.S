@@ -42,7 +42,7 @@ orin_resolve_core_id:
      * MUST be kept: 0x10200 (cluster1) and 0x200 (cluster0) share bits 15:0. */
     and x1, x1, #0xffffff
 
-    ldr x2, =0x90070000            /* ORIN_BOOTINFO_PHYS */
+    ldr x2, =0x80070000            /* ORIN_BOOTINFO_PHYS */
     ldr w3, [x2, #0]               /* ORIN_BOOTINFO_OFF_MAGIC */
     mov w4, #0x4f45
     movk w4, #0x4e52, lsl #16      /* ORIN_BOOTINFO_MAGIC 0x4e524f45 */

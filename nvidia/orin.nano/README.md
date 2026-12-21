@@ -46,9 +46,9 @@ at virtual offset `0x04000000`.
 MB1/MB2 -> TF-A BL31 (EL3, PSCI) -> NVIDIA EDK2 UEFI (EL2)
   -> \EFI\BOOT\BOOTAA64.EFI
      loads \orin\KERNEL.BIN + \orin\INITRAMFS.IMG from the ESP,
-     fills bootinfo at 0x90070000 (magic "EORN", UEFI memory map,
+     fills bootinfo at 0x80070000 (magic "EORN", UEFI memory map,
      reserved regions, ramdisk, GOP fb, DTB /model),
-     ExitBootServices, disables the EL2 MMU, jumps to 0x90080000
+     ExitBootServices, disables the EL2 MMU, jumps to 0x80080000
   -> kernel .init (physical) -> high-half kernel -> /sbin/init
      rootfs=self: keep boot RAMFS, serial rescue shell on /dev/tty0
 ```
@@ -184,9 +184,10 @@ Assumptions to check first on hardware:
 
 - The boot core is whatever UEFI started on; the loader puts it at logical id
   0, which is what the shared kernel's boot path assumes.
-- The kernel window `0x90080000` (RAM base + 256MB) is free DRAM on the
-  production firmware (above the low TZ/OP-TEE carveouts); the loader
-  claims it with AllocatePages and refuses to overwrite live buffers.
+- The kernel window `0x80080000` (RAM base + 512KB, matching the Linux/Tegra
+  Image convention) and the bootinfo page `0x80070000` are claimed with
+  AllocatePages before any file buffers are read; the low 512KB
+  (`0x80000000..0x8007ffff`) is left as the firmware/boot gap.
 - PSCI CPU_ON with the DTB MPIDRs wakes every core the firmware lists (6 on
   the Nano, 8 on an NX 16GB). A DTB the loader cannot parse degrades to the
   boot core alone and says so on the console.

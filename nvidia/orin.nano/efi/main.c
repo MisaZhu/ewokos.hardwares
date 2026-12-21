@@ -21,9 +21,9 @@
 /* Must match machines/nvidia/orin.nano/kernel/config.mk, mkos.lds.S and
  * bsp/hw_arch.h. */
 #define ORIN_RAM_BASE        0x80000000ULL
-#define ORIN_KERNEL_PHYS     0x90080000ULL
-#define ORIN_BOOTINFO_PHYS   0x90070000ULL
-#define ORIN_KERNEL_RESERVE  (4ULL * 1024 * 1024)
+#define ORIN_KERNEL_PHYS     0x80080000ULL
+#define ORIN_BOOTINFO_PHYS   0x80070000ULL
+#define ORIN_KERNEL_RESERVE  (16ULL * 1024 * 1024)
 #define ORIN_BOOTINFO_SIZE   0x10000ULL
 #define ORIN_USABLE_LIMIT    (8ULL * 1024 * 1024 * 1024)
 

@@ -213,14 +213,27 @@ int32_t arch_clone_proc_vm(page_dir_entry_t* vm, page_dir_entry_t* kernel_vm) {
     return 0;
 }
 
+/* Kernel-core physical range: the 64KB bootinfo page just below the image
+ * plus the image, vsyscall/page tables and kmalloc bootstrap carve-out
+ * through KMALLOC_BOOT_END.  The kernel loads at ORIN_KERNEL_PHYS
+ * (0x80080000, RAM base + 512KB) and the weak arch_allocable_phy_base()
+ * default places the heap immediately above this range, so the old prefix
+ * layout is preserved.  The low 0x80000000..0x80070000 gap below bootinfo is
+ * intentionally not reclaimed, matching Linux's first-512KB reservation. */
+void arch_kernel_core_range(ewokos_addr_t* base, ewokos_addr_t* top) {
+    *base = ORIN_BOOTINFO_PHYS;
+    *top = V2P(KMALLOC_BOOT_END);
+}
+
 /* The page allocator excludes every firmware/device reservation. DMA and SHM
    pages remain in the general heap and are claimed on demand. */
+#define ORIN_MAX_EXCL (ORIN_MAX_RESV + 8)
 static uint32_t memory_exclusions(orin_mem_range_t* ex) {
     uint32_t n = 0;
 #define ADD_EXCL(b, s) do { \
         ewokos_addr_t _b = (b); \
         ewokos_addr_t _s = (s); \
-        if (_s != 0 && n < (ORIN_MAX_RESV + 4)) { \
+        if (_s != 0 && n < ORIN_MAX_EXCL) { \
             ex[n].base = _b; \
             ex[n].top = _s > UINT64_MAX - _b ? UINT64_MAX : _b + _s; \
             n++; \
@@ -230,6 +243,12 @@ static uint32_t memory_exclusions(orin_mem_range_t* ex) {
     /* sys_dma is a DMA-reachable range over general RAM, not a carve-out:
        its pages stay in the heap (see arch_dma_range), so they are NOT
        excluded from the allocator. */
+    {
+        ewokos_addr_t cb, ct;
+        arch_kernel_core_range(&cb, &ct);
+        if (ct > cb)
+            ADD_EXCL(cb, ct - cb);
+    }
     if (orin_ramdisk_size)
         ADD_EXCL(orin_ramdisk_base, orin_ramdisk_size);
     if (orin_fb_size)
@@ -239,6 +258,13 @@ static uint32_t memory_exclusions(orin_mem_range_t* ex) {
                 i < ORIN_MAX_RESV; i++)
             ADD_EXCL(_bi.resv[i].base, _bi.resv[i].size);
     }
+    /* Firmware carveouts allocated by MB1/BCT.  The 0xbe000000 TZDRAM
+     * carveout is a hole in the UEFI memory map (and must also stay out of
+     * the direct map so CPU speculation cannot touch it); the 64 MiB top
+     * carveout at 0x267400000 is mis-reported as usable, so punch it out
+     * explicitly.  Touching either trips the T234 SNOC/firewall. */
+    ADD_EXCL(0x0be000000ULL, 0x04000000ULL);
+    ADD_EXCL(0x267400000ULL, 0x04000000ULL);
 
 #undef ADD_EXCL
     return n;
@@ -269,14 +295,14 @@ static int32_t usable_descriptor(uint32_t m, uint64_t* base, uint64_t* top) {
 
 /*
  * DMA-reachable physical range. Board devices (xHCI, DCE) do 32-bit DMA, so
- * dynamic DMA buffers must land below 4GB. The floor stays at
- * allocable_phy_mem_base (a constraint over the general heap, never the
- * kernel core); firmware regions inside that window are already kept out of
- * the heap by kalloc_arch(). GA10B client allocations instead claim high
+ * dynamic DMA buffers must land below 4GB. The floor stays at the kernel
+ * core top (a constraint over the general heap, never the kernel core);
+ * firmware regions inside that window are already kept out of the heap by
+ * kalloc_arch(). GA10B client allocations instead claim high
  * physically-contiguous runs with SYS_ALLOC_PHY_CONTIG.
  */
 void arch_dma_range(ewokos_addr_t* base, ewokos_addr_t* top) {
-    *base = _sys_info.allocable_phy_mem_base;
+    *base = V2P(KMALLOC_BOOT_END);
     *top = _sys_info.allocable_phy_mem_top;
     if(*top > (1ULL << 32))
         *top = (1ULL << 32);
@@ -292,14 +318,32 @@ int32_t arch_reserve_memory_pools(void) {
     return 1;
 }
 
-/* Reclaim UEFI-approved RAM, excluding firmware regions. */
-void kalloc_arch(void) {
-    orin_mem_range_t ex[ORIN_MAX_RESV + 4];
+/* Visit every UEFI-usable RAM span inside the allocable window, with the
+ * firmware exclusions punched out. Both the kernel direct map and the page
+ * allocator must use exactly these ranges: mapping a firewalled carveout as
+ * cacheable lets CPU speculation trip the T234 SNOC RAS firewall. */
+typedef int32_t (*alloc_range_fn)(ewokos_addr_t base, ewokos_addr_t top, void* ctx);
+
+/* Emit only whole CPU pages of usable RAM: UEFI descriptors and exclusion
+ * edges are 4K-aligned while the kernel granule is 16K.  Rounding inward
+ * keeps a 16K page that partly overlaps a reserved/firewalled carveout out
+ * of both the direct map and the page allocator. */
+static int32_t walk_emit(alloc_range_fn fn, ewokos_addr_t base,
+        ewokos_addr_t top, void* ctx) {
+    base = ALIGN_UP(base, PAGE_SIZE);
+    top = ALIGN_DOWN(top, PAGE_SIZE);
+    if (top <= base)
+        return 0;
+    return fn(base, top, ctx);
+}
+
+static int32_t walk_alloc_ranges(alloc_range_fn fn, void* ctx) {
+    orin_mem_range_t ex[ORIN_MAX_EXCL];
     uint32_t n = memory_exclusions(ex);
     ewokos_addr_t base = _sys_info.allocable_phy_mem_base;
     ewokos_addr_t top = _sys_info.allocable_phy_mem_top;
     if (top <= base)
-        return;
+        return 0;
 
     /* insertion sort by base */
     for (uint32_t i = 1; i < n; i++) {
@@ -313,7 +357,6 @@ void kalloc_arch(void) {
     }
 
     int32_t map_valid = memory_map_valid();
-
     uint32_t ranges = map_valid ? _bi.memmap_count : 1;
     for (uint32_t m = 0; m < ranges; m++) {
         ewokos_addr_t range_base = base;
@@ -342,12 +385,40 @@ void kalloc_arch(void) {
         for (uint32_t i = 0; i < n; i++) {
             if (ex[i].top <= cur || ex[i].base >= range_top)
                 continue;
-            if (ex[i].base > cur)
-                kalloc_append(P2V(cur), P2V(ex[i].base));
+            if (ex[i].base > cur) {
+                if (walk_emit(fn, cur, ex[i].base, ctx) != 0)
+                    return -1;
+            }
             if (ex[i].top > cur)
                 cur = ex[i].top;
         }
-        if (cur < range_top)
-            kalloc_append(P2V(cur), P2V(range_top));
+        if (cur < range_top) {
+            if (walk_emit(fn, cur, range_top, ctx) != 0)
+                return -1;
+        }
     }
+    return 0;
+}
+
+static int32_t map_alloc_range(ewokos_addr_t base, ewokos_addr_t top, void* ctx) {
+    page_dir_entry_t* vm = (page_dir_entry_t*)ctx;
+    if (base >= top)
+        return 0;
+    return map_pages(vm, P2V(base), base, top, AP_RW_D, PTE_ATTR_WRBACK);
+}
+
+int32_t arch_map_allocable_pages(page_dir_entry_t* vm) {
+    return walk_alloc_ranges(map_alloc_range, vm);
+}
+
+/* Reclaim UEFI-approved RAM, excluding firmware regions. */
+static int32_t append_alloc_range(ewokos_addr_t base, ewokos_addr_t top, void* ctx) {
+    (void)ctx;
+    if (base < top)
+        kalloc_append(P2V(base), P2V(top));
+    return 0;
+}
+
+void kalloc_arch(void) {
+    (void)walk_alloc_ranges(append_alloc_range, 0);
 }

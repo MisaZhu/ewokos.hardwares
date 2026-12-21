@@ -16,12 +16,12 @@
  */
 
 #define ORIN_RAM_BASE        0x80000000ULL
-#define ORIN_KERNEL_PHYS     0x90080000ULL   /* RAM base + 256MB */
-#define ORIN_BOOTINFO_PHYS   0x90070000ULL   /* 64KB reserved below kernel */
+#define ORIN_KERNEL_PHYS     0x80080000ULL   /* RAM base + 512KB (Linux convention) */
+#define ORIN_BOOTINFO_PHYS   0x80070000ULL   /* 64KB reserved below kernel */
 #define ORIN_BOOTINFO_SIZE   0x10000ULL
 
 /* Early boot maps a 64MB window around the kernel. */
-#define ORIN_EARLY_WIN_BASE  0x90000000ULL
+#define ORIN_EARLY_WIN_BASE  0x80000000ULL
 #define ORIN_EARLY_WIN_SIZE  (64*MB)
 #define ORIN_EARLY_WIN_VOFF  (ORIN_EARLY_WIN_BASE - ORIN_RAM_BASE)
 
