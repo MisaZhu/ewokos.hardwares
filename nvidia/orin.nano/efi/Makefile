@@ -10,6 +10,32 @@
 #   orin/INITRAMFS.IMG      <- initramfs.img
 # The loader also accepts orin/INITRAMFS.IMG.LZ4 (<- initramfs.img.lz4,
 # tried before the plain image); deploy either one, not both.
+#
+# ---------------------------------------------------------------------------
+# Boot-initramfs packing policy (MANDATORY):
+#
+#   The initramfs exists ONLY for:
+#     1) processes strictly required to bring the system up (core/vfsd/sdfsd,
+#        init, serial console/login/session, timer/pipe/null/ramfs daemons),
+#        and
+#     2) dependencies explicitly required by a specific test task.
+#
+#   Do NOT treat the initramfs as a copy of the full rootfs.  Do NOT pack GPU
+#   firmware/cubins, llm, optional drivers, GUI/desktop assets or the full
+#   tool set unless the current test task explicitly needs them.  For every
+#   test image, start from the minimal boot set and add only the files the
+#   named task needs; state that task and the extra files in the change/test
+#   notes.  Full userland payloads belong on the persistent rootfs
+#   (SD/NVMe/NFS), not in the boot RAMFS.
+#
+#   Keep the image as small as the task allows: every reserved RAMFS page is
+#   unavailable to the page allocator.  Test-only minimal profiles (e.g. the
+#   8MiB ext2 image built for memory experiments) must document what was
+#   omitted and how to restore the full image.  The default recipe stages ONLY
+#   the boot-essential baseline below; add test dependencies explicitly with
+#   TASK_FILES="<path relative to SYSTEM_ROOT> ...", DEBUG_TOOLS="...",
+#   WITH_DEBUG_TOOLS=1, or WITH_GPU=1.
+# ---------------------------------------------------------------------------
 
 KERNEL_INPUT = ../kernel/kernel.bin
 SYSTEM_ROOT = ../system/build_aarch64
@@ -19,25 +45,40 @@ INITRAMFS_IMAGE = initramfs.img
 # 16MB: the ext3 journal (-J size=4) needs room; mke2fs rejects a 4MB
 # journal inside an 8MB filesystem.
 INITRAMFS_MB ?= 16
-# SELF_ROOT=1 rewrites the staged kernel.conf rootfs policy to self, so init
-# keeps the boot RAMFS and never switchroots (the packed profile is the
-# serial rescue console).  This bring-up port has no persistent-disk drivers,
-# so self-root is the default.
-SELF_ROOT ?= 1
+# Default packaging boots the root filesystem from external media (the
+# kernel.conf policy, normally rootfs=sd; init falls back to the boot RAMFS
+# serial rescue console only if no persistent rootfs is available).
+# SELF_ROOT=1 is an explicit TEST-ONLY override that rewrites the staged
+# kernel.conf policy to rootfs=self, keeping the boot RAMFS as root and
+# skipping switchroot; use it only for self-root RAMFS test images.
+SELF_ROOT ?= 0
 
 KERNEL_IMAGE = kernel.bin
 
-# GA10B GPU firmware blobs (NVIDIA proprietary, extracted from the L4T
-# nvidia-l4t-firmware deb).  Kept OUTSIDE the repo; packed into the ramfs
-# at /fs/nvidia/ga10b (ga10bd --fw-dir default) only when the dir exists.
+# TASK-SPECIFIC additions copied as-is relative to SYSTEM_ROOT, e.g.
+#   TASK_FILES="bin/llm drivers/orin.nano/ga10bd fs/kuda/ops.cubin"
+# Files are staged at the same path under / in the initramfs.
+TASK_FILES ?=
+# TASK-SPECIFIC (GPU tests only): GA10B GPU firmware blobs (NVIDIA
+# proprietary, extracted from the L4T nvidia-l4t-firmware deb).  Kept OUTSIDE
+# the repo; packed into the ramfs at /fs/nvidia/ga10b (ga10bd --fw-dir
+# default) only when WITH_GPU=1.
 GPU_FW_DIR ?= /Users/tony/work/gpu-fw/ga10b
-# nvcc sm_87 test kernels for `ga10bd compute` (/fs/kuda), when present.
+# TASK-SPECIFIC (GPU kernel tests only): nvcc sm_87 test kernels for
+# `ga10bd compute` (/fs/kuda), packed only when WITH_GPU=1.
 KUDA_CUBIN_DIR ?= ../../../../projects/kuda/cubin
+# GPU task bundle: firmware blobs (/fs/nvidia/ga10b), cubins/kfatbins
+# (/fs/kuda), ga10bd at /drivers/orin.nano/ga10bd and its /bin/ga alias.
+# Off by default; the boot baseline only runs the idle gpud service.
+WITH_GPU ?= 0
 
 INIT_RAMFS_SOURCE = ../system/etc/init.ramfs.rd
-# No /etc/init.rd is packed: the boot RAMFS profile is bootstrap-only and
-# init starts the serial rescue console directly when the rootfs policy is
-# self (see init.c rescue_shell).
+# No /etc/init.rd is packed: default packaging boots the persistent rootfs from
+# external media (init falls back to the serial rescue console on the boot
+# RAMFS when no rootfs backend is available).
+# Boot-essential baseline ONLY: init + core/vfsd/sdfsd/switchroot, serial
+# console/login/session, and the daemons referenced by init.ramfs.rd.  Add
+# task-specific binaries explicitly with TASK_FILES/DEBUG_TOOLS/WITH_GPU=1.
 SYSTEM_FILES = \
 	$(SYSTEM_ROOT)/etc/kernel/kernel.conf \
 	$(SYSTEM_ROOT)/etc/passwd $(SYSTEM_ROOT)/etc/group \
@@ -52,35 +93,35 @@ SYSTEM_FILES = \
 	$(SYSTEM_ROOT)/drivers/orin.nano/uartd \
 	$(SYSTEM_ROOT)/drivers/orin.nano/net \
 	$(SYSTEM_ROOT)/drivers/orin.nano/pcied \
-	$(SYSTEM_ROOT)/drivers/orin.nano/i2cd \
-	$(SYSTEM_ROOT)/drivers/orin.nano/orinmon \
-	$(SYSTEM_ROOT)/drivers/orin.nano/gpiod \
 	$(SYSTEM_ROOT)/drivers/orin.nano/sdprobe \
 	$(SYSTEM_ROOT)/drivers/orin.nano/usbhostd \
 	$(SYSTEM_ROOT)/drivers/orin.nano/hid_keybd \
 	$(SYSTEM_ROOT)/drivers/orin.nano/hid_moused \
-	$(SYSTEM_ROOT)/drivers/orin.nano/usbfat32fsd \
-	$(SYSTEM_ROOT)/drivers/orin.nano/bpmpdiag \
-	$(SYSTEM_ROOT)/drivers/orin.nano/dceprobe \
 	$(SYSTEM_ROOT)/drivers/orin.nano/fand \
-	$(SYSTEM_ROOT)/drivers/orin.nano/vicprobe \
-	$(SYSTEM_ROOT)/drivers/orin.nano/ga10bd \
 	$(SYSTEM_ROOT)/drivers/orin.nano/gpud \
-	$(SYSTEM_ROOT)/drivers/orin.nano/firmware/vic.bin \
-	$(SYSTEM_ROOT)/drivers/orin.nano/firmware/LICENCE.nvidia \
 	$(SYSTEM_ROOT)/drivers/netd \
 	$(SYSTEM_ROOT)/drivers/timerd \
 	$(SYSTEM_ROOT)/drivers/piped $(SYSTEM_ROOT)/drivers/ramfsd \
 	$(SYSTEM_ROOT)/drivers/nulld
 
-# Bring-up debug/inspection utilities for the serial rescue shell: register
-# peek/poke (mmio), kernel state (sysinfo/svcinfo), device commands (devcmd),
-# process/memory/fs inspection.  All are shared basic outputs (~4MB total).
-DEBUG_TOOLS = mmio sysinfo svcinfo devcmd ps top dump elfinfo nvprobe \
+# Optional inspection utilities (rescue shell / bring-up tests).  Empty by
+# default: name only the tools the current test invokes, or set
+# WITH_DEBUG_TOOLS=1 to stage the full bring-up list (~4MB).
+DEBUG_TOOLS ?=
+WITH_DEBUG_TOOLS ?= 0
+FULL_DEBUG_TOOLS = mmio sysinfo svcinfo devcmd ps top dump elfinfo nvprobe \
 	cat ls echo grep find head more wc df mount \
 	uname pwd rm mkdir cp kill killall sleep date clear vi md5sum test reboot \
 	filebench
-SYSTEM_FILES += $(addprefix $(SYSTEM_ROOT)/bin/,$(DEBUG_TOOLS))
+ifeq ($(WITH_DEBUG_TOOLS),1)
+ENGINE_DEBUG_TOOLS = $(FULL_DEBUG_TOOLS) $(DEBUG_TOOLS)
+else
+ENGINE_DEBUG_TOOLS = $(DEBUG_TOOLS)
+endif
+SYSTEM_FILES += $(addprefix $(SYSTEM_ROOT)/bin/,$(ENGINE_DEBUG_TOOLS))
+ifeq ($(WITH_GPU),1)
+SYSTEM_FILES += $(SYSTEM_ROOT)/drivers/orin.nano/ga10bd
+endif
 
 # GUI=1 packs the framebuffer GUI: the display stack (displaymand/fbdisplayd/
 # fontd/consoled), the self-root GUI profile (/etc/init.rd, which init runs
@@ -99,8 +140,10 @@ SYSTEM_FILES += \
 	$(SYSTEM_ROOT)/usr/system/icons/64bits.png
 endif
 
-# X=1 packs the full xwin desktop: instead of the explicit bring-up file list,
-# the ENTIRE built rootfs (basic + usb + gui + xwin + assets) is staged, so
+# TASK-SPECIFIC (full-desktop RAMFS experiments only; NOT a normal test
+# initramfs): X=1 packs the full xwin desktop.  Instead of the explicit
+# bring-up file list, the ENTIRE built rootfs (basic + usb + gui + xwin +
+# assets) is staged, so
 # every desktop binary, theme, icon and font is present without enumerating
 # the xwin asset closure by hand.  Build the system with `make x` first.
 # Bulky app-only data Orin cannot use is trimmed (see the recipe).  X=1
@@ -189,10 +232,16 @@ $(INITRAMFS_IMAGE): FORCE
 	fi
 	@mkdir -p "$(RAMFS_STAGING)/fs/kuda"
 	@cp -p ../system/libs/ga10b/kernels/*.cubin "$(RAMFS_STAGING)/fs/kuda/"
-	@sed -i '' -E 's/^[[:space:]]*rootfs[[:space:]]*=[[:space:]]*[A-Za-z]+.*/rootfs = self/' \
-		"$(RAMFS_STAGING)/etc/kernel/kernel.conf"
-	@grep -q '^rootfs = self' "$(RAMFS_STAGING)/etc/kernel/kernel.conf" || { \
-		echo "ERROR: failed to force rootfs=self in kernel.conf"; exit 1; }
+	@if [ "$(SELF_ROOT)" = 1 ]; then \
+		sed -i '' -E 's/^[[:space:]]*rootfs[[:space:]]*=[[:space:]]*[A-Za-z]+.*/rootfs = self/' \
+			"$(RAMFS_STAGING)/etc/kernel/kernel.conf"; \
+		grep -q '^rootfs = self' "$(RAMFS_STAGING)/etc/kernel/kernel.conf" || { \
+			echo "ERROR: failed to force rootfs=self in kernel.conf"; exit 1; }; \
+	else \
+		grep -Eq '^[[:space:]]*rootfs[[:space:]]*=[[:space:]]*(sd|usb|nvme|auto|net)' \
+			"$(RAMFS_STAGING)/etc/kernel/kernel.conf" || { \
+			echo "ERROR: default initramfs must boot rootfs from external media (not self)"; exit 1; }; \
+	fi
 	@mb=$$(du -sm "$(RAMFS_STAGING)" | cut -f1); mb=$$((mb + 16)); \
 	 echo "==== staging full xwin rootfs ($${mb} MB) ===="; \
 	 dd if=/dev/zero of="$@" bs=1k count=$$((mb * 1024)); \
@@ -204,6 +253,11 @@ else
 $(INITRAMFS_IMAGE): FORCE
 	@missing=0; for f in $(SYSTEM_FILES); do \
 		if [ ! -f "$$f" ]; then echo "ERROR: missing system output $$f"; missing=1; fi; \
+	done; \
+	for f in $(TASK_FILES); do \
+		if [ ! -f "$(SYSTEM_ROOT)/$$f" ]; then \
+			echo "ERROR: missing TASK_FILES entry $(SYSTEM_ROOT)/$$f"; missing=1; \
+		fi; \
 	done; if [ $$missing -ne 0 ]; then \
 		echo "       from the repository root, build the system first: make -C machines/nvidia/orin.nano/system"; \
 		exit 1; \
@@ -218,6 +272,10 @@ $(INITRAMFS_IMAGE): FORCE
 			"$(RAMFS_STAGING)/etc/kernel/kernel.conf"; \
 		grep -q '^rootfs = self' "$(RAMFS_STAGING)/etc/kernel/kernel.conf" || { \
 			echo "ERROR: failed to force rootfs=self in kernel.conf"; exit 1; }; \
+	else \
+		grep -Eq '^[[:space:]]*rootfs[[:space:]]*=[[:space:]]*(sd|usb|nvme|auto|net)' \
+			"$(RAMFS_STAGING)/etc/kernel/kernel.conf" || { \
+			echo "ERROR: default initramfs must boot rootfs from external media (not self)"; exit 1; }; \
 	fi
 	@cp -p "$(SYSTEM_ROOT)/etc/passwd" "$(SYSTEM_ROOT)/etc/group" \
 		"$(RAMFS_STAGING)/etc/"
@@ -231,65 +289,53 @@ $(INITRAMFS_IMAGE): FORCE
 		"$(SYSTEM_ROOT)/bin/session" \
 		"$(SYSTEM_ROOT)/bin/bgrun" \
 		"$(RAMFS_STAGING)/bin/"
-	@for t in $(DEBUG_TOOLS); do \
+	@for t in $(ENGINE_DEBUG_TOOLS); do \
 		cp -p "$(SYSTEM_ROOT)/bin/$$t" "$(RAMFS_STAGING)/bin/"; done
-	@cp -p "$(SYSTEM_ROOT)/drivers/orin.nano/bpmpdiag" "$(RAMFS_STAGING)/bin/bp"
-	@cp -p "$(SYSTEM_ROOT)/drivers/orin.nano/dceprobe" "$(RAMFS_STAGING)/bin/dp"
+	@if [ -n "$(TASK_FILES)" ]; then \
+		for f in $(TASK_FILES); do \
+			dest="$(RAMFS_STAGING)/$$f"; \
+			mkdir -p "$$(dirname "$$dest")"; \
+			cp -p "$(SYSTEM_ROOT)/$$f" "$$dest"; \
+		done; \
+	fi
 	@cp -p "$(SYSTEM_ROOT)/drivers/orin.nano/uartd" \
 		"$(SYSTEM_ROOT)/drivers/orin.nano/net" \
 		"$(SYSTEM_ROOT)/drivers/orin.nano/pcied" \
-		"$(SYSTEM_ROOT)/drivers/orin.nano/i2cd" \
-		"$(SYSTEM_ROOT)/drivers/orin.nano/orinmon" \
-		"$(SYSTEM_ROOT)/drivers/orin.nano/gpiod" \
 		"$(SYSTEM_ROOT)/drivers/orin.nano/sdprobe" \
 		"$(SYSTEM_ROOT)/drivers/orin.nano/usbhostd" \
 		"$(SYSTEM_ROOT)/drivers/orin.nano/hid_keybd" \
 		"$(SYSTEM_ROOT)/drivers/orin.nano/hid_moused" \
-		"$(SYSTEM_ROOT)/drivers/orin.nano/usbfat32fsd" \
-		"$(SYSTEM_ROOT)/drivers/orin.nano/bpmpdiag" \
-		"$(SYSTEM_ROOT)/drivers/orin.nano/dceprobe" \
 		"$(SYSTEM_ROOT)/drivers/orin.nano/fand" \
-		"$(SYSTEM_ROOT)/drivers/orin.nano/vicprobe" \
-		"$(SYSTEM_ROOT)/drivers/orin.nano/ga10bd" \
 		"$(SYSTEM_ROOT)/drivers/orin.nano/gpud" \
 		"$(RAMFS_STAGING)/drivers/orin.nano/"
-	@for t in g2dd g3dtest nvmefsd gqafirst softmaxfirst rmsnormfirst addrmsfirst bwprobe; do \
-		if [ -f "$(SYSTEM_ROOT)/drivers/orin.nano/$$t" ]; then \
-			cp -p "$(SYSTEM_ROOT)/drivers/orin.nano/$$t" \
-				"$(RAMFS_STAGING)/drivers/orin.nano/"; \
-		fi; \
-	done
-	@cp -p "$(SYSTEM_ROOT)/drivers/orin.nano/ga10bd" "$(RAMFS_STAGING)/bin/ga"
-	@if [ -f "$(SYSTEM_ROOT)/bin/llm" ]; then \
-		cp -p "$(SYSTEM_ROOT)/bin/llm" "$(RAMFS_STAGING)/bin/llm"; \
-		echo "==== staged llm into bootfs bin ===="; \
-	fi
-	@mkdir -p "$(RAMFS_STAGING)/drivers/orin.nano/firmware"
-	@cp -p "$(SYSTEM_ROOT)/drivers/orin.nano/firmware/vic.bin" \
-		"$(SYSTEM_ROOT)/drivers/orin.nano/firmware/LICENCE.nvidia" \
-		"$(RAMFS_STAGING)/drivers/orin.nano/firmware/"
-	@if [ -d "$(GPU_FW_DIR)" ]; then \
-		mkdir -p "$(RAMFS_STAGING)/fs/nvidia/ga10b"; \
-		cp -p "$(GPU_FW_DIR)"/*.bin "$(GPU_FW_DIR)"/*.prod \
-			"$(RAMFS_STAGING)/fs/nvidia/ga10b/"; \
-		echo "==== packed GA10B firmware from $(GPU_FW_DIR) ===="; \
-	else \
-		echo "NOTE: GPU_FW_DIR=$(GPU_FW_DIR) absent -- ga10bd runs dry-run only"; \
-	fi
-	@if [ -d "$(KUDA_CUBIN_DIR)" ]; then \
-		mkdir -p "$(RAMFS_STAGING)/fs/kuda"; \
-		cp -p "$(KUDA_CUBIN_DIR)"/*.cubin "$(RAMFS_STAGING)/fs/kuda/"; \
-	fi
-	@mkdir -p "$(RAMFS_STAGING)/fs/kuda"
-	@cp -p ../system/libs/ga10b/kernels/*.cubin "$(RAMFS_STAGING)/fs/kuda/"
-	@for k in ../system/libs/ga10b/kernels/*.kfatbin; do \
-		if [ -f "$$k" ]; then cp -p "$$k" "$(RAMFS_STAGING)/fs/kuda/"; fi; \
-	done
 	@cp -p "$(SYSTEM_ROOT)/drivers/netd" \
-		"$(SYSTEM_ROOT)/drivers/nfsfsd" \
 		"$(SYSTEM_ROOT)/drivers/timerd" \
 		"$(SYSTEM_ROOT)/drivers/piped" "$(SYSTEM_ROOT)/drivers/ramfsd" \
 		"$(SYSTEM_ROOT)/drivers/nulld" "$(RAMFS_STAGING)/drivers/"
+	@if [ "$(WITH_GPU)" = 1 ]; then \
+		cp -p "$(SYSTEM_ROOT)/drivers/orin.nano/ga10bd" \
+			"$(RAMFS_STAGING)/drivers/orin.nano/"; \
+		cp -p "$(SYSTEM_ROOT)/drivers/orin.nano/ga10bd" \
+			"$(RAMFS_STAGING)/bin/ga"; \
+		if [ -d "$(GPU_FW_DIR)" ]; then \
+			mkdir -p "$(RAMFS_STAGING)/fs/nvidia/ga10b"; \
+			cp -p "$(GPU_FW_DIR)"/*.bin "$(GPU_FW_DIR)"/*.prod \
+				"$(RAMFS_STAGING)/fs/nvidia/ga10b/"; \
+			echo "==== packed GA10B firmware from $(GPU_FW_DIR) ===="; \
+		else \
+			echo "NOTE: GPU_FW_DIR=$(GPU_FW_DIR) absent"; \
+		fi; \
+		mkdir -p "$(RAMFS_STAGING)/fs/kuda"; \
+		if [ -d "$(KUDA_CUBIN_DIR)" ]; then \
+			cp -p "$(KUDA_CUBIN_DIR)"/*.cubin "$(RAMFS_STAGING)/fs/kuda/"; \
+		fi; \
+		cp -p ../system/libs/ga10b/kernels/*.cubin "$(RAMFS_STAGING)/fs/kuda/"; \
+		for k in ../system/libs/ga10b/kernels/*.kfatbin; do \
+			if [ -f "$$k" ]; then cp -p "$$k" "$(RAMFS_STAGING)/fs/kuda/"; fi; \
+		done; \
+	else \
+		echo "NOTE: WITH_GPU=0 -- GPU firmware/cubins/ga10bd not packed"; \
+	fi
 	@if [ "$(GUI)" = 1 ]; then \
 		mkdir -p "$(RAMFS_STAGING)/usr/system/fonts" \
 			"$(RAMFS_STAGING)/usr/system/icons"; \

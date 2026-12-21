@@ -3,8 +3,9 @@
 Minimal bring-up port of EwokOS to the Jetson Orin Nano Developer Kit
 (p3767 module + p3768 carrier, Tegra234/T234 SoC, 6x Cortex-A78AE, aarch64).
 Modeled on `machines/qcom/8gen3`: NVIDIA EDK2 UEFI loads `BOOTAA64.EFI`,
-which hands the kernel a bootinfo page and a boot RAMFS; the system runs
-self-rooted from that RAMFS with a serial rescue shell.
+which hands the kernel a bootinfo page and a boot RAMFS; the default policy
+boots the persistent rootfs from external media (SD/NVMe/USB) and falls back
+to a serial rescue shell on the boot RAMFS if no rootfs backend succeeds.
 
 **Scope:** kernel BSP (GICv3, UARTC, ARM generic timer, PSCI SMP) + UEFI
 loader + ramdisk-only root filesystem with serial shell + Ethernet
@@ -50,7 +51,8 @@ MB1/MB2 -> TF-A BL31 (EL3, PSCI) -> NVIDIA EDK2 UEFI (EL2)
      reserved regions, ramdisk, GOP fb, DTB /model),
      ExitBootServices, disables the EL2 MMU, jumps to 0x80080000
   -> kernel .init (physical) -> high-half kernel -> /sbin/init
-     rootfs=self: keep boot RAMFS, serial rescue shell on /dev/tty0
+     default rootfs policy: switchroot to external media (rootfs=sd);
+     serial rescue shell on /dev/tty0 only if no external rootfs is usable
 ```
 
 Jetson UEFI runs at **EL2**: the loader clears `SCTLR_EL2` (not just
@@ -89,8 +91,10 @@ EC/FSC names, pc/lr/sp/spsr, ESR/FAR and all GPRs over UARTC.
 
 ## Rescue-shell debug tools
 
-The initramfs packs the shared inspection utilities alongside the console,
-so the rescue shell is useful on hardware without a persistent disk:
+The default initramfs packs only the boot-essential baseline (init/core/vfsd/
+sdfsd/switchroot, serial console/login/session, and the bootstrap daemons in
+init.ramfs.rd).  Add inspection utilities only for a specific test
+(`DEBUG_TOOLS="..."` or `WITH_DEBUG_TOOLS=1`):
 
 - `mmio read <hex>` / `mmio write <hex> <val>` — peek/poke the AON MMIO
   window (`sysinfo.mmio`, `0x0c000000`+4MB). UARTC is at `0xc280000`, e.g.
@@ -119,7 +123,8 @@ make -C machines/nvidia/orin.nano/kernel          # kernel.bin (SMP, cores from 
 make -C machines/nvidia/orin.nano/kernel SMP=no   # kernel_up.bin (optional)
 make -C machines/nvidia/orin.nano/system          # build_aarch64/ rootfs
 make -C machines/nvidia/orin.nano/efi             # BOOTAA64.EFI + kernel.bin
-                                                  # + initramfs.img (16MB ext3)
+                                                  # + initramfs.img (16MB ext3,
+                                                  #   boot-essential baseline)
 ```
 
 ## Deploy
@@ -167,8 +172,9 @@ Verified (build-only, no Orin hardware attached):
   icc_sre_el2` at `__entry+0x1c`); bring-up diagnostics (bootinfo/GIC/PSCI)
   confirmed present in the linked image.
 - Full system tree builds; init resolves `/drivers/orin.nano/uartd`
-  (machine_conf.h); initramfs packs rootfs=self, no `/etc/init.rd`, so the
-  self-root rescue-shell path is taken.
+  (machine_conf.h); default initramfs stages the boot-essential baseline with
+  kernel.conf rootfs=sd (external media; no `/etc/init.rd`); `SELF_ROOT=1` is
+  an explicit test-only override for self-root rescue-shell images.
 - MPIDRs, UART/GIC/DRAM addresses cross-checked against upstream
   `tegra234.dtsi` and the hvisor Orin Nano board config (both agree).
 
@@ -433,7 +439,7 @@ system/    minimal userland: libs/bsp (ramdisk sd + bootfs, bsp_bpmp IVC,
            bsp_sdmmc SDHCI, bsp_xusb bring-up), drivers/uartd (UARTC),
            net (/dev/eth0), pcied (C1 owner), i2cd, gpiod, usbhostd,
            tools orinmon (power/EEPROM) + sdprobe (microSD),
-           etc (kernel.conf rootfs=self, init.ramfs.rd)
+           etc (kernel.conf rootfs=sd, init.ramfs.rd)
 include/   qcom8gen3_platform.h (shared boot hand-off layout, reused verbatim),
            machine_conf.h (INIT_DRIVER_DIR), orin_net.h (PCIe/BPMP/I2C/GPIO/
            SDMMC/XUSB address + ID map)
