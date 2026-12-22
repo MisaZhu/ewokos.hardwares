@@ -7,3 +7,4 @@ efi/kernel.bin
 efi/.wdt_flag
 efi/__pycache__/
 test/__pycache__/
+root_aarch64.img

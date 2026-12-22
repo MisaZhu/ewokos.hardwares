@@ -59,8 +59,10 @@ orin_bootinfo_t* orin_bootinfo(void) {
 static void bootinfo_load(void) {
     orin_bootinfo_t* src = orin_bootinfo();
 
-    if (src->magic != ORIN_BOOTINFO_MAGIC ||
-            src->version != ORIN_BOOTINFO_VERSION) {
+    /* A v1 hand-off (older loader) is still accepted: only v2 carries the
+     * core table and board flags, and both readers fall back on their own. */
+    if (src->magic != ORIN_BOOTINFO_MAGIC || src->version == 0 ||
+            src->version > ORIN_BOOTINFO_VERSION) {
         _bi_valid = 0;
         /* Bring-up robustness: a broken hand-off is exactly when diagnostics
          * matter most.  UARTC is always wired on the Orin Nano devkit (J14),
@@ -124,7 +126,7 @@ void sys_info_init_arch(void) {
     _sys_info.sys_dma.size = 0;      /* generic sizing in sys_info_config() */
 
 #ifdef KERNEL_SMP
-    _sys_info.cores = ORIN_CORES;
+    _sys_info.cores = orin_core_count();
 #else
     _sys_info.cores = 1;
 #endif
@@ -142,7 +144,10 @@ void sys_info_init_arch(void) {
     pd.fb.pitch = _bi.fb_pitch;
     pd.fb.bpp = _bi.fb_bpp;
     pd.fb.format = _bi.fb_format;
-    pd.fb._pad = _bi._pad_fb;
+    /* qcom8gen3_platform_data_t is exactly PLATFORM_DATA_SIZE, so the board
+     * flags ride in the fb info's spare word: bit0 tells user space that the
+     * loader handed over the firmware scan-out and no DCE modeset may run. */
+    pd.fb._pad = (_bi.version >= 2) ? _bi.board_flags : 0;
     pd.rd.phy_base = _bi.rd_base;
     pd.rd.size = (uint32_t)_bi.rd_size;
     pd.rd.flags = _bi.rd_flags;
@@ -208,14 +213,25 @@ int32_t arch_clone_proc_vm(page_dir_entry_t* vm, page_dir_entry_t* kernel_vm) {
     return 0;
 }
 
+/* Kernel-core physical range: the 64KB bootinfo page just below the image
+ * plus the image, vsyscall/page tables and kmalloc bootstrap carve-out
+ * through KMALLOC_BOOT_END.  The kernel loads at ORIN_KERNEL_PHYS
+ * (0x80080000, RAM base + 512KB) and the weak arch_allocable_phy_base()
+ * default places the heap immediately above this range. */
+void arch_kernel_core_range(ewokos_addr_t* base, ewokos_addr_t* top) {
+    *base = ORIN_BOOTINFO_PHYS;
+    *top = V2P(KMALLOC_BOOT_END);
+}
+
 /* The page allocator excludes every firmware/device reservation. DMA and SHM
    pages remain in the general heap and are claimed on demand. */
+#define ORIN_MAX_EXCL (ORIN_MAX_RESV + 8)
 static uint32_t memory_exclusions(orin_mem_range_t* ex) {
     uint32_t n = 0;
 #define ADD_EXCL(b, s) do { \
         ewokos_addr_t _b = (b); \
         ewokos_addr_t _s = (s); \
-        if (_s != 0 && n < (ORIN_MAX_RESV + 4)) { \
+        if (_s != 0 && n < ORIN_MAX_EXCL) { \
             ex[n].base = _b; \
             ex[n].top = _s > UINT64_MAX - _b ? UINT64_MAX : _b + _s; \
             n++; \
@@ -225,6 +241,12 @@ static uint32_t memory_exclusions(orin_mem_range_t* ex) {
     /* sys_dma is a DMA-reachable range over general RAM, not a carve-out:
        its pages stay in the heap (see arch_dma_range), so they are NOT
        excluded from the allocator. */
+    {
+        ewokos_addr_t cb, ct;
+        arch_kernel_core_range(&cb, &ct);
+        if (ct > cb)
+            ADD_EXCL(cb, ct - cb);
+    }
     if (orin_ramdisk_size)
         ADD_EXCL(orin_ramdisk_base, orin_ramdisk_size);
     if (orin_fb_size)
@@ -289,7 +311,7 @@ int32_t arch_reserve_memory_pools(void) {
 
 /* Reclaim UEFI-approved RAM, excluding firmware regions. */
 void kalloc_arch(void) {
-    orin_mem_range_t ex[ORIN_MAX_RESV + 4];
+    orin_mem_range_t ex[ORIN_MAX_EXCL];
     uint32_t n = memory_exclusions(ex);
     ewokos_addr_t base = _sys_info.allocable_phy_mem_base;
     ewokos_addr_t top = _sys_info.allocable_phy_mem_top;

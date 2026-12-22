@@ -1,7 +1,7 @@
 # fbdisplayd is this machine's own; the other drivers are orin.nano's.
 NANO_DRIVERS = ../../../orin.nano/system/drivers
 
-BASIC_DIRS = uartd net pcied i2cd orinmon gpiod sdprobe bpmpdiag fand vicprobe dceprobe gpud
+BASIC_DIRS = uartd net pcied i2cd orinmon gpiod sdprobe bpmpdiag fand vicprobe dceprobe gpud ga10bd
 GUI_DIRS = fbdisplayd
 
 basic: $(BASIC_DIRS)

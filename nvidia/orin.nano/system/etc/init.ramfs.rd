@@ -49,7 +49,9 @@
 @/bin/ipcserv /drivers/orin.nano/gpud /dev/gpu
 # XUSB host: shared usbhostd (enumeration/hub/HID/MSC) over the machine
 # bsp_usb contract; hid_keybd/hid_moused consume HID reports.  MSC sticks
-# auto-mount at /mnt/udisk0 via usbfat32fsd.
-@/bin/ipcserv /drivers/orin.nano/usbhostd  /dev/usb0
+# auto-mount at /mnt/udisk0 via usbfat32fsd once init enables automount
+# (self-root or a non-USB root); --no-msc-mount keeps a FAT32 mount daemon off
+# the shared MSC transport while init probes a USB rootfs.
+@/bin/ipcserv /drivers/orin.nano/usbhostd  /dev/usb0 --no-msc-mount
 @/bin/ipcserv /drivers/orin.nano/hid_keybd /dev/keyb0 /dev/usb0
 @/bin/ipcserv /drivers/orin.nano/hid_moused /dev/mouse0 /dev/usb0

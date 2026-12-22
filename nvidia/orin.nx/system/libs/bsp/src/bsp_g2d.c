@@ -3,7 +3,10 @@
 #include <g2dclient/g2dclient.h>
 #include <g2d_arch.h>
 #include <ewoksys/klog.h>
+#include <ewoksys/sys.h>
 #include <ewoksys/syscall.h>
+#include <sysinfo.h>
+#include <qcom8gen3_platform.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -252,17 +255,39 @@ int32_t bsp_g2d_rotate(uint32_t* argb_src, ewokos_addr_t src_phy, int32_t src_w,
 	return arch_g2d_rotate(argb_src, src_phy, src_w, src_h, argb_dst, dst_phy, dst_w, dst_h, degree);
 }
 
-/* UEFI HDMI handoff: the scan-out FB is the firmware's early-boot buffer
- * (high DRAM, set up by MB1/UEFI), not a kernel-reserved one, and the VIC
- * selftest only covers low canvases.  The first push landing on FB (0,0)
- * is checked: the CPU marks that pixel, VIC copies over it, the CPU reads
- * it back.  A
- * miss declines every later push for good (displayd's CPU flush owns the
- * scan-out); a hit unlocks the VIC path.  Callers are serialized by
+/* Scan-out push gate.  When the loader adopted the firmware scan-out (Orin
+ * NX on HDMI carriers) that FB is the firmware's early-boot buffer, not a
+ * kernel-reserved one, and the VIC selftest only covers low canvases: the
+ * first push landing on FB (0,0) is checked -- the CPU marks that pixel, VIC
+ * copies over it, the CPU reads it back.  A miss declines every later push
+ * for good (displayd's CPU flush owns the scan-out); a hit unlocks the VIC
+ * path.  On a loader-reserved FB there is nothing to prove, so the state
+ * latches to "verified" without probing.  Callers are serialized by
  * displayd's synchronous flush IPC, so the state needs no lock. */
 #define SCANOUT_PROBE_VA 0x6a000000ULL
-static int g_scanout_state;   /* 0 unchecked, 1 VIC reaches it, -1 not */
+static int g_scanout_state;              /* 0 unchecked, 1 VIC reaches it, -1 not */
+static int g_scanout_adopted = -1;       /* -1 unknown, 0 reserved FB, 1 firmware */
 static volatile uint32_t* g_scanout_px0;   /* FB pixel (0,0), mapped once */
+
+static int scanout_adopted(void) {
+	if (g_scanout_adopted >= 0)
+		return g_scanout_adopted;
+	g_scanout_adopted = 0;
+	sys_info_t sysinfo;
+	if (sys_get_sys_info(&sysinfo) == 0) {
+		const qcom8gen3_platform_data_t* pd =
+			(const qcom8gen3_platform_data_t*)sysinfo.platform_data;
+		if (pd->fb._pad & ORIN_FB_PAD_SCANOUT_ADOPTED)
+			g_scanout_adopted = 1;
+	}
+	return g_scanout_adopted;
+}
+
+static int scanout_state(void) {
+	if (g_scanout_state == 0 && !scanout_adopted())
+		g_scanout_state = 1;   /* loader-reserved FB: nothing to prove */
+	return g_scanout_state;
+}
 
 static volatile uint32_t* scanout_probe_px0(ewokos_addr_t dst_phy)
 {
@@ -308,7 +333,8 @@ int32_t bsp_g2d_blt_phy(uint32_t* argb_src, ewokos_addr_t src_phy, int32_t src_w
 	(void)argb_src;
 	if (!vic_available())
 		return G2D_ERR_NOT_SUPPORTED;
-	if (g_scanout_state < 0)
+	int state = scanout_state();
+	if (state < 0)
 		return G2D_ERR_NOT_SUPPORTED;
 	if (sw != dw || sh != dh)
 		return G2D_ERR_FAILED;   /* no scaled scan-out push yet */
@@ -323,7 +349,7 @@ int32_t bsp_g2d_blt_phy(uint32_t* argb_src, ewokos_addr_t src_phy, int32_t src_w
 		return G2D_ERR_FAILED;
 	volatile uint32_t* probe = NULL;
 	uint32_t want = 0;
-	if (g_scanout_state == 0) {
+	if (state == 0) {
 		/* the probe pixel is FB (0,0): until a push lands on it, other
 		   rects take displayd's CPU path for that frame only */
 		if (argb_src == NULL || dx != 0 || dy != 0 || sx >= src_w || sy >= src_h)
@@ -360,7 +386,7 @@ int32_t bsp_g2d_rotate_phy(uint32_t* argb_src, ewokos_addr_t src_phy, int32_t sr
 	if (!vic_available())
 		return G2D_ERR_NOT_SUPPORTED;
 	/* only after bsp_g2d_blt_phy proved the engine reaches this FB */
-	if (g_scanout_state <= 0)
+	if (scanout_state() <= 0)
 		return G2D_ERR_NOT_SUPPORTED;
 	degree = ((degree % 360) + 360) % 360;
 	if (degree != 0 && degree != 90 && degree != 180 && degree != 270)

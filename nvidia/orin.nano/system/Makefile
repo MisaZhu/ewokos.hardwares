@@ -136,20 +136,27 @@ ifeq ($(FS),)
 FS=ext3
 endif
 ifeq ($(ROOTFS_MB),)
-ROOTFS_MB=16
+ROOTFS_MB=512
 endif
 
-# Optional complete-rootfs image (the normal boot path is the self-root
-# INITRAMFS.IMG packed by ../efi; this is for later persistent-root work).
+# Complete persistent rootfs image for the SD/USB rootfs partition (the
+# default external-rootfs policy; ../efi packs the bootstrap initramfs with
+# SELF_ROOT=0).  The empty mount-point directories must be created explicitly:
+# the staged tree only carries files.
 SD = ../root_$(ARCH).img
 sd:
 	@if [ -z "$$(ls -A $(FINAL_DIR) 2>/dev/null)" ]; then \
-		echo "ERROR: $(FINAL_DIR) is empty -- run 'make basic' first"; \
+		echo "ERROR: $(FINAL_DIR) is empty -- run 'make basic' (or gui/x) first"; \
 		exit 1; \
 	fi
 	@echo "\n==== building ${FS} rootfs image ($(ROOTFS_MB) MB) ===="
 	dd if=/dev/zero of=${SD} bs=1k count=$(shell expr $(ROOTFS_MB) \* 1024)
 	mke2fs -t ${FS} -b 4096 -I 128 ${SD}
+	@for d in boot dev tmp mnt proc sys home home/root home/misa; do \
+		mode=0755; \
+		case $$d in tmp|mnt) mode=0777;; esac; \
+		e2mkdir -G 0 -O 0 -P $$mode ${SD}:/$$d; \
+	done
 	cd $(FINAL_DIR); \
 	find . -type f | e2cp -ap -G0 -O0 -d ../${SD}:/
 	@echo "==== ${FS} rootfs image created (${SD}) ===="

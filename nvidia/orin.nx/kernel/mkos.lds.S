@@ -2,7 +2,7 @@
  * EwokOS AArch64 linker script for machines with DRAM not based at 0.
  *
  * Tegra234 DRAM starts at 0x80000000, therefore:
- *   - .init is linked at its physical load address (0x90080000) so the
+ *   - .init is linked at its physical load address (0x80080000) so the
  *     pre-MMU code (adr/literal stack references) works unchanged;
  *   - the rest of the kernel is linked in the high half at
  *     KERNEL_BASE + (physical - RAM_BASE), which is what V2P/P2V expect.

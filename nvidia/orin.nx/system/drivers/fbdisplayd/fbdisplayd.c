@@ -14,9 +14,11 @@
 #include <qcom8gen3_platform.h>
 #include <pthread.h>
 
-/* orin.nano's dceprobe.c, built in as on orin.nano with its main() renamed
- * out of the way.  Orin NX renders into the HDMI scan-out UEFI already
- * drives and never calls the DCE bring-up. */
+/* Reuse the board-verified DCE bring-up (4K probe + ADMIN/DISPRM bootstrap +
+ * EVO channels + modeset) byte-for-byte from dceprobe.c.  The probe's main() is
+ * renamed out of the way; every protocol function compiles unchanged so the fw
+ * bootstrap/modeset sequence stays identical to the verified "admin query chan
+ * mode hold" path.  fbdisplayd's own residency replaces the probe hold loop. */
 #define main dceprobe_probe_main
 #include "../../../../orin.nano/system/drivers/dceprobe/dceprobe.c"
 #undef main
@@ -126,18 +128,82 @@ static disp_info_t* get_info(void) {
     return bsp_get_fbinfo();
 }
 
-static int32_t init(uint32_t w, uint32_t h, uint32_t dep) {
-    /* The loader handed over the scan-out UEFI already drives (HDMI);
-     * render into it as is, no DCE modeset. */
-    int32_t r = bsp_fb_init(w, h, dep);
-    if (r != 0)
-        return r;
+/* Replicates the probe hold loop's RM_NOTIFY drain so the 4-frame event ring
+ * never fills while the fw runs.  Runs on its own thread; the main IPC/flush
+ * path only memcpys into the scan-out FB and never touches DCE registers after
+ * bring-up, so the two threads share no mutable DCE state. */
+static void* dce_drain_thread(void* arg) {
+    (void)arg;
+    for (;;) { events_drain("hold"); sleep(1); }
+    return NULL;
+}
 
+/* Full verified bring-up: ADMIN IVC -> IPC_CREATE -> DISPRM/RM_NOTIFY establish
+ * -> SET_LOGGING -> RM_BOOTSTRAP/2 -> DCE_RM_INIT -> ALLOC chain -> queries/EDID
+ * -> internal controls + instance memory -> core/window EVO channels -> modeset.
+ * opt_hold stays 0: do_modeset returns after the flip instead of looping forever,
+ * and fbdisplayd's device_run residency keeps the DMA objects + FB alive. */
+static int dce_bringup(void) {
+    opt_ipc = opt_disprm = opt_boot = opt_boot2 = 1;
+    opt_rminit = opt_alloc = opt_query = opt_chan = opt_mode = 1;
+    opt_hold = 0;
+    volatile uint8_t* dce = map(DCE_VA, DCE_PHY, DCE_SIZE);
+    if (!dce) { klog("fbdisplayd: DCE map failed\n"); return -1; }
+    int r = admin(dce, 0, 0);
+    klog("fbdisplayd: DCE bring-up r=%d\n", r);
+    if (r == 0) {
+        pthread_t tid;
+        if (pthread_create(&tid, NULL, dce_drain_thread, NULL) == 0)
+            pthread_detach(tid);
+    }
+    return r;
+}
+
+static int32_t init(uint32_t w, uint32_t h, uint32_t dep) {
     sys_info_t sysinfo;
     if (sys_get_sys_info(&sysinfo) != 0)
         return -1;
     const qcom8gen3_platform_data_t* pd =
         (const qcom8gen3_platform_data_t*)sysinfo.platform_data;
+
+    /* The loader hands over the scan-out UEFI is already driving on boards
+     * that must not run a DCE modeset (Orin NX on HDMI carriers); every other
+     * board gets the full bring-up onto the loader-reserved FB. */
+    int scanout_adopted = (pd->fb._pad & ORIN_FB_PAD_SCANOUT_ADOPTED) != 0;
+
+    if (scanout_adopted) {
+        klog("fbdisplayd: firmware scan-out adopted, no DCE modeset\n");
+    } else {
+        /* Light up the panel end-to-end in-process (no separate dceprobe launch):
+         * the bring-up programs the window onto the shared scan-out FB and clears
+         * it, then bsp_fb_init maps the same buffer for desktop rendering. */
+        if (dce_bringup() != 0) {
+            klog("fbdisplayd: DCE bring-up failed\n");
+            return -1;
+        }
+    }
+
+    int32_t r = bsp_fb_init(w, h, dep);
+    if (r != 0)
+        return r;
+
+    if (!scanout_adopted) {
+        /* The reserved FB is sized for 4K, but the modeset adapts to what the
+         * sink and the display clock allow, and window 0 then scans out only
+         * the top-left mode-sized part (same pitch).  Report the size the
+         * hardware armed so the desktop renders exactly the visible area. */
+        disp_info_t* fbinfo = bsp_get_fbinfo();
+        uint32_t armed = drd(WIN_ARMED(0) + 0x224U);
+        uint32_t mw = armed & 0xffffU, mh = armed >> 16;
+        if (mw != 0 && mh != 0 && mw <= fbinfo->width && mh <= fbinfo->height &&
+                (mw != fbinfo->width || mh != fbinfo->height)) {
+            klog("fbdisplayd: scan-out window %ux%u inside %ux%u fb (pitch %u)\n",
+                    mw, mh, fbinfo->width, fbinfo->height, fbinfo->pitch);
+            fbinfo->width = fbinfo->vwidth = mw;
+            fbinfo->height = fbinfo->vheight = mh;
+        }
+    }
+
     _swap_rb = (pd->fb.format == 0);   /* PixelRedGreenBlue... */
     return 0;
 }

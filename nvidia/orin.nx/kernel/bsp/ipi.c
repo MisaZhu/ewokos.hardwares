@@ -5,8 +5,8 @@
 
 /* GICv3 SGIs for cross-core scheduling kicks. */
 
-/* Sized by the CPU_MAX_CORES ceiling, not the physical ORIN_CORES, so the
- * array covers every core the scheduler can bind. */
+/* Sized by the CPU_MAX_CORES ceiling, not the ORIN_MAX_CORES table size,
+ * so the array covers every core the scheduler can bind. */
 static uint8_t _ipi_seen[CPU_MAX_CORES];
 
 void ipi_enable(uint32_t core_id) {
@@ -18,7 +18,7 @@ void ipi_send(uint32_t core_id) {
 }
 
 void ipi_clear(uint32_t core_id) {
-    if (core_id < CPU_MAX_CORES && !_ipi_seen[core_id]) {
+    if (core_id < orin_core_count() && !_ipi_seen[core_id]) {
         _ipi_seen[core_id] = 1;
     }
 }

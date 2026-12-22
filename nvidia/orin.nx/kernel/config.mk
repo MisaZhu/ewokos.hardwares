@@ -1,4 +1,4 @@
-#----- NVIDIA Jetson Orin NX 16GB (Tegra234 / T234, Cortex-A78AE) -----
+#----- NVIDIA Jetson Orin NX / Orin Nano (Tegra234 / T234, Cortex-A78AE) -----
 ARCH        = aarch64
 ARCH_VER    = v8
 
@@ -6,16 +6,17 @@ ARCH_VER    = v8
 # ../efi/BOOTAA64.EFI places the kernel at this physical address and jumps
 # to its first byte; the kernel is linked with .init at the same physical
 # address and with its high-half VMA offset by RAM_BASE.
-# Tegra234 DRAM starts at 0x80000000; the 0x90000000 window is above the
-# low firmware carveouts (TZDRAM/OP-TEE region) and is claimed through UEFI
-# AllocatePages before use.
-LOAD_ADDRESS = 0x90080000
+# Tegra234 DRAM starts at 0x80000000; like Linux, the kernel Image is placed
+# at RAM base + 512KB (0x80080000), with the 64KB bootinfo page just below it
+# and the low 512KB (0x80000000..0x8007ffff) left as the firmware/boot gap.
+LOAD_ADDRESS = 0x80080000
 RAM_BASE     = 0x80000000
 
 QEMU_MACHINE = orin.nx
 
 #----multi core(SMP)------
-# Orin NX 16GB has 8 A78AE cores in two clusters (4+4).  `make SMP=no`
+# Core topology is discovered at runtime from the firmware DTB /cpus nodes
+# (6 cores on Orin Nano / NX 8GB, 8 cores on NX 16GB).  `make SMP=no`
 # produces kernel_up.bin in its own object directory (orin.nx_up).
 CFLAGS += -DORIN_BOARD
 # TEST-only hardware watchdog (WATCHDOG=1): arm SBSA WDT early in kernel boot.

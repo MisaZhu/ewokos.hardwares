@@ -25,6 +25,13 @@ GPU_FW_DIR ?= /Users/tony/work/gpu-fw/ga10b
 # same SDK dir (system/build_aarch64/orin.nano): clean it when switching.
 NANO_SYSTEM = $(abspath ../../orin.nano/system)
 
+# Persistent rootfs policy staged into etc/kernel/kernel.conf.  The shared
+# orin.nano file says rootfs=sd (its SD-card boot); orin.nx defaults to its
+# USB ext3 rootfs partition.  Override with ROOTFS_POLICY=auto|sd|nvme.
+# Self-root packing (../efi SELF_ROOT=1) still rewrites the packed copy to
+# rootfs=self.
+ROOTFS_POLICY ?= usb
+
 # Bring-up port: console-only basic system (serial shell on the boot RAMFS)
 # plus the shared USB host stack (xHCI + usbhostd + HID + MSC FAT32).
 all: basic usb
@@ -64,6 +71,10 @@ basic_sys: kernel_heads ewok_heads platform_headers
 	@cp -p $(NANO_SYSTEM)/firmware/vic.bin $(NANO_SYSTEM)/firmware/LICENCE.nvidia $(TARGET_DIR)/drivers/$(HW)/firmware/
 	@mkdir -p ${TARGET_DIR}/etc
 	@cp -Rp $(NANO_SYSTEM)/etc/basic/. ${TARGET_DIR}/etc/
+	@sed -i '' -E 's/^[[:space:]]*rootfs[[:space:]]*=[[:space:]]*[A-Za-z]+.*/rootfs = $(ROOTFS_POLICY)/' \
+		$(TARGET_DIR)/etc/kernel/kernel.conf
+	@grep -q '^rootfs = $(ROOTFS_POLICY)' $(TARGET_DIR)/etc/kernel/kernel.conf || { \
+		echo "ERROR: failed to set rootfs=$(ROOTFS_POLICY) in kernel.conf"; exit 1; }
 	# ops.cubin next to the models: llm needs it, and the boot image's
 	# /boot/fs/kuda copy is not reachable from the persistent root.
 	@mkdir -p $(TARGET_DIR)/models
@@ -142,21 +153,27 @@ endif
 ifeq ($(FS),)
 FS=ext3
 endif
+# Complete persistent rootfs image (USB rootfs: write it to the stick's ext3
+# partition).  The staged tree is the one ../efi SELF_ROOT=0 packs against;
+# 512MB holds a full X desktop rootfs (basic + usb + gui + xwin + assets).
 ifeq ($(ROOTFS_MB),)
-ROOTFS_MB=16
+ROOTFS_MB=512
 endif
 
-# Optional complete-rootfs image (the normal boot path is the self-root
-# INITRAMFS.IMG packed by ../efi; this is for later persistent-root work).
 SD = ../root_$(ARCH).img
 sd:
 	@if [ -z "$$(ls -A $(FINAL_DIR) 2>/dev/null)" ]; then \
-		echo "ERROR: $(FINAL_DIR) is empty -- run 'make basic' first"; \
+		echo "ERROR: $(FINAL_DIR) is empty -- run 'make basic' (or gui/x) first"; \
 		exit 1; \
 	fi
 	@echo "\n==== building ${FS} rootfs image ($(ROOTFS_MB) MB) ===="
 	dd if=/dev/zero of=${SD} bs=1k count=$(shell expr $(ROOTFS_MB) \* 1024)
 	mke2fs -t ${FS} -b 4096 -I 128 ${SD}
+	@for d in boot dev tmp mnt proc sys home home/root home/misa; do \
+		mode=0755; \
+		case $$d in tmp|mnt) mode=0777;; esac; \
+		e2mkdir -G 0 -O 0 -P $$mode ${SD}:/$$d; \
+	done
 	cd $(FINAL_DIR); \
 	find . -type f | e2cp -ap -G0 -O0 -d ../${SD}:/
 	@echo "==== ${FS} rootfs image created (${SD}) ===="

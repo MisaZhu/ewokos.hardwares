@@ -22,13 +22,13 @@ SYSTEM_ROOT = ../system/build_aarch64
 
 RAMFS_STAGING = build/initramfs
 INITRAMFS_IMAGE = initramfs.img
-# 16MB: the ext3 journal (-J size=4) needs room; mke2fs rejects a 4MB
-# journal inside an 8MB filesystem.
-INITRAMFS_MB ?= 16
+# 32MB: the bootstrap file list (sdfsd/usbhostd/gpud/ga10bd + debug tools +
+# cubins) stages ~18MB; the ext3 journal (-J size=4) needs room on top.
+INITRAMFS_MB ?= 32
 # SELF_ROOT=1 rewrites the staged kernel.conf rootfs policy to self, so init
-# keeps the boot RAMFS and never switchroots (the packed profile is the
-# serial rescue console).  This bring-up port has no persistent-disk drivers,
-# so self-root is the default.
+# keeps the boot RAMFS and never switchroots (self-root GUI/X and the serial
+# rescue shell).  SELF_ROOT=0 keeps the external policy staged in kernel.conf
+# (rootfs=usb for a USB persistent rootfs) and validates it is not self.
 SELF_ROOT ?= 1
 
 KERNEL_IMAGE = kernel.bin
@@ -194,10 +194,16 @@ $(INITRAMFS_IMAGE): FORCE
 	fi
 	@mkdir -p "$(RAMFS_STAGING)/fs/kuda"
 	@cp -p $(NANO_SYSTEM)/libs/ga10b/kernels/*.cubin "$(RAMFS_STAGING)/fs/kuda/"
-	@sed -i '' -E 's/^[[:space:]]*rootfs[[:space:]]*=[[:space:]]*[A-Za-z]+.*/rootfs = self/' \
-		"$(RAMFS_STAGING)/etc/kernel/kernel.conf"
-	@grep -q '^rootfs = self' "$(RAMFS_STAGING)/etc/kernel/kernel.conf" || { \
-		echo "ERROR: failed to force rootfs=self in kernel.conf"; exit 1; }
+	@if [ "$(SELF_ROOT)" = 1 ]; then \
+		sed -i '' -E 's/^[[:space:]]*rootfs[[:space:]]*=[[:space:]]*[A-Za-z]+.*/rootfs = self/' \
+			"$(RAMFS_STAGING)/etc/kernel/kernel.conf"; \
+		grep -q '^rootfs = self' "$(RAMFS_STAGING)/etc/kernel/kernel.conf" || { \
+			echo "ERROR: failed to force rootfs=self in kernel.conf"; exit 1; }; \
+	else \
+		grep -Eq '^[[:space:]]*rootfs[[:space:]]*=[[:space:]]*(sd|usb|nvme|auto|net)' \
+			"$(RAMFS_STAGING)/etc/kernel/kernel.conf" || { \
+			echo "ERROR: SELF_ROOT=0 needs an external rootfs policy in kernel.conf"; exit 1; }; \
+	fi
 	@mb=$$(du -sm "$(RAMFS_STAGING)" | cut -f1); mb=$$((mb + 16)); \
 	 echo "==== staging full xwin rootfs ($${mb} MB) ===="; \
 	 dd if=/dev/zero of="$@" bs=1k count=$$((mb * 1024)); \
@@ -223,6 +229,10 @@ $(INITRAMFS_IMAGE): FORCE
 			"$(RAMFS_STAGING)/etc/kernel/kernel.conf"; \
 		grep -q '^rootfs = self' "$(RAMFS_STAGING)/etc/kernel/kernel.conf" || { \
 			echo "ERROR: failed to force rootfs=self in kernel.conf"; exit 1; }; \
+	else \
+		grep -Eq '^[[:space:]]*rootfs[[:space:]]*=[[:space:]]*(sd|usb|nvme|auto|net)' \
+			"$(RAMFS_STAGING)/etc/kernel/kernel.conf" || { \
+			echo "ERROR: SELF_ROOT=0 needs an external rootfs policy in kernel.conf"; exit 1; }; \
 	fi
 	@cp -p "$(SYSTEM_ROOT)/etc/passwd" "$(SYSTEM_ROOT)/etc/group" \
 		"$(RAMFS_STAGING)/etc/"

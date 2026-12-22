@@ -13,7 +13,7 @@
  * Writes land in the same DRAM copy (volatile rootfs, lost on reset).
  *
  * The boot reader hook keeps the shared kernel's weak symbol name
- * (qcom8gen3_ramdisk_read_block in kernel/lib/src/readfs.c) so the common
+ * (bootfs_read_block in kernel/lib/src/readfs.c) so the common
  * read_fs() path works without any shared-code change.
  */
 
@@ -31,25 +31,32 @@ static void* rd_ptr(int32_t sector, uint32_t count) {
 /* Kernel boot reader hook used by kernel/lib/src/readfs.c.  The loader
  * image is a standalone ext3 filesystem, so its first filesystem block is
  * also the first block of the image (no partition offset). */
-int32_t qcom8gen3_ramdisk_read_block(int32_t block, void* buf) {
-    static uint32_t block_sectors = 2U;
+static uint32_t _bootfs_block_sectors = 2U;
+
+int32_t bootfs_read_block(int32_t block, void* buf) {
     uint8_t* src;
     if (block < 0 || buf == NULL || orin_ramdisk_size == 0)
         return -1;
-    if (block == 1 && block_sectors == 2U)
+    if (block == 1 && _bootfs_block_sectors == 2U)
         src = (uint8_t*)rd_ptr(2, 8U);
     else
-        src = (uint8_t*)rd_ptr(block * (int32_t)block_sectors, block_sectors);
+        src = (uint8_t*)rd_ptr(block * (int32_t)_bootfs_block_sectors,
+                _bootfs_block_sectors);
     if (src == NULL)
         return -1;
     /* The reader's buffers are EXT3_MAX_BLOCK_SIZE bytes.  Copy a full
      * maximum-sized block so the initial superblock probe can reveal the
      * real block size; then use that size for subsequent calls. */
-    memcpy(buf, src, (block == 1 && block_sectors == 2U) ? 4096U :
-            block_sectors * 512U);
-    if (block == 1 && ((uint32_t)((uint8_t*)buf)[24] <= 2U))
-        block_sectors = 2U << ((uint32_t)((uint8_t*)buf)[24]);
+    memcpy(buf, src, (block == 1 && _bootfs_block_sectors == 2U) ? 4096U :
+            _bootfs_block_sectors * 512U);
+    if (block == 1 && _bootfs_block_sectors == 2U &&
+            ((uint32_t)((uint8_t*)buf)[24] <= 2U))
+        _bootfs_block_sectors = 2U << ((uint32_t)((uint8_t*)buf)[24]);
     return 0;
+}
+
+void bootfs_read_reset(void) {
+    _bootfs_block_sectors = 2U;
 }
 
 int32_t sd_init(void) {

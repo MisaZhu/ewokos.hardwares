@@ -14,6 +14,8 @@ LDFLAGS = -L $(TARGET_DIR)/lib
 # backend (bsp_g2d.c) builds here, before the gui phase installs them.
 CFLAGS += -I $(SYS_DIR)/basic/libc/libewoksys/ewoksys/include \
 	-I $(SYS_DIR)/basic/libs/sd/include \
+	-I $(SYS_DIR)/basic/libs/openlibm/include \
+	-I $(SYS_DIR)/basic/libs/openlibm/src \
 	-I $(SYS_DIR)/gui/libs/usb/include \
 	-I $(SYS_DIR)/gui/libs/hid/include \
 	-I $(SYS_DIR)/gui/libs/g2dclient/include \
@@ -27,7 +29,8 @@ LIB_BSP_OBJS = $(ARCH)/src/bsp_sd.o $(ARCH)/src/bsp_bootfs.o $(ARCH)/src/bsp_ini
 	$(ARCH)/src/bsp_xusb.o $(ARCH)/src/xhci.o $(ARCH)/src/bsp_usb.o \
 	$(ARCH)/src/bsp_uvc.o \
 	$(ARCH)/src/bsp_wdt.o $(ARCH)/src/bsp_fb.o $(ARCH)/src/bsp_vic.o \
-	$(ARCH)/src/bsp_g2d.o $(ARCH)/src/bsp_g3d.o $(ARCH)/src/bsp_cl.o
+	$(ARCH)/src/bsp_g2d.o $(ARCH)/src/bsp_g3d.o $(ARCH)/src/bsp_cl.o \
+	$(SYS_DIR)/platform/$(ARCH)/src/g2d_arch.o
 
 BSP = $(TARGET_DIR)/lib/libbsp.a
 

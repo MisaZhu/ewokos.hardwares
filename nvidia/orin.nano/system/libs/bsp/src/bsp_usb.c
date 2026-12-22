@@ -323,9 +323,36 @@ int bsp_usb_device_update_mps0(bsp_usb_dev_t* dev, uint8_t mps0) {
 }
 
 int bsp_usb_device_configure_hub(bsp_usb_dev_t* dev, int num_ports) {
+    uint8_t ttt = 0;
+    bool multi_tt = false;
+    usb_device_desc_t dd;
+    uint8_t hub_desc[9];
+    usb_setup_pkt_t setup;
+
     if (dev == NULL || !dev->used)
         return -1;
-    return xhci_configure_hub(&dev->xdev, num_ports);
+    memset(&dd, 0, sizeof(dd));
+    memset(&setup, 0, sizeof(setup));
+    setup.bmRequestType = USB_REQTYPE_STD_IN;
+    setup.bRequest = USB_REQ_GET_DESCRIPTOR;
+    setup.wValue = (uint16_t)(USB_DESC_DEVICE << 8);
+    setup.wLength = sizeof(dd);
+    if (bsp_usb_control_xfer(dev, &setup, &dd, true) >=
+            (int)sizeof(dd)) {
+        multi_tt = dd.bDeviceProtocol == 2;
+    }
+    memset(&setup, 0, sizeof(setup));
+    setup.bmRequestType = USB_REQTYPE_CLASS_DEV_IN;
+    setup.bRequest = USB_REQ_GET_DESCRIPTOR;
+    setup.wValue = (uint16_t)(USB_DESC_HUB << 8);
+    setup.wLength = sizeof(hub_desc);
+    if (bsp_usb_control_xfer(dev, &setup, hub_desc, true) >=
+            (int)sizeof(hub_desc)) {
+        uint16_t ch = (uint16_t)hub_desc[3] |
+                ((uint16_t)hub_desc[4] << 8);
+        ttt = (uint8_t)((ch & 0x60u) >> 5);
+    }
+    return xhci_configure_hub(&dev->xdev, num_ports, ttt, multi_tt);
 }
 
 /* BSP_USB_SPEED_* of an attached device, -1 when gone */

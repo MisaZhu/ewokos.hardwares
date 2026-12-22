@@ -1119,14 +1119,19 @@ int xhci_update_mps0(xhci_dev_t* dev, uint8_t mps0) {
     return 0;
 }
 
-int xhci_configure_hub(xhci_dev_t* dev, int num_ports) {
+int xhci_configure_hub(xhci_dev_t* dev, int num_ports,
+        uint8_t tt_think_time, bool multi_tt) {
     ictx_clear(dev);
     ictx(dev, 0)[1] = 0x1; /* update slot context only */
     ictx_copy_slot(dev);
     uint32_t* slot = ictx(dev, 1);
     slot[0] |= 1u << 26; /* hub */
+    if (multi_tt)
+        slot[0] |= 1u << 25; /* multi-TT hub */
     slot[1] = (slot[1] & 0x00ffffffu) | ((uint32_t)num_ports << 24);
-    /* TTT stays 0 (8 FS bit times) and MTT 0 for a single-TT HS hub */
+    slot[2] = (slot[2] & ~(3u << 16)) |
+            ((uint32_t)(tt_think_time & 3u) << 16);
+    slot[3] = 0; /* xHC-owned dev_state/address must be zero in input ctx */
 
     int code = xhci_cmd(dev->hc, (uint32_t)dev->in_ctx_phys,
             (uint32_t)(dev->in_ctx_phys >> 32), 0,
