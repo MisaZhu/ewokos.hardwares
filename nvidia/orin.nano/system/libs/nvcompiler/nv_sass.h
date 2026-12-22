@@ -302,7 +302,7 @@ void nv_r2ur(uint32_t out[4], uint8_t udst, nv_src src, nv_ctrl c);
  * A tiny label-resolving assembler: append instructions, mark labels, patch
  * branches.  Branch offsets are in dword (4-byte) units relative to the next
  * instruction (target - ip - 4 in NAK's dword-addressed ip). */
-#define NV_ASM_MAX_INSTR 16384
+#define NV_ASM_MAX_INSTR 32768
 #define NV_ASM_MAX_PATCH 4096
 #define NV_ASM_MAX_LABEL 4096
 

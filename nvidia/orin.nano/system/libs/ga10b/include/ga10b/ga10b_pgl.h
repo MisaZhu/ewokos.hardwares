@@ -242,4 +242,13 @@ int ga10b_pgl_program_free(int handle);
 int ga10b_pgl_draw(int handle, const ga10b_pgl_draw_t* d,
                    const uint32_t* unif, uint32_t num_uniforms);
 
+/* General compute dispatch (OpenCL / Vulkan compute): launch the kind-0
+ * compute program `handle` over grid x wg_size with up to NV_MAX_SSBO
+ * physical-buffer arguments in binding order.  Textured programs decline. */
+int ga10b_pgl_compute_dispatch(int handle, const uint32_t grid[3],
+                               uint32_t wg_size, uint32_t num_args,
+                               const uint64_t* arg_phy,
+                               const uint32_t* arg_size,
+                               const void* unif, uint32_t num_uniforms);
+
 #endif

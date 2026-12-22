@@ -6498,12 +6498,167 @@ static void group_reduction_shuffles(nir_shader* nir) {
     }
 }
 
+/* A private array whose only indirect accesses are loads (constant-index
+ * stores are the common local-table pattern: a GLSL local initialized with
+ * literals and then indexed by a runtime value) must not be sliced into a
+ * per-thread shared copy when that would exceed the SM's 48KB static shared
+ * budget.  Expand each dynamic load into a select over the array's direct
+ * element loads; the following vars-to-SSA pass then scalarizes them and
+ * folds the literal initializers. */
+static bool expand_readonly_private_array_loads(nir_shader* nir) {
+    if (nir->info.stage != MESA_SHADER_COMPUTE)
+        return false;
+    /* Only pay for select expansion when the generic per-thread shared
+     * promotion would otherwise overflow the SM's static shared cap.  Match
+     * lower_private_arrays' promotion predicate exactly: flat array access,
+     * dynamically indexed, with no whole-array copies. */
+    unsigned nthreads = nir->info.workgroup_size[0] *
+                        nir->info.workgroup_size[1] *
+                        nir->info.workgroup_size[2];
+    uint64_t promoted = 0;
+    nir_foreach_function_impl(impl, nir) {
+        nir_foreach_variable_in_list(var, &impl->locals) {
+            if (var->data.mode != nir_var_function_temp ||
+                !glsl_type_is_array(var->type))
+                continue;
+            bool dyn = false, simple = true;
+            nir_foreach_block(block, impl) {
+                nir_foreach_instr(instr, block) {
+                    if (instr->type == nir_instr_type_deref) {
+                        nir_deref_instr* d = nir_instr_as_deref(instr);
+                        if (deref_root_var(d) != var)
+                            continue;
+                        if (d->deref_type == nir_deref_type_var)
+                            continue;
+                        if (d->deref_type != nir_deref_type_array ||
+                            nir_instr_as_deref(nir_def_instr(d->parent.ssa))
+                                ->deref_type != nir_deref_type_var) {
+                            simple = false;
+                            continue;
+                        }
+                        if (!nir_src_is_const(d->arr.index))
+                            dyn = true;
+                    } else if (instr->type == nir_instr_type_intrinsic) {
+                        nir_intrinsic_instr* intr = nir_instr_as_intrinsic(instr);
+                        if (intr->intrinsic != nir_intrinsic_load_deref &&
+                            intr->intrinsic != nir_intrinsic_store_deref &&
+                            intr->intrinsic != nir_intrinsic_copy_deref)
+                            continue;
+                        nir_deref_instr* d = nir_src_as_deref(intr->src[0]);
+                        if (d && d->deref_type == nir_deref_type_var &&
+                            d->var == var)
+                            simple = false;
+                    }
+                }
+            }
+            if (!dyn || !simple)
+                continue;
+            unsigned sz = 0, al = 0;
+            glsl_get_natural_size_align_bytes(var->type, &sz, &al);
+            promoted += (uint64_t)sz * nthreads;
+        }
+    }
+    if (promoted <= nv_hw_ga10b()->resources.static_shared_bytes)
+        return false;
+    bool progress = false;
+    nir_foreach_function_impl(impl, nir) {
+        nir_foreach_variable_in_list_safe(var, &impl->locals) {
+            if (var->data.mode != nir_var_function_temp ||
+                !glsl_type_is_array(var->type))
+                continue;
+            bool dyn_load = false, dyn_store = false, unsupported = false;
+            nir_foreach_block(block, impl) {
+                nir_foreach_instr(instr, block) {
+                    if (instr->type == nir_instr_type_deref) {
+                        nir_deref_instr* d = nir_instr_as_deref(instr);
+                        if (deref_root_var(d) != var)
+                            continue;
+                        if (d->deref_type == nir_deref_type_var)
+                            continue;
+                        if (d->deref_type != nir_deref_type_array ||
+                            nir_instr_as_deref(nir_def_instr(d->parent.ssa))
+                                ->deref_type != nir_deref_type_var)
+                            unsupported = true;
+                        continue;
+                    }
+                    if (instr->type != nir_instr_type_intrinsic)
+                        continue;
+                    nir_intrinsic_instr* intr = nir_instr_as_intrinsic(instr);
+                    if (intr->intrinsic != nir_intrinsic_load_deref &&
+                        intr->intrinsic != nir_intrinsic_store_deref &&
+                        intr->intrinsic != nir_intrinsic_copy_deref)
+                        continue;
+                    nir_deref_instr* d = nir_src_as_deref(intr->src[0]);
+                    if (!d || deref_root_var(d) != var)
+                        continue;
+                    if (intr->intrinsic == nir_intrinsic_copy_deref) {
+                        unsupported = true;
+                        continue;
+                    }
+                    bool indirect = false;
+                    for (nir_deref_instr* q = d;
+                         q && q->deref_type != nir_deref_type_var;
+                         q = nir_instr_as_deref(nir_def_instr(q->parent.ssa))) {
+                        if (q->deref_type == nir_deref_type_array &&
+                            !nir_src_is_const(q->arr.index))
+                            indirect = true;
+                    }
+                    if (d->deref_type == nir_deref_type_var)
+                        unsupported = true;
+                    if (indirect) {
+                        if (intr->intrinsic == nir_intrinsic_load_deref)
+                            dyn_load = true;
+                        else
+                            dyn_store = true;
+                    }
+                }
+            }
+            if (!dyn_load || dyn_store || unsupported)
+                continue;
+            unsigned len = glsl_get_length(var->type);
+            if (len <= 1)
+                continue;
+            nir_foreach_block(block, impl) {
+                nir_foreach_instr_safe(instr, block) {
+                    if (instr->type != nir_instr_type_intrinsic)
+                        continue;
+                    nir_intrinsic_instr* intr = nir_instr_as_intrinsic(instr);
+                    if (intr->intrinsic != nir_intrinsic_load_deref)
+                        continue;
+                    nir_deref_instr* d = nir_src_as_deref(intr->src[0]);
+                    if (!d || d->deref_type != nir_deref_type_array ||
+                        deref_root_var(d) != var ||
+                        nir_src_is_const(d->arr.index))
+                        continue;
+                    nir_builder b = nir_builder_create(impl);
+                    b.cursor = nir_before_instr(instr);
+                    nir_def* idx = d->arr.index.ssa;
+                    if (idx->bit_size != 32)
+                        idx = nir_i2i32(&b, idx);
+                    nir_def* res = nir_load_array_var_imm(&b, var, 0);
+                    for (unsigned k = 1; k < len; k++) {
+                        nir_def* cond = nir_ieq(&b, idx,
+                                                nir_imm_int(&b, (int)k));
+                        nir_def* vk = nir_load_array_var_imm(&b, var, k);
+                        res = nir_bcsel(&b, cond, vk, res);
+                    }
+                    nir_def_rewrite_uses(&intr->def, res);
+                    nir_instr_remove(instr);
+                    progress = true;
+                }
+            }
+        }
+    }
+    return progress;
+}
+
 static bool lower(nir_shader* nir, bool* compact, bool* mixed, uint32_t flags) {
     /* shared variables: assign byte offsets (info.shared_size) and turn
      * derefs into load_shared/store_shared; private locals become SSA where
      * the indexing allows it */
     unroll_private_array_loops(nir);
     nir_lower_indirect_derefs_to_if_else_trees(nir, nir_var_function_temp, 4);
+    expand_readonly_private_array_loads(nir);
     nir_lower_vars_to_ssa(nir);
     nir_opt_dce(nir);
     lower_private_arrays(nir);

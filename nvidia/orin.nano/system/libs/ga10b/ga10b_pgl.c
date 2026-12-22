@@ -692,6 +692,55 @@ out:
 /* g2dd runs its request handlers on concurrent IPC worker threads; the
  * device has one channel, one pushbuffer and one set of scratch buffers,
  * so every entry point is serialized. */
+static int pgl_do_compute_dispatch(int handle, const uint32_t grid[3],
+                                   uint32_t wg_size, uint32_t num_args,
+                                   const uint64_t* arg_phy,
+                                   const uint32_t* arg_size,
+                                   const void* unif, uint32_t num_uniforms) {
+    if (pgl.state != 1)
+        return GA10B_PGL_E_UNSUPPORTED;
+    if (handle < 0 || (uint32_t)handle >= PGL_MAX_PROGS ||
+        !pgl.prog[handle].used || !pgl.prog[handle].is_compute)
+        return GA10B_PGL_E_UNSUPPORTED;
+    if (grid[0] == 0 || grid[1] == 0 || grid[2] == 0 ||
+        wg_size == 0 || wg_size > 256u ||
+        num_args == 0 || num_args > NV_MAX_SSBO ||
+        arg_phy == NULL || arg_size == NULL)
+        return GA10B_PGL_E_DECLINED;
+    if (pgl.prog[handle].tex_mask ||
+        (num_uniforms > 0 && unif == NULL))
+        return GA10B_PGL_E_DECLINED;
+    uint64_t ssbo[NV_MAX_SSBO];
+    memset(ssbo, 0, sizeof(ssbo));
+    uint64_t gap = 0;
+    uint32_t nssbo = 0;
+    for (uint32_t i = 0; i < num_args; i++) {
+        if (arg_phy[i] == 0 || arg_size[i] == 0)
+            continue;
+        uint64_t va = ga10b_dev_map(arg_phy[i], arg_size[i]);
+        if (va == 0)
+            return GA10B_PGL_E_DECLINED;
+        ssbo[i] = va;
+        if (gap == 0)
+            gap = va;
+        if (i + 1u > nssbo)
+            nssbo = i + 1u;
+    }
+    if (nssbo == 0 || gap == 0)
+        return GA10B_PGL_E_DECLINED;
+    for (uint32_t i = 0; i < nssbo; i++)
+        if (ssbo[i] == 0)
+            ssbo[i] = gap;
+    const uint32_t block[3] = { wg_size, 1u, 1u };
+    ga10b_dev_sync_to_gpu();
+    int rc = ga10b_dev_launch_compute(pgl.prog[handle].mod,
+                                      pgl.prog[handle].kernel, grid, block,
+                                      (const uint32_t*)unif, num_uniforms,
+                                      ssbo, nssbo, NULL, 0);
+    ga10b_dev_sync_to_cpu();
+    return rc == 0 ? GA10B_PGL_OK : GA10B_PGL_E_TIMEOUT;
+}
+
 static pthread_mutex_t pgl_lock = PTHREAD_MUTEX_INITIALIZER;
 
 int ga10b_pgl_init(void) {
@@ -727,6 +776,18 @@ int ga10b_pgl_draw(int handle, const ga10b_pgl_draw_t* d,
                    const uint32_t* unif, uint32_t num_uniforms) {
     pthread_mutex_lock(&pgl_lock);
     int r = pgl_do_draw(handle, d, unif, num_uniforms);
+    pthread_mutex_unlock(&pgl_lock);
+    return r;
+}
+
+int ga10b_pgl_compute_dispatch(int handle, const uint32_t grid[3],
+                               uint32_t wg_size, uint32_t num_args,
+                               const uint64_t* arg_phy,
+                               const uint32_t* arg_size,
+                               const void* unif, uint32_t num_uniforms) {
+    pthread_mutex_lock(&pgl_lock);
+    int r = pgl_do_compute_dispatch(handle, grid, wg_size, num_args,
+                                    arg_phy, arg_size, unif, num_uniforms);
     pthread_mutex_unlock(&pgl_lock);
     return r;
 }

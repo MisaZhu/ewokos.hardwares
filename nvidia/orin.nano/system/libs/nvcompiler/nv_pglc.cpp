@@ -33,6 +33,7 @@
 
 #include "pglcompiler.h"
 #include "pglcompiler_frontend.h"
+#include "compiler/nir/nir_builder.h"
 #include "nv_backend.h"
 #include "nv_cubin.h"
 #include "nv_pglc.h"
@@ -196,6 +197,137 @@ pglc_compile_glsl(const char *vert_src, const char *frag_src,
    return nv_decline(res, "no graphics pipeline port (compute kernels only)");
 }
 
+/* The GA10B backend has no fsign ALU op; lower it to the equivalent
+ * comparisons + selects before codegen (sign(±x) = ±1, sign(0) = 0). */
+static bool
+lower_fsign(nir_shader *nir)
+{
+   bool any = false;
+   nir_foreach_function_impl(impl, nir) {
+      nir_builder b = nir_builder_create(impl);
+      bool changed = false;
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr_safe(instr, block) {
+            if (instr->type != nir_instr_type_alu)
+               continue;
+            nir_alu_instr *alu = nir_instr_as_alu(instr);
+            if (alu->op != nir_op_fsign)
+               continue;
+            b.cursor = nir_before_instr(instr);
+            nir_def *x = nir_ssa_for_alu_src(&b, alu, 0);
+            nir_def *zero = nir_imm_float(&b, 0.0f);
+            nir_def *neg = nir_flt(&b, x, zero);
+            nir_def *pos = nir_flt(&b, zero, x);
+            nir_def *res = nir_bcsel(&b, neg, nir_imm_float(&b, -1.0f),
+                                     nir_bcsel(&b, pos,
+                                               nir_imm_float(&b, 1.0f), zero));
+            nir_def_rewrite_uses(&alu->def, res);
+            nir_instr_remove(instr);
+            changed = true;
+         }
+      }
+      if (changed) {
+         nir_progress(true, impl, nir_metadata_control_flow);
+         any = true;
+      }
+   }
+   return any;
+}
+
+/* gl_nir_lower_buffers leaves each SSBO intrinsic carrying the LINKED block
+ * index (the linker orders blocks by hash iteration), while the daemon binds
+ * buffers by the shader's declared layout(binding=N).  Translate every static
+ * block index through the frontend's linked-index -> binding table before the
+ * backend lowers SSBO accesses, or multi-SSBO shaders (Vulkan's two-pass geom
+ * kernels: vout/attr, fb/vout/depth) read and write the wrong buffers. */
+static bool
+const_comp(nir_def *d, unsigned comp, uint32_t *out)
+{
+   if (!d || comp >= d->num_components)
+      return false;
+   nir_instr *in = nir_def_instr(d);
+   if (!in)
+      return false;
+   if (in->type == nir_instr_type_load_const) {
+      *out = nir_instr_as_load_const(in)->value[comp].u32;
+      return true;
+   }
+   if (in->type == nir_instr_type_undef) {
+      *out = 0;
+      return true;
+   }
+   if (in->type != nir_instr_type_alu)
+      return false;
+   nir_alu_instr *alu = nir_instr_as_alu(in);
+   switch (alu->op) {
+   case nir_op_mov:
+      return const_comp(alu->src[0].src.ssa,
+                        alu->src[0].swizzle[comp], out);
+   case nir_op_vec2: case nir_op_vec3: case nir_op_vec4:
+      return const_comp(alu->src[comp].src.ssa,
+                        alu->src[comp].swizzle[0], out);
+   default:
+      return false;
+   }
+}
+
+static bool
+remap_ssbo_bindings(nir_shader *nir, const struct pglc_fe_shaders *sh,
+                    char *log, size_t logsz)
+{
+   uint32_t nblk = pglc_fe_num_ssbos(sh);
+   if (nblk == 0)
+      return true;
+   uint32_t map[NV_MAX_SSBO];
+   for (uint32_t i = 0; i < nblk; i++) {
+      uint32_t b = pglc_fe_ssbo_binding(sh, i);
+      if (b >= NV_MAX_SSBO) {
+         snprintf(log, logsz, "ga10b: SSBO binding %u exceeds %u", b,
+                  NV_MAX_SSBO);
+         return false;
+      }
+      map[i] = b;
+   }
+   nir_foreach_function_impl(impl, nir) {
+      nir_builder b = nir_builder_create(impl);
+      bool changed = false;
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr_safe(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            int src_idx;
+            switch (intr->intrinsic) {
+            case nir_intrinsic_load_ssbo:
+            case nir_intrinsic_load_ssbo_address:
+            case nir_intrinsic_ssbo_atomic:
+               src_idx = 0;
+               break;
+            case nir_intrinsic_store_ssbo:
+               src_idx = 1;
+               break;
+            default:
+               continue;
+            }
+            uint32_t blk;
+            if (!const_comp(intr->src[src_idx].ssa, 0, &blk))
+               continue;
+            if (blk >= nblk)
+               continue;
+            uint32_t binding = map[blk];
+            if (binding == blk)
+               continue;
+            b.cursor = nir_before_instr(instr);
+            nir_src_rewrite(&intr->src[src_idx], nir_imm_int(&b, (int)binding));
+            changed = true;
+         }
+      }
+      if (changed)
+         nir_progress(true, impl, nir_metadata_control_flow);
+   }
+   return true;
+}
+
 /* ---------------------------------------------------------------------------
  * Real on-device compute compile
  * ------------------------------------------------------------------------- */
@@ -233,6 +365,10 @@ compile_compute_source(const char *cs_src,
    if (!pglc_fe_compile_compute(cs_src, nir_opts, &sh, res->log, sizeof(res->log)))
       goto fail;
    cs_nir = pglc_fe_nir(sh, PGLC_STAGE_COMPUTE);
+   if (cs_nir)
+      lower_fsign(cs_nir);
+   if (cs_nir && !remap_ssbo_bindings(cs_nir, sh, res->log, sizeof(res->log)))
+      goto fail;
    if (!cs_nir) {
       snprintf(res->log, sizeof(res->log),
                "ga10b: linked program lacks a CS NIR");
@@ -322,12 +458,11 @@ pglc_compile_compute(const char *frag_src, struct pglc_program *res)
       static bool pgl_opts_init;
       if (!pgl_opts_init) {
          pgl_opts = *nv_be_nir_options();
-         /* Fullscreen fragment wrappers use small fixed-trip loops whose
-          * bodies are straight-line math.  Fully unroll them in the frontend
-          * (the historical GA10B portablegl path) and keep MUFU sin/cos/pow
-          * instead of the CUDA polynomial expansion: the polynomial bloats
-          * ocean to >16K instructions and cannot fit the assembler budget. */
-         pgl_opts.max_unroll_iterations = 32;
+         /* Keep MUFU sin/cos/pow instead of the CUDA polynomial expansion
+          * (the polynomial bloats ocean past the assembler budget), and do
+          * not unroll fixed-trip loops in the frontend: very large fullscreen
+          * shaders (rainwin) otherwise exceed the 32K-instruction SASS limit. */
+         pgl_opts.max_unroll_iterations = 0;
          pgl_opts.max_unroll_iterations_aggressive = 0;
          pgl_opts_init = true;
       }
