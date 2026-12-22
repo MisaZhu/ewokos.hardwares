@@ -44,8 +44,8 @@ suffix.
 ```sh
 make -C hardwares/nvidia/orin.nx/kernel                  # kernel.bin (dynamic 6/8 cores)
 make -C hardwares/nvidia/orin.nx/system x                # X desktop rootfs, HW=orin.nano
-make -C hardwares/nvidia/orin.nx/system sd               # root_aarch64.img (USB ext3 rootfs)
-make -C hardwares/nvidia/orin.nx/efi SELF_ROOT=0         # bootstrap initramfs, rootfs=usb
+make -C hardwares/nvidia/orin.nx/system sd               # root_aarch64.img (ext3 rootfs image)
+make -C hardwares/nvidia/orin.nx/efi SELF_ROOT=0         # bootstrap initramfs, rootfs=auto
 ```
 
 `make -C hardwares/nvidia/orin.nx/efi X=1` is an optional self-root (RAMFS-only)
@@ -73,16 +73,16 @@ orin/INITRAMFS.IMG.LZ4    <- efi/initramfs.img.lz4
 Select the local USB/removable boot entry in UEFI; if network boot is selected
 first, the loader fetches the network image instead.
 
-### USB persistent rootfs
+### External persistent rootfs (USB / SD)
 
-The system build stages `etc/kernel/kernel.conf` with `rootfs = usb`
-(`ROOTFS_POLICY ?= usb`; override with `auto`, `sd` or `nvme`).  Packing
+The system build stages `etc/kernel/kernel.conf` with `rootfs = auto`
+(`ROOTFS_POLICY ?= auto`; override with `usb`, `sd` or `nvme`).  Packing
 with `SELF_ROOT=0` keeps that policy instead of forcing self-root; init then
-starts `usbhostd`, probes `sdfsd -u /dev/usb0 /`, switchroots and runs the
-persistent root's `/etc/init.rd` (`make basic` = serial console, `make gui` =
-framebuffer console, `make x` = xwin desktop).
+tries the boot medium's backend first (USB or onboard SD), switchroots and
+runs the persistent root's `/etc/init.rd` (`make basic` = serial console,
+`make gui` = framebuffer console, `make x` = xwin desktop).
 
-USB stick layout (MBR; the ext3 rootfs must be the last partition with a
+Card/stick layout (MBR; the ext3 rootfs must be the last partition with a
 non-zero start sector, the boot firmware finds the ESP by its FAT32 type):
 
 ```
@@ -93,21 +93,22 @@ partition 2  ext3 (83, last slot)       root_aarch64.img from `make sd`
 ```sh
 make -C hardwares/nvidia/orin.nx/system x        # or gui / basic
 make -C hardwares/nvidia/orin.nx/system sd       # -> root_aarch64.img (512MB, /boot included)
-make -C hardwares/nvidia/orin.nx/efi SELF_ROOT=0 # bootstrap initramfs with rootfs=usb
+make -C hardwares/nvidia/orin.nx/efi SELF_ROOT=0 # bootstrap initramfs with rootfs=auto
 ```
 
 Write `root_aarch64.img` to partition 2 (or `mkfs.ext3` the partition and copy
 the staged `system/build_aarch64/` tree, creating `/boot`) and copy the ESP
-files from `efi/`.  While probing the USB rootfs, init keeps usbhostd's MSC
-automount disabled so a FAT32 mount daemon cannot contend for the shared MSC
-transport; automount is re-enabled after switchroot when the USB disk is not
-the root.  The initramfs needs `sdfsd`, `usbhostd` and `switchroot`, all of
-which are in the default bootstrap file list.
+files from `efi/`.  The same layout works from a USB reader or the onboard SD
+slot.  While probing a USB rootfs, init keeps usbhostd's MSC automount disabled
+so a FAT32 mount daemon cannot contend for the shared MSC transport; automount
+is re-enabled after switchroot for a non-USB root.  The initramfs needs
+`sdfsd`, `usbhostd` and `switchroot`, all of which are in the default bootstrap
+file list.
 
-At boot the loader takes the USB path (`[uefi] boot source=usb`), usbhostd
-enumerates the MSC device, sdfsd mounts the ext3 rootfs partition, and init
-switchroots into it (`init: rootfs selected=usb bootnet=0`). The xwin desktop
-and USB HID input then come up from the persistent root.
+With `rootfs = auto`, the loader selects the boot medium (`boot source=usb` or
+`boot source=sd`), init mounts the ext3 rootfs partition (`selected=usb` or
+`selected=sd`) and switchroots into it. The xwin desktop and input stack then
+come up from the persistent root.
 
 Use USB media that enumerates reliably on the USB2 root-port path. If a device
 drops off during descriptor fetch after the hub-port reset, use another USB2

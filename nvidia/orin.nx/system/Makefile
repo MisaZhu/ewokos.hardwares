@@ -25,12 +25,13 @@ GPU_FW_DIR ?= /Users/tony/work/gpu-fw/ga10b
 # same SDK dir (system/build_aarch64/orin.nano): clean it when switching.
 NANO_SYSTEM = $(abspath ../../orin.nano/system)
 
-# Persistent rootfs policy staged into etc/kernel/kernel.conf.  The shared
-# orin.nano file says rootfs=sd (its SD-card boot); orin.nx defaults to its
-# USB ext3 rootfs partition.  Override with ROOTFS_POLICY=auto|sd|nvme.
+# Persistent rootfs policy staged into etc/kernel/kernel.conf.  auto tries
+# the boot medium's backend first (SD slot or USB) and then the other
+# external rootfs backends, so the same card boots from either the onboard
+# SD slot or a USB reader.  Override with ROOTFS_POLICY=usb|sd|nvme.
 # Self-root packing (../efi SELF_ROOT=1) still rewrites the packed copy to
 # rootfs=self.
-ROOTFS_POLICY ?= usb
+ROOTFS_POLICY ?= auto
 
 # Bring-up port: console-only basic system (serial shell on the boot RAMFS)
 # plus the shared USB host stack (xHCI + usbhostd + HID + MSC FAT32).
