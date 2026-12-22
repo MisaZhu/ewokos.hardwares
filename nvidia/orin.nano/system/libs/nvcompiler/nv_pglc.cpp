@@ -200,11 +200,12 @@ pglc_compile_glsl(const char *vert_src, const char *frag_src,
  * Real on-device compute compile
  * ------------------------------------------------------------------------- */
 static bool
-compile_compute_source(const char *cs_src, struct pglc_program *res)
+compile_compute_source(const char *cs_src,
+                       const struct nir_shader_compiler_options *nir_opts,
+                       uint32_t be_flags, struct pglc_program *res)
 {
    struct pglc_fe_shaders *sh = NULL;
    struct nv_be_result be;
-   const struct nir_shader_compiler_options *nir_opts;
    nir_shader *cs_nir;
    struct pglc_stage *st;
    struct nv_pglc_stage *ab;
@@ -229,7 +230,6 @@ compile_compute_source(const char *cs_src, struct pglc_program *res)
             tex_base = (uint32_t)v;
       }
    }
-   nir_opts = nv_be_nir_options();
    if (!pglc_fe_compile_compute(cs_src, nir_opts, &sh, res->log, sizeof(res->log)))
       goto fail;
    cs_nir = pglc_fe_nir(sh, PGLC_STAGE_COMPUTE);
@@ -238,7 +238,8 @@ compile_compute_source(const char *cs_src, struct pglc_program *res)
                "ga10b: linked program lacks a CS NIR");
       goto fail;
    }
-   if (!nv_be_compile_compute(cs_nir, &be, tex_base, res->log, sizeof(res->log)))
+   if (!nv_be_compile_compute_ex(cs_nir, &be, tex_base, be_flags,
+                                 res->log, sizeof(res->log)))
       goto fail;
    if (be.skipped)
       goto fail;
@@ -316,7 +317,22 @@ pglc_compile_compute(const char *frag_src, struct pglc_program *res)
    cs_src = pglc_fe_fragment_to_compute_source(frag_src);
    if (!cs_src)
       return nv_decline(res, "out of memory building compute source");
-   ok = compile_compute_source(cs_src, res);
+   {
+      static struct nir_shader_compiler_options pgl_opts;
+      static bool pgl_opts_init;
+      if (!pgl_opts_init) {
+         pgl_opts = *nv_be_nir_options();
+         /* Fullscreen fragment wrappers use small fixed-trip loops whose
+          * bodies are straight-line math.  Fully unroll them in the frontend
+          * (the historical GA10B portablegl path) and keep MUFU sin/cos/pow
+          * instead of the CUDA polynomial expansion: the polynomial bloats
+          * ocean to >16K instructions and cannot fit the assembler budget. */
+         pgl_opts.max_unroll_iterations = 32;
+         pgl_opts.max_unroll_iterations_aggressive = 0;
+         pgl_opts_init = true;
+      }
+      ok = compile_compute_source(cs_src, &pgl_opts, 0, res);
+   }
    free(cs_src);
    return ok;
 }
@@ -364,5 +380,6 @@ pglc_compile_compute_raw(const char *cs_src, struct pglc_program *res)
       res->success = true;
       return true;
    }
-   return compile_compute_source(cs_src, res);
+   return compile_compute_source(cs_src, nv_be_nir_options(),
+                                 NV_BE_FLAG_CUDA_MATH, res);
 }

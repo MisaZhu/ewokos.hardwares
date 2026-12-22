@@ -50,10 +50,20 @@ bool nv_lower_tex(nir_shader *nir, uint32_t *tex_mask, uint32_t tex_ssbo_base,
  * against these.  NULL if the compiler cannot be initialised. */
 const struct nir_shader_compiler_options *nv_be_nir_options(void);
 
+/* Backend compile flags.  NV_BE_FLAG_CUDA_MATH rewrites GLSL sin/cos/pow to
+ * CUDA 13.5 polynomial sequences; portablegl shaders keep the direct MUFU
+ * lowering instead (smaller and matching the validated GA10B graphics path). */
+enum {
+    NV_BE_FLAG_CUDA_MATH = 1u << 0,
+};
+
 /* Compile a linked compute NIR (uniforms -> load_uniform byte offsets, SSBOs
  * -> linked-block load/store_ssbo, samplers -> indices) to sm_87 SASS.  `cs`
  * is NOT modified: the backend clones it.  On failure returns false with a
  * message in log. */
+bool nv_be_compile_compute_ex(nir_shader *cs, struct nv_be_result *res,
+                              uint32_t tex_ssbo_base, uint32_t flags,
+                              char *log, size_t logsz);
 bool nv_be_compile_compute(nir_shader *cs, struct nv_be_result *res,
                            uint32_t tex_ssbo_base, char *log, size_t logsz);
 

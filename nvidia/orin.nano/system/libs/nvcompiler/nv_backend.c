@@ -6498,7 +6498,7 @@ static void group_reduction_shuffles(nir_shader* nir) {
     }
 }
 
-static bool lower(nir_shader* nir, bool* compact, bool* mixed) {
+static bool lower(nir_shader* nir, bool* compact, bool* mixed, uint32_t flags) {
     /* shared variables: assign byte offsets (info.shared_size) and turn
      * derefs into load_shared/store_shared; private locals become SSA where
      * the indexing allows it */
@@ -6519,7 +6519,8 @@ static bool lower(nir_shader* nir, bool* compact, bool* mixed) {
     nir_lower_vars_to_ssa(nir);
     nir_lower_system_values(nir);
     nir_lower_compute_system_values(nir, NULL);
-    lower_cuda_math(nir);
+    if (flags & NV_BE_FLAG_CUDA_MATH)
+        lower_cuda_math(nir);
     lower_half_unpack(nir);
     nir_lower_alu_to_scalar(nir, NULL, NULL);
     nir_lower_load_const_to_scalar(nir);
@@ -7206,8 +7207,9 @@ int nv_compact_masks(nv_asm* a) {
     return nv_asm_finish(a);
 }
 
-bool nv_be_compile_compute(nir_shader* cs, struct nv_be_result* res,
-                           uint32_t tex_ssbo_base, char* log, size_t logsz) {
+bool nv_be_compile_compute_ex(nir_shader* cs, struct nv_be_result* res,
+                              uint32_t tex_ssbo_base, uint32_t flags,
+                              char* log, size_t logsz) {
     if (!cs || !res) return false;
     memset(res, 0, sizeof(*res));
 
@@ -7217,7 +7219,7 @@ bool nv_be_compile_compute(nir_shader* cs, struct nv_be_result* res,
         return false;
     }
     bool compact, mixed;
-    if (!lower(nir, &compact, &mixed)) {
+    if (!lower(nir, &compact, &mixed, flags)) {
         snprintf(log, logsz, "shared %u exceeds the 48KB sm_87 cap",
                  nir->info.shared_size);
         res->skipped = 1;
@@ -7287,6 +7289,12 @@ bool nv_be_compile_compute(nir_shader* cs, struct nv_be_result* res,
     free(asmb);
     ralloc_free(nir);
     return ok;
+}
+
+bool nv_be_compile_compute(nir_shader* cs, struct nv_be_result* res,
+                           uint32_t tex_ssbo_base, char* log, size_t logsz) {
+    return nv_be_compile_compute_ex(cs, res, tex_ssbo_base,
+                                    NV_BE_FLAG_CUDA_MATH, log, logsz);
 }
 
 void nv_be_result_free(struct nv_be_result* res) {
