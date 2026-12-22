@@ -1,12 +1,12 @@
 # MThreads MTT E300 (M1000 "Changjiang" SoC) EwokOS port
 
-Step-by-step build / TFTP boot / driver verification guide (main repo):
+Step-by-step build / boot media / driver verification guide (main repo):
 `docs/benchmark/e300-step-by-step.md` (EN) and `e300-step-by-step.zh.md` (中文).
 
 Status: **bring-up verified on real hardware** (2026-12-21). The kernel
 BSP, minimal console user-space image and U-Boot boot bundle are implemented,
 build cleanly, and boot on an M1000 AIMODULE reference board (64GiB module)
-over U-Boot 2025.04 TFTP: 64GiB DRAM detected, 12 Cortex-A78 cores brought up
+from U-Boot 2025.04 boot media: 64GiB DRAM detected, 12 Cortex-A78 cores brought up
 via PSCI, ext3 initrd mounted, serial login `root/root` and shell commands
 work. Storage and networking bring-up and performance work is also verified:
 eMMC 8-bit HS50 + ADMA2 (58.3GiB, 45.5MB/s sequential read), NVMe polled
@@ -150,10 +150,11 @@ make -C hardwares/mthreads/mtt.e300/boot              # 默认 SMP
 make -C hardwares/mthreads/mtt.e300/boot KERNEL_VARIANT=_up
 ```
 
-### U-Boot 网络启动（TFTP）
+### 启动介质安装与 U-Boot 启动（TFTP）
 
 将 `boot/kernel.bin`、`boot/initramfs.img` 与板级 DTB
-`m1000-aimodule.dtb` 放入 TFTP 根目录，然后在 U-Boot 提示符下：
+`m1000-aimodule.dtb` 安装到启动介质根目录（已验证路径为 U-Boot 的 TFTP
+根目录），然后在 U-Boot 提示符下：
 
 ```text
 tftpboot ${dtbaddr} m1000-aimodule.dtb
@@ -200,14 +201,14 @@ initrd 经 `booti` 参数由 U-Boot 写入 DTB `/chosen/linux,initrd-start/end`�
   `system/libs/bsp/src/bsp_eth.c` 使用 64-bit DMA 描述符（`DMACFG=0x40200710`,
   `ADDR64=1`, RXBS=2048）与 `TBQP/RBQP + TBQPH/RBQPH`，128 项 TX/RX ring、
   cached sys_dma 缓冲 + 按帧 `sys_cache_op`，TX 描述符异步排队（不再逐帧
-  等完成），MDIO 读 PHY BMSR 判断链路，MAC 取自 `SA1B/SA1T`
-  （`ac:86:d1:10:0e:36`）。`system/drivers/net/net.c` 实现
+  等完成），MDIO 读 PHY BMSR 判断链路，MAC 取自 `SA1B/SA1T`。
+  `system/drivers/net/net.c` 实现
   `NETDEV_RX_BATCH_V1` 批量收包（每 IPC 最多 32 帧）与约 1ms 自适应轮询；
   与共享 `system/network` 的 socket lib/netd 一起编入 initramfs 并由
-  `init.ramfs.rd` 拉起；实测 DHCP 获得 `192.168.8.10/24`、网关
-  `192.168.8.1`，从树莓派 `ping` 通。第二路 GEM（gem1 @ 0x736000）可读
-  寄存器（MAC `ac:86:d1:10:0e:37`），但 U-Boot 未启用其时钟/引脚，
-  MDIO PHY0–4 全无响应，判定该参考板第二网口未接线/未初始化，暂不提供 eth1。
+  `init.ramfs.rd` 拉起；实测通过 DHCP 获得地址与网关，同网段主机可
+  `ping` 通。第二路 GEM（gem1 @ 0x736000）可读寄存器，但 U-Boot 未启用
+  其时钟/引脚，MDIO PHY0–4 全无响应，判定该参考板第二网口未接线/
+  未初始化，暂不提供 eth1。
 - **GPU / 显示边界**：GPU `@0x800000` 可安全读取配置寄存器（`hwprobe` 读得
   `0x0a22220a 0xaa8a0200 ...`，DAA/misc 为 0），DPU `dc9x00@0x300000/0x404000`、
   DPTX/DSI 位于 SoC 内；AOSP vendor 目录里有 MUSA 固件/用户态（`musa.fw.*`,
@@ -261,10 +262,10 @@ initrd 经 `booti` 参数由 U-Boot 写入 DTB `/chosen/linux,initrd-start/end`�
     等完成）；net 守护实现 `NETDEV_RX_BATCH_V1` 批量收包（每 IPC 最多
     32 帧）和约 1ms 自适应轮询，并将原先 16 项 ring/非缓存缓冲/10ms
     轮询替换掉。新增 `/bin/nettest udp-tx/udp-rx/tcp-tx/tcp-rx` 工具。
-  - 树莓派侧对测（千兆直连 192.168.8.1 ↔ 192.168.8.10，`bad=0` 校验
-    负载）：优化前 UDP TX ≈237 Mbps、UDP RX ≈190 Mbps（高速突发丢包明显）、
+  - 主机侧对测（千兆直连，同网段主机 ↔ 板卡，`bad=0` 校验负载）：优化前
+    UDP TX ≈237 Mbps、UDP RX ≈190 Mbps（高速突发丢包明显）、
     TCP RX ≈194–249 Mbps 且偶发 IP 长度错误、TCP TX ≈141 Mbps；优化后
-    **UDP TX ≈315 Mbps（Pi 收齐 84,380/84,380 包，零丢包）**、
+    **UDP TX ≈315 Mbps（主机收齐 84,380/84,380 包，零丢包）**、
     **UDP RX ≈645 Mbps（3 秒 172,761 包，bad=0；驱动 `dropped=0 rxe=0`，
     剩余丢包点在 netd socket 队列）**、**TCP RX ≈304 Mbps（115 MB 逐字节
     收齐，bad=0）**、**TCP TX ≈143 Mbps**。当前 TX 上限主要来自 netd
@@ -290,7 +291,8 @@ initrd 经 `booti` 参数由 U-Boot 写入 DTB `/chosen/linux,initrd-start/end`�
 
 ### 真机验证记录（2026-12-21）
 
-- 通过 TFTP 加载 `kernel.bin` + `initramfs.img`（`booti` 原地运行，无搬移），
+- 通过启动介质（TFTP 根目录）加载 `kernel.bin` + `initramfs.img`
+  （`booti` 原地运行，无搬移），
   内核打印 `[E300] x0=<relocated dtb> fdt ok`、`phy mem size 65504 MB`、
   `allocable mem info ... (64568 MB)`，rootfs 由 initrd 挂载，`login: root/root`
   进入 `/bin/shell`。
@@ -303,136 +305,39 @@ initrd 经 `booti` 参数由 U-Boot 写入 DTB `/chosen/linux,initrd-start/end`�
   （物理早期不可达），必须 hidden 或使用固定物理暂存；U-Boot 已把 DTB 迁到
   0x17bebbe000 一类高地址，不能假设仍留在原 `dtbaddr`。
 
-## MCP debug workflow (M1000 AIMODULE reference board)
+## Boot media and U-Boot notes (M1000 AIMODULE reference board)
 
-Verified on 2026-12-21 on an M1000 AIMODULE reference board (U-Boot
-2025.04) using the `bb` board-pxe MCP service on a Raspberry Pi debug host.
+Verified on 2026-12-21 with U-Boot 2025.04.
 
-### Environment
+- Install `kernel.bin`, `initramfs.img`, and `m1000-aimodule.dtb` at the root
+  of the U-Boot boot source. For the verified network boot path this is the
+  TFTP server root; U-Boot's saved environment provides `${dtbaddr}`,
+  `${kerneladdr}`, `${initrdaddr}`, `serverip`, and `ipaddr`. Configure
+  `serverip`/`ipaddr` for your network.
+- The board has two GMACs, but this U-Boot only instantiates `eth0`
+  (`ethernet@734000`); connect the network cable to that port. The firmware
+  has `tftpboot`/`bootp`/`ping` but no `pxe`, `sysboot`, `wget`, or `dhcp`.
+- Boot from the U-Boot prompt:
 
-| Item | Value |
-| --- | --- |
-| Debug host | Raspberry Pi (`raspi-mcp`, `10.91.8.83`) |
-| MCP service | `board-pxe-mcp.service` (root), TCP `10.91.8.83:8899`, line-delimited JSON-RPC; Web UI on `:8800` |
-| Target UART | CP2102N on the Pi as `/dev/ttyUSB0`, 115200 8N1 |
-| Reset / power | Pi sysfs GPIO: reset BCM19 (header pin 35, active-low 100 ms pulse), power BCM26 (header pin 37); `hw_reset {"via":"gpio"}` selects the Raspi adapter |
-| TFTP server | Pi `eth0` `192.168.8.1`; U-Boot `eth0` (`ethernet@734000`) static `192.168.8.10/24`; files in Pi `pxe/tftp/` (`Image`, `m1000-aimodule.dtb`) |
+  ```text
+  tftpboot ${dtbaddr} m1000-aimodule.dtb
+  tftpboot ${kerneladdr} kernel.bin
+  tftpboot ${initrdaddr} initramfs.img
+  booti ${kerneladdr} ${initrdaddr}:${filesize} ${dtbaddr}
+  ```
 
-The board has two GMACs, but this U-Boot only instantiates `eth0`
-(`ethernet@734000`); the network cable must be on that port. The firmware has
-`tftpboot`/`bootp`/`ping` but no `pxe`, `sysboot`, `wget`, or `dhcp` commands,
-so the verified network boot path is static-IP TFTP rather than standard PXE.
-
-### Calling the MCP tools over TCP
-
-The service can be called with a small line-delimited JSON-RPC client (one
-connection per invocation is sufficient):
-
-```bash
-cat > /tmp/mcpq.py <<'EOF'
-import json, socket, sys
-
-HOST, PORT = "10.91.8.83", 8899
-
-def rpc(f, i, method, params=None):
-    req = {"jsonrpc": "2.0", "id": i, "method": method}
-    if params is not None:
-        req["params"] = params
-    f.write((json.dumps(req) + "\n").encode())
-    while True:
-        line = f.readline()
-        if not line:
-            raise RuntimeError("MCP EOF")
-        msg = json.loads(line)
-        if msg.get("id") == i:
-            return msg
-
-s = socket.create_connection((HOST, PORT), timeout=120)
-f = s.makefile("rwb", buffering=0)
-rpc(f, 1, "initialize", {
-    "protocolVersion": "2025-06-18",
-    "clientInfo": {"name": "mtt-e300-debug", "version": "0"},
-    "capabilities": {},
-})
-f.write((json.dumps({"jsonrpc": "2.0",
-                     "method": "notifications/initialized"}) + "\n").encode())
-tool = sys.argv[1]
-args = json.loads(sys.argv[2]) if len(sys.argv) > 2 else {}
-res = rpc(f, 2, "tools/call", {"name": tool, "arguments": args}).get("result", {})
-print(res.get("content", [{}])[0].get("text", ""))
-sys.exit(1 if res.get("isError") else 0)
-EOF
-
-python3 /tmp/mcpq.py hw_status '{}'
-python3 /tmp/mcpq.py serial_control '{"action":"status"}'
-python3 /tmp/mcpq.py serial_log '{"action":"read","lines":50}'
-```
-
-Tools used in this flow: `hw_status`, `hw_reset`, `serial_control`,
-`serial_log`. Send U-Boot/shell input with
-`serial_control {"action":"write","text":"...","eol":"cr"}`; read output from
-the Pi serial cache with `serial_log {"action":"read","lines":N}`.
-
-When polling `serial_log`, deduplicate by `(timestamp, text)` instead of
-filtering strictly on `since`: multiple serial lines can share the same
-millisecond timestamp. Wait loops must stop on both success markers
-(`U-Boot>`, `m1000 login:`) and terminal failure markers (`Starting kernel`,
-`Kernel panic`, `Bad Linux ARM64 Image magic!`, `TFTP error`, etc.).
-
-### Reset and enter the U-Boot prompt
-
-```bash
-# 1) Verify the debug path, then reset the target via the Pi GPIO adapter
-python3 /tmp/mcpq.py hw_status '{}'
-python3 /tmp/mcpq.py hw_reset '{"via":"gpio"}'
-
-# 2) Poll serial_log; when "Press <SPACE> key to stop autoboot in  2s"
-#    appears, immediately send spaces (no EOL) to break autoboot
-python3 /tmp/mcpq.py serial_control '{"action":"write","text":" ","eol":"none"}'
-# wait until the prompt "U-Boot>" appears in serial_log
-```
-
-The 2 s stop window is easy to miss if polling is slow; read the tail of the
-serial log with ~40 ms polling and react as soon as the `Press <SPACE>` line
-appears. If the window is missed, the configured TFTP boot runs or the default
-boot falls back. Do not use the U-Boot `reset` command on this board: it
-printed `resetting ...` and hung until a GPIO19 reset from MCP; always reset
-through `hw_reset`.
-
-### Verified U-Boot boot configuration
-
-```text
-tftpblocksize=1468
-tftpwindowsize=1
-netretry=no
-tftptimeout=1000
-tftptimeoutcountmax=2
-preboot=confirm; run fanboot
-bootcmd=run netboot; autoboot
-netboot=echo Network boot via TFTP from ${serverip}: dtb=${dtb} kernel=${kernel}; mw.l ${dtbaddr} 0 1; mw.l ${kerneladdr} 0 1; tftpboot ${dtbaddr} ${dtb}; tftpboot ${kerneladdr} ${kernel}; run nvmeparam; booti ${kerneladdr} - ${dtbaddr}
-```
-
-- `tftpblocksize=1468` + `tftpwindowsize=1` are required for usable speed:
-  the default 512-byte blocks measured ~18.6 KiB/s; with these values the
-  27 MB `Image` loads at ~0.8–1 MiB/s.
-- This U-Boot build's shell has no `if`, `then`, or `&&`/`||` operators;
-  semicolon-separated commands continue after a failed command. The fallback
-  is therefore built around `booti` validation: the kernel and DTB magic
-  headers are zeroed before TFTP, so if TFTP fails (no link, timeout, or
-  server `File not found`), `booti` fails with `Bad Linux ARM64 Image magic!`
-  and execution falls through to the built-in `autoboot` command. `autoboot`
-  scans `/boot/` on NVMe, finds `vmlinuz-6.6.10`, and loads its matching DTB
-  from `/usr/lib/linux-image-6.6.10/m1000/${dtb}`.
-- Verified: normal TFTP reset reaches the Ubuntu 22.04.4 login prompt; an
-  unreachable TFTP server falls back after about 45 s (20 s ARP timeout per
-  file); a missing file (`TFTP error: 'File not found'`) falls back in a few
-  seconds. `autoboot` is a built-in command; `run autoboot` is wrong because
-  there is no env variable of that name.
-- The TFTP-booted kernel is the AOSP prebuilt 6.6.98-android15 `Image` with
-  `m1000-aimodule.dtb` and the NVMe root `/dev/nvme0n1p2`. Because the rootfs
-  `/lib/modules` tree is for the original 6.6.10 kernel, module-dependent
-  services (NetworkManager, D-Bus, GDM) fail after TFTP boot, while ttyS0 login
-  and the root filesystem are usable.
+- `tftpblocksize=1468` and `tftpwindowsize=1` are required for usable speed:
+  default 512-byte blocks measured ~18.6 KiB/s; with these values the stock
+  27 MB image loads at ~0.8–1 MiB/s.
+- This U-Boot shell has no `if`, `then`, or `&&`/`||` operators;
+  semicolon-separated commands continue after a failed command. The default
+  `bootcmd` uses `booti` validation as its fallback gate and keeps the stock
+  NVMe boot as a fallback path; do not modify the environment (`saveenv`).
+- Stop autoboot during the `Press <SPACE> key to stop autoboot in 2s` window.
+  U-Boot relocates the DTB near the top of 64 GiB RAM and passes its address
+  to the kernel in `x0`.
+- Reset through the board power/reset control; the U-Boot `reset` command can
+  hang on this board.
 
 ### Fan control in EwokOS (`fand` + `bsp_fan.c`)
 
@@ -444,36 +349,6 @@ duty is bits 23:16 of word `0x14` (byte offset `0x16`), inverted on the
 carrier: `raw = round((100 - percent) * 256 / 100)`. Verified on real
 board via `devcmd /dev/fan speed N` / `status`: period `10000 ns`,
 0% -> `raw=0xff`, 30% -> `0xb3`, 100% -> `0x00`, `enabled=1`.
-
-### Fan PWM control via U-Boot (historical reference)
-
-The fan is on `pwm1@701000` channel 2 (PWM6). U-Boot's control DTB leaves
-`/pwm@701000` disabled, so it must be enabled and bound before the `pwm`
-command works:
-
-```text
-setenv fanboot 'fdt addr ${fdtcontroladdr}; fdt set /pwm@701000 status okay; bind /pwm@701000 mthreads_pwm; pwm config 0 2 10000 7000; pwm enable 0 2'
-setenv preboot 'confirm; run fanboot'
-saveenv
-```
-
-The PWM output is inverted on this board: effective fan speed is
-approximately `100% - register_duty`. With a 10000 ns period (100 kHz):
-
-| Desired fan speed | Register duty (`duty_ns`) | Raw 8-bit value |
-| --- | --- | --- |
-| 50% | 5000 | `0x80` |
-| 30% | 7000 | `0xb3` |
-| 20% | 8000 | `0xcd` |
-
-Verify from U-Boot with `md 0x701000 6`: the last word contains channel
-duties in bytes 0..3, so 30% fan speed (`7000 ns` register) reads byte 2 as
-`0xb3`. After Linux boots, `/sys/class/pwm/pwmchip0/pwm2` reports the same
-setting (`period=10000`, `duty_cycle≈6992`, `enable=1`); Linux does not reset
-it. Note that the early boot entry table initially leaves the fan at ~50%
-(`0x80`) until U-Boot's `preboot` executes `fanboot`; to change the
-power-on-early-boot value itself would require editing the entry table,
-not just U-Boot environment.
 
 ## References
 
