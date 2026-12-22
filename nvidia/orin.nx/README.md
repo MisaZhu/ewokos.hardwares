@@ -36,7 +36,7 @@ keeps `cores = 8`; the loader's DTB core table and the kernel's
 
 ## Build
 
-Requires the `aarch64-none-elf` toolchain (GCC 14.3 tested), python3,
+Requires the `aarch64-none-elf` toolchain, python3,
 e2fsprogs (`mke2fs`) and e2tools (`e2cp`/`e2mkdir` for `system sd`). The efi recipe uses BSD `sed -i ''`, as orin.nano does; on
 GNU/Linux, run it with a `sed` wrapper in PATH that drops the empty `-i`
 suffix.
@@ -70,9 +70,8 @@ orin/KERNEL.BIN           <- efi/kernel.bin
 orin/INITRAMFS.IMG.LZ4    <- efi/initramfs.img.lz4
 ```
 
-UEFI boot priority must put the local USB/removable device ahead of PXE when
-using the card/stick; if PXE is selected first the loader reports
-`[uefi] boot source=net` and fetches the PXE copy instead.
+Select the local USB/removable boot entry in UEFI; if network boot is selected
+first, the loader fetches the network image instead.
 
 ### USB persistent rootfs
 
@@ -105,27 +104,14 @@ transport; automount is re-enabled after switchroot when the USB disk is not
 the root.  The initramfs needs `sdfsd`, `usbhostd` and `switchroot`, all of
 which are in the default bootstrap file list.
 
-**Board verification (2026-12-22, Orin Nano devkit 6-core / 7861MB, dynamic
-board match):** an 8GB SD card written with this layout and read through a
-USB2 HS card reader (`14cd:1212`) booted successfully:
+At boot the loader takes the USB path (`[uefi] boot source=usb`), usbhostd
+enumerates the MSC device, sdfsd mounts the ext3 rootfs partition, and init
+switchroots into it (`init: rootfs selected=usb bootnet=0`). The xwin desktop
+and USB HID input then come up from the persistent root.
 
-```
-[uefi] boot source=usb
-[uefi] boot ramfs 32 MB @...
-usbhostd: dev=1 vid=14cd pid=1212 class=00 mps0=64 speed=2 depth=1
-usbhostd: msc claimed dev=1
-sdfsd: usb rootfs partition lba=1064960
-init: rootfs selected=usb bootnet=0
-fbdisplayd: DCE bring-up r=0
-fbdisplayd: scan-out window 1920x1080 inside 3840x2160 fb (pitch 15360)
-```
-
-The xwin desktop came up on the DCE scan-out and USB HID input enumerated
-behind the hub.  Note: the aigo U330 USB3 stick does **not** work on this
-USB2-only mainline path — after its hub-port reset the device drops off the
-bus during descriptor fetch (the port returns `0100 change=0001`); the
-USB2 HS card reader works reliably.  Use a USB2-capable stick or the card
-reader as the rootfs medium.
+Use USB media that enumerates reliably on the USB2 root-port path. If a device
+drops off during descriptor fetch after the hub-port reset, use another USB2
+medium.
 
 ### Boot ramfs from NVMe
 
@@ -145,42 +131,22 @@ struct { uint64_t off, len; } extents[count]   disk byte offset, length
 
 The loader reads the extents through UEFI Block I/O on the NVMe disk of that
 size, then checks the word sum and the ext superblock magic. On any mismatch
-it falls back to the ESP image. A 960MB image (model included) loads in under
-one second.
+it falls back to the ESP image.
 
 ## Serial console
 
-Debug UART (UARTC), 115200 8N1, as on orin.nano. Login: `root` / `root`.
+Debug UART (UARTC), 115200 8N1. Login: `root` / `root`.
 Serial input to uartd is dropped when sent quickly; type at a normal pace.
 
-## Verification status (Orin NX 16GB, L4T R36.4.4 UEFI, 2026-12-07)
+## Notes
 
-| Item | Result |
-| --- | --- |
-| Boot | `orin: ... cores=8`, `gic boot-core=0 gicr=8/8 spi-aff=0x10000`; X desktop on HDMI, `[uefi] provider scan-out fb adopted 1920x1080` |
-| GA10B | `orin g3d: GA10B bring-up OK` |
-| `llm --selftest /fs/kuda` | 504 PASS / 0 FAIL, every load on GA10B |
-| `ga10bd --hw compute` | `vadd PASS (1024 elements, 4 blocks x 256 threads)` |
-| colorglass | `ga10b: kernel pgl_cs`, 86-87 FPS at 1920x1080 full screen, 6% CPU |
-| `/bin/llm /models/llama.gguf --cubin /lib/kuda/ops.q8b --ctx 512` | Llama-3.2-1B Q4_K_M decode 98-102 tok/s on GA10B, model load about 4 min |
-
-Rebuilt on this tree and booted again on 2026-12-08: the 960MB ramfs was read
-from NVMe extents (`checksum ok`), `GA10B bring-up OK`, and the same llm
-command answered three turns at 100-104 tok/s on GA10B.
-
-Known issues:
-
-- Some boots find no GOP (`provider fb: no gop`, `connect-all: gop still
-  missing`) and come up headless; seen after a power cycle and once after a
-  Linux warm reboot.
-- The loader tries the network (PXE) before the ESP, as orin.nano does.
-  With no network, the kernel lookup spends about 1 min 45 s on the network
-  paths before it falls back to `\orin\KERNEL.BIN`.
+- UEFI must provide a GOP for the display path; otherwise the boot comes up
+  headless.
+- The loader tries network boot before the ESP; with no network it can spend
+  time on network paths before falling back to `\orin\KERNEL.BIN`.
 - VIC writes to the UEFI scan-out return success but do not land, so
-  fbdisplayd copies each full frame on the CPU (about 86% CPU).
-- After about 3 hours idle at the shell, the serial console stopped
-  responding.
-- Orin NX 8GB (6 cores, DS-10712-001 v1.7 p8) is untested.
+  fbdisplayd copies each full frame on the CPU.
+- Serial console input should be paced; long lines may be dropped.
 
 ## Layout
 
