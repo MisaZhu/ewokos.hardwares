@@ -759,6 +759,8 @@ static int opt_query = 0;  /* NV04_DISPLAY_COMMON queries: displays/EDID/DP link
 static uint32_t g_hDC, g_auxid;
 static uint8_t g_edid[512];
 static uint32_t g_edid_len;
+static int g_sink_connected;
+static int g_query_done;
 static uint8_t g_dpcd_caps[16];
 static int g_wm_incr;
 static int aux_xfer(uint32_t cmd, uint32_t addr, uint8_t* data, uint32_t n) {
@@ -847,11 +849,13 @@ static int do_query(uint32_t hRoot, uint32_t hDev) {
     uint32_t supp = *(uint32_t*)(p + 4);
     klog("dceprobe: GET_SUPPORTED result=%d displayMask=%08x ddc=%08x\n", r, supp, *(uint32_t*)(p + 8));
     if (r != 0) return r;
+    g_query_done = 1;
 
     memset(p, 0, sizeof(p));
     *(uint32_t*)(p + 8) = supp;
     r = rm_control(hRoot, hDC, 0x730108U, p, 16);    /* SYSTEM_GET_CONNECT_STATE */
     uint32_t conn = (r == 0) ? *(uint32_t*)(p + 8) : 0;
+    g_sink_connected = conn != 0;
     klog("dceprobe: GET_CONNECT_STATE result=%d connected=%08x\n", r, conn);
 
     for (uint32_t h = 0; h < 2U; h++) {
@@ -1380,6 +1384,10 @@ static int do_modeset(uint32_t hDisp) {
     uint8_t p[96];
     dmode_t m;
     int r;
+    if (g_query_done && !g_sink_connected) {
+        klog("dceprobe: no display sink connected, headless bring-up without modeset\n");
+        return 0;
+    }
     if (!g_hDC || pick_mode(&m) != 0) {
         klog("dceprobe: modeset needs query stage (0x73 object + EDID)\n");
         return -1;
@@ -1859,8 +1867,44 @@ static int do_disprm(volatile uint8_t* region, uint64_t phy,
     return 0;
 }
 
+/* Display bus clocks and resets.  UEFI leaves the whole display clock tree
+ * enabled and both display resets released when its display driver comes up;
+ * headless boots (no GOP) never touch them, and the DCE firmware faults on
+ * its first NVDisplay/DPAUX register access during DCE_RM_INIT.  Only bring
+ * the missing pieces up when the hub/disp clocks were not already enabled. */
+static void disp_clocks_on(void) {
+    static const uint32_t ids[] = {
+        19, 84, 85, 86, 87, 88, 125, 126, 131, 438, 439, 441, 442, 443,
+        449, 452, 454, 467
+    };
+    if (bsp_bpmp_init() != 0) {
+        klog("dceprobe: display clk bpmp init failed\n");
+        return;
+    }
+    int32_t hub_en = 0, disp_en = 0;
+    bsp_bpmp_clk_is_enabled(84U, &hub_en);
+    bsp_bpmp_clk_is_enabled(85U, &disp_en);
+    if (hub_en && disp_en)
+        return;
+    int r = bsp_bpmp_pg_on(3U);
+    klog("dceprobe: display pg(3) on r=%d\n", r);
+    for (uint32_t i = 0; i < sizeof(ids) / sizeof(ids[0]); i++) {
+        int32_t en = 0;
+        if (bsp_bpmp_clk_is_enabled(ids[i], &en) == 0 && en != 0)
+            continue;
+        r = bsp_bpmp_clk_enable(ids[i]);
+        bsp_bpmp_clk_is_enabled(ids[i], &en);
+        klog("dceprobe: display clk %u enable r=%d en=%d\n", ids[i], r, en);
+    }
+    r = bsp_bpmp_reset_deassert(16U);
+    klog("dceprobe: display reset(16) deassert r=%d\n", r);
+    r = bsp_bpmp_reset_deassert(8U);
+    klog("dceprobe: display reset(8 dpaux) deassert r=%d\n", r);
+}
+
 static int admin(volatile uint8_t* dce, uint32_t cmd, int norpc) {
     _dce = dce;
+    disp_clocks_on();
     volatile uint8_t* s0 = map(SMMU0_VA, SMMU0_PHY, SMMU_MAP_SZ);
     volatile uint8_t* s1 = map(SMMU1_VA, SMMU1_PHY, SMMU_MAP_SZ);
     /* Over-allocate by AST_LEN slack so we can align the base up to AST_LEN

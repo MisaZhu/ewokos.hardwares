@@ -1929,12 +1929,10 @@ uint64_t efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE* SystemTable) {
          * sides share one FB.  EfiReservedMemoryType keeps it out of kernel
          * RAM reclaim (the kernel also ADD_EXCLs the orin_fb range).
          * Allocated before the final GetMemoryMap so the reservation is
-         * present in the handed-over map.  Headless boots (no GOP and no
-         * provider FB) skip this and keep fb_addr=0.  On Orin the GOP is a
-         * BltOnly proxy (FrameBufferBase=0), so the real scan-out FB is the
-         * provider iface FB (g_prov_fb_phys) -- treat its presence as
-         * "display attached" too. */
-        if (fb_addr != 0 || g_prov_fb_phys != 0) {
+         * present in the handed-over map.  Reserve it on headless boots too
+         * (no GOP/provider FB): fbdisplayd still brings up the display stack
+         * and renders into this buffer without scanning it out. */
+        {
             UINTN pages4k = (UINTN)((15360ULL * 2160ULL + EFI_PAGE_SIZE - 1) /
                     EFI_PAGE_SIZE);
             EFI_PHYSICAL_ADDRESS fb4k = 0;
