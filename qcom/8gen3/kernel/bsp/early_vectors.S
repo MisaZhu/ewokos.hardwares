@@ -15,3 +15,22 @@ qcom8gen3_install_vectors:
     isb
     ret
     .size qcom8gen3_install_vectors, . - qcom8gen3_install_vectors
+
+/*
+ * Primary-core pre-MMU hook (called by the common boot.S after its EL1 stack
+ * is set): re-enable the QUP2/GENI UART and stop the watchdog before any
+ * high-half C code runs.  Runs once on the boot core only.
+ */
+    .section ".init"
+    .align 3
+    .global arch_boot_primary_pre_mmu
+    .type arch_boot_primary_pre_mmu, %function
+arch_boot_primary_pre_mmu:
+    sub sp, sp, #16
+    str x30, [sp]
+    bl qcom8gen3_early_watchdog_disable
+    bl qcom8gen3_early_uart_init
+    ldr x30, [sp]
+    add sp, sp, #16
+    ret
+    .size arch_boot_primary_pre_mmu, . - arch_boot_primary_pre_mmu

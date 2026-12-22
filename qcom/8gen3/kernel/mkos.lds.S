@@ -29,6 +29,9 @@ SECTIONS
 	 * code uses PC-relative addressing and must not see a high-half VMA. */
 	.init start_address : AT(start_address) ALIGN(page_align_size)
 	{
+	/* __entry MUST be the first byte of the image: the UEFI loader jumps to
+	 * the load address.  Pin boot.o's .init ahead of BSP .init helpers. */
+	KEEP(*/boot.o(.init .init.*))
     KEEP(*(.init .init.*))
 		*/start*.o(.text .text.*)
 		*/start*.o(.rodata .rodata.*)

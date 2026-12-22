@@ -119,7 +119,7 @@ kernel/                       EwokOS 内核 BSP
   bsp/timer.c                 ARM generic virtual timer (CNTV)
   bsp/core.c, ipi.c, smccc-call.S   PSCI CPU_ON (MPIDR Aff2/Aff1/Aff0)、SGI IPI
   bsp/sd.c                    内核 ext3 读盘钩子(从 U-Boot initrd 读取)
-  bsp/early_vectors.S         VBAR 安装、MPIDR 核号解析
+  bsp/early_vectors.S         VBAR 安装、arch_boot_entry/arch_el2_boot_init/arch_core_id 钩子
 system/                       最小用户态系统
   make.inc, Makefile, libs/bsp, drivers/uartd, drivers/net,
   etc/basic(kernel.conf, init.ramfs.rd)
@@ -128,10 +128,11 @@ system/                       最小用户态系统
 boot/                         kernel.bin + initramfs.img 打包(ext3, 16MB)
 ```
 
-公共/架构层改动(最小): `kernel/platform/aarch64/arch/v8/boot.S` 增加
-`MTT_E300_BOARD` 分支(保存 U-Boot 传入的 x0 DTB 指针、EL2 下打开
-ICC_SRE_EL2/清 CNTVOFF_EL2、核号解析)与 `system.S` 的 `__core_id` 改用
-含 Aff2 的核号解析。
+公共/架构层改动: 通过 aarch64 arch 的弱钩子在平台代码中实现
+（`arch_boot_entry`/`arch_el2_boot_init` 位于 `bsp/early_vectors.S` 的
+`.init`，`arch_core_id` 位于 `.text`）：保存 U-Boot 传入的 x0 DTB 指针、
+解析含 Aff2 的核号、EL2 下打开 ICC_SRE_EL2/清 CNTVOFF_EL2；主树
+`boot.S`/`system.S` 不包含板级宏守卫。
 
 ### 编译
 

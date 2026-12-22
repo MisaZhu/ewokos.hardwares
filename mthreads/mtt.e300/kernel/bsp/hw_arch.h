@@ -49,11 +49,12 @@ extern void gic_v3_send_sgi(int core, int irq);
 extern void timer_enable_el0_cnt_access(void);
 extern void timer_disable_local(void);
 
-/* Early entry helpers (bsp/early_vectors.S, .init) */
+/* Early entry helpers (bsp/early_vectors.S): mtt_e300_install_vectors,
+ * arch_boot_entry/arch_el2_boot_init (.init) and arch_core_id (.text). */
 extern void mtt_e300_install_vectors(void);
-extern uint32_t mtt_e300_resolve_core_id(void);
 
-/* U-Boot DTB hand-off: boot.S saves x0 here (physical .init alias). */
+/* U-Boot DTB hand-off: arch_boot_entry saves the boot core's x0 here
+ * (physical .init alias). */
 extern uint64_t mtt_e300_boot_x0 __attribute__((visibility("hidden")));
 
 /* Parsed platform data (bsp/hw_info_arch.c) */

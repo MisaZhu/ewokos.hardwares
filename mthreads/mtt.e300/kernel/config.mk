@@ -18,7 +18,6 @@ QEMU_MACHINE = mtt-e300
 ifeq ($(SMP),)
 SMP=no
 endif
-CFLAGS += -DMTT_E300_BOARD
 ifeq ($(SMP),no)
 MACHINE = e300_up
 KERNEL_VARIANT = _up

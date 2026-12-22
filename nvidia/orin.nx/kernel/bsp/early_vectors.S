@@ -54,3 +54,37 @@ orin_resolve_core_id:
 9:
     ret
     .size orin_resolve_core_id, . - orin_resolve_core_id
+/*
+ * Common aarch64 boot hooks (weak defaults live in arch boot.S/system.S).
+ * Entry/EL2 hooks run in the physical .init alias with MMU off; the
+ * post-boot arch_core_id hook lives in normal .text.
+ */
+    .section ".init"
+    .align 3
+    .global arch_boot_entry
+    .type arch_boot_entry, %function
+arch_boot_entry:
+    b orin_resolve_core_id
+    .size arch_boot_entry, . - arch_boot_entry
+
+    .section ".init"
+    .align 3
+    .global arch_el2_boot_init
+    .type arch_el2_boot_init, %function
+arch_el2_boot_init:
+    mov x0, #0xD
+    msr S3_4_C12_C9_5, x0        /* ICC_SRE_EL2: SRE|DIB|DFB */
+    isb
+    mov x0, #0
+    msr CNTVOFF_EL2, x0
+    isb
+    ret
+    .size arch_el2_boot_init, . - arch_el2_boot_init
+
+    .section ".text"
+    .align 3
+    .global arch_core_id
+    .type arch_core_id, %function
+arch_core_id:
+    b orin_core_id
+    .size arch_core_id, . - arch_core_id
