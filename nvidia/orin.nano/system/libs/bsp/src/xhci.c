@@ -1365,15 +1365,11 @@ int xhci_control_xfer(xhci_dev_t* dev, const usb_setup_pkt_t* setup,
 }
 
 /*
- * On Pi 5 the xHCI shares RP1's single PCIe master port with the display
- * scan-out DMA and the I2C touch path. An interrupt-IN endpoint armed at
- * 1ms (bInterval=1 on HS/SS, common on gaming mice) generates a steady
- * stream of TRB/event DMA that contends with the display fetch and
- * starves it. hid_moused coalesces reports to <=100Hz anyway, so floor
- * the polling period at 8ms (125Hz): no perceptible latency, ~8x fewer
- * transactions on the shared link.
+ * Interrupt-IN interval floor.  Orin's onboard USB2 hub carries the mouse
+ * on a shared periodic schedule; floor at 2ms (125us * 2^4) instead of
+ * 8ms so a 2ms mouse is not quantized to 8ms while mass storage runs.
  */
-#define INT_IN_MIN_EXP 6u /* 125us * 2^6 = 8ms */
+#define INT_IN_MIN_EXP 4u /* 125us * 2^4 = 2ms */
 
 /* interrupt interval -> xHCI EP context interval exponent (125us * 2^n) */
 static uint32_t int_interval(int speed, uint8_t bInterval) {
@@ -1675,6 +1671,14 @@ int xhci_bulk_xfer(xhci_dev_t* dev, uint8_t ep_addr, void* data,
     return (int)done;
 }
 
+static void (*_bulk_yield)(void);
+
+void xhci_set_yield_hook(void (*fn)(void)) {
+    _bulk_yield = fn;
+}
+
+#define XHCI_BULK_DMA_CHUNK (16u * 1024u)
+
 int xhci_bulk_xfer_dma(xhci_dev_t* dev, uint8_t ep_addr, void* data,
         uint64_t data_phys, uint32_t len, bool dir_in, uint32_t timeout_ms) {
     uint32_t ep_num = ep_addr & 0x0fu;
@@ -1697,11 +1701,16 @@ int xhci_bulk_xfer_dma(xhci_dev_t* dev, uint8_t ep_addr, void* data,
         uint32_t room = XHCI_BULK_BUF_SIZE - off;
         if (chunk > room)
             chunk = room;
+        uint32_t cap = dir_in ? XHCI_BULK_DMA_CHUNK : XHCI_BULK_BUF_SIZE;
+        if (chunk > cap)
+            chunk = cap;
         int n = bulk_td(dev, ep, dci, data_phys + done, chunk, dir_in,
                 timeout_ms);
         if (n < 0)
             return -1;
         done += (uint32_t)n;
+        if (_bulk_yield != NULL)
+            _bulk_yield();
         if ((uint32_t)n < chunk)
             break;
     }

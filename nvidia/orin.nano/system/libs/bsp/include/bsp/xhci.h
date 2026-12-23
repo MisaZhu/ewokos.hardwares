@@ -177,8 +177,11 @@ int  xhci_bulk_xfer(xhci_dev_t* dev, uint8_t ep_addr, void* data,
 		uint32_t len, bool dir_in, uint32_t timeout_ms);
 /* Single-TD transfer directly from/to caller-owned DMA memory at data_phys
  * (64KB-boundary safe, caller owns cache maintenance). */
-int  xhci_bulk_xfer_dma(xhci_dev_t* dev, uint8_t ep_addr, void* data,
+int   xhci_bulk_xfer_dma(xhci_dev_t* dev, uint8_t ep_addr, void* data,
 		uint64_t data_phys, uint32_t len, bool dir_in, uint32_t timeout_ms);
+/* Cooperative hook called between direct bulk chunks so the policy layer can
+ * pump HID input and let consumers run during long mass-storage transfers. */
+void xhci_set_yield_hook(void (*fn)(void));
 
 /* isochronous IN (UVC video). mps is the FULL wMaxPacketSize including
    the HS additional-transactions bits; bInterval is the raw descriptor

@@ -409,6 +409,10 @@ int bsp_usb_bulk_in_poll(bsp_usb_dev_t* dev, uint8_t ep_addr, void* buf,
     return xhci_int_in_poll(&dev->xdev, ep_addr, buf, size);
 }
 
+void bsp_usb_set_yield_hook(void (*fn)(void)) {
+    xhci_set_yield_hook(fn);
+}
+
 /* ---- isochronous IN (UVC video) ---- */
 
 int bsp_usb_isoc_in_open(bsp_usb_dev_t* dev, uint8_t ep_addr, uint16_t mps,
