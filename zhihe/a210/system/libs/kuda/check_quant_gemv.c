@@ -65,10 +65,10 @@ static CUresult launch_gemm(CUfunction fn, CUdeviceptr dw, CUdeviceptr dx,
 }
 
 static int check_gemm(CUmodule mod, const struct gemv_case *test, CUfunction gemv,
-                      CUdeviceptr raw, CUdeviceptr packed, unsigned long tiles)
+                      CUdeviceptr raw, CUdeviceptr packed, CUdeviceptr strided,
+                      unsigned long tiles)
 {
     enum { max_tokens = 9 };
-    const int batches[] = {2, 3, 4, 7, 8, max_tokens};
     const int k = test->cols;
     const int q4 = test->type == GGML_TYPE_Q4_K;
     const size_t stride = (size_t)k * sizeof(float);
@@ -83,11 +83,12 @@ static int check_gemm(CUmodule mod, const struct gemv_case *test, CUfunction gem
 
     /* Different activation scales per token, including an all-zero row.
      * Use the unconverted weights for every single-token reference. */
+    torq_gemv_enable(0, 0);
     uint32_t state = 937;
     for (int i = 0; i < max_tokens; ++i) {
         for (int j = 0; j < k; ++j)
             x[j] = ((int)next_random(&state) - 128) * i / 129.0f;
-        if (q4 && (i == 1 || i == 2))
+        if (i == 1 || i == 2)
             for (int j = 0; j < k; ++j)
                 x[j] = i == 1 ? 127.0f : -127.0f;
         CHECK_CALL(kuMemcpyHtoD(dx + i * stride, x, stride));
@@ -100,58 +101,88 @@ static int check_gemm(CUmodule mod, const struct gemv_case *test, CUfunction gem
         puts("TORQ Q4_K extreme dot product mismatch");
         return 1;
     }
+    /* Q6_K groups reach +/-65024, beyond signed 16-bit accumulation. */
+    if (!q4 && (reference[1][0] != -127 * 32 * k || reference[2][0] != 127 * 32 * k ||
+                reference[1][1] != 127 * 31 * k || reference[2][1] != -127 * 31 * k)) {
+        puts("TORQ Q6_K extreme dot product mismatch");
+        return 1;
+    }
 
-    for (int cached = 0; cached <= 1; ++cached) {
-        CUdeviceptr dw = cached ? packed : raw;
-        for (size_t i = 0; i < sizeof(batches) / sizeof(*batches); ++i) {
-            int t = batches[i];
-            unsigned long visits = tiles * ((t + 7) / 8);
+    /* Reuse the same allocations across modes. Scale layout belongs to
+     * the packed matrix, even when the selected kernel changes. */
+    const CUdeviceptr weights[] = {raw, packed, strided};
+    void (*enable)(int) = q4 ? torq_q4_enable : torq_q6_enable;
+    const int default_mode = q4 ? TORQ_Q4_WIDE : 1;
+    for (int layout = 0; layout < 3; ++layout) {
+        int cached = layout != 0;
+        /* Check both single-row loops against the original raw-weight
+         * kernel, including a mode change after the scale upload. */
+        for (int fast = 0; fast <= 1; ++fast) {
+            torq_gemv_enable(fast, fast);
             CHECK_CALL(kuMemsetD8(dy, 0xff, sizeof(result)));
-            struct torq_pack_stats before = torq_pack_stats();
-            struct torq_q4_stats start = torq_q4_stats();
-            CHECK_CALL(launch_gemm(gemm, dw, dx, dy, t, rows, k));
+            for (int i = 0; i < max_tokens; ++i)
+                CHECK_CALL(launch(gemv, weights[layout], dx + i * stride,
+                                  dy + i * sizeof(result[0]), rows, k));
             CHECK_CALL(kuMemcpyDtoH(result, dy, sizeof(result)));
-            struct torq_pack_stats after = torq_pack_stats();
-            struct torq_q4_stats end = torq_q4_stats();
-            /* One-row tails stay on the upstream single-row kernel. */
-            int shared = q4 ? t - (t % 4 == 1) : 0;
-            if (end.panels - start.panels != tiles * ((shared + 3) / 4) ||
-                end.rows - start.rows != tiles * shared) {
-                printf("TORQ %s shared panel mismatch T=%d K=%d cached=%d\n", name, t, k, cached);
+            if (memcmp(result, reference, sizeof(result))) {
+                printf("TORQ %s mismatch K=%d layout=%d fast=%d\n",
+                       test->kernel_name, k, layout, fast);
                 return 1;
             }
-            if (memcmp(result, reference, t * sizeof(result[0])) ||
-                after.batch_reuses - before.batch_reuses != tiles * t - visits ||
-                after.scale_hits - before.scale_hits != (cached ? visits : 0) ||
-                after.scale_expansions - before.scale_expansions != (cached ? 0 : visits)) {
-                printf("TORQ %s output or scale reuse mismatch T=%d K=%d cached=%d\n",
-                       name, t, k, cached);
-                return 1;
-            }
-            for (size_t j = t * sizeof(result[0]); j < sizeof(result); ++j) {
-                if (((const uint8_t *)result)[j] != 0xff) {
-                    printf("TORQ %s wrote past token batch T=%d K=%d\n", name, t, k);
+        }
+        for (int mode = default_mode; mode >= (q4 ? TORQ_Q4_SERIAL : -1); --mode) {
+            enable(mode);
+            for (int t = 2; t <= max_tokens; ++t) {
+                /* Q6 controls cover a full panel and a three-row tail. */
+                if (!q4 && mode <= 0 && t != 7)
+                    continue;
+                unsigned long visits = tiles * ((t + 7) / 8);
+                CHECK_CALL(kuMemsetD8(dy, 0xff, sizeof(result)));
+                struct torq_pack_stats before = torq_pack_stats();
+                struct torq_q4_stats start = torq_q4_stats();
+                struct torq_q6_stats start6 = torq_q6_stats();
+                CHECK_CALL(launch_gemm(gemm, weights[layout], dx, dy, t, rows, k));
+                CHECK_CALL(kuMemcpyDtoH(result, dy, sizeof(result)));
+                struct torq_pack_stats after = torq_pack_stats();
+                struct torq_q4_stats end = torq_q4_stats();
+                struct torq_q6_stats end6 = torq_q6_stats();
+
+                /* One-row tails stay on the upstream single-row kernel.
+                 * A 5..8 row tile must use one pass, including T=8+1. */
+                int width = q4 && mode >= TORQ_Q4_STRIDED ? 8 : 4;
+                int shared = mode > 0 ? t - (t % width == 1) : 0;
+                unsigned long panels = tiles * ((shared + width - 1) / width);
+                unsigned long wide = width == 8 && t >= 5 ? tiles : 0;
+                unsigned long saved = mode > 0 ? tiles * (t / 4 + (t % 4 == 3)) : 0;
+                if (end.panels - start.panels != (q4 ? panels : 0) ||
+                    end.rows - start.rows != (q4 ? tiles * shared : 0) ||
+                    end.wide_panels - start.wide_panels != wide ||
+                    end.wide_rows - start.wide_rows != wide * shared ||
+                    end6.panels - start6.panels != (q4 ? 0 : panels) ||
+                    end6.rows - start6.rows != (q4 ? 0 : tiles * shared) ||
+                    end6.saved_passes - start6.saved_passes != (q4 ? 0 : saved)) {
+                    printf("TORQ %s panel mismatch T=%d K=%d layout=%d mode=%d\n",
+                           name, t, k, layout, mode);
                     return 1;
+                }
+                if (memcmp(result, reference, t * sizeof(result[0])) ||
+                    after.batch_reuses - before.batch_reuses != tiles * t - visits ||
+                    after.scale_hits - before.scale_hits != (cached ? visits : 0) ||
+                    after.scale_expansions - before.scale_expansions != (cached ? 0 : visits)) {
+                    printf("TORQ %s output or scale reuse mismatch T=%d K=%d layout=%d mode=%d\n",
+                           name, t, k, layout, mode);
+                    return 1;
+                }
+                for (size_t j = t * sizeof(result[0]); j < sizeof(result); ++j) {
+                    if (((const uint8_t *)result)[j] != 0xff) {
+                        printf("TORQ %s wrote past token batch T=%d K=%d\n", name, t, k);
+                        return 1;
+                    }
                 }
             }
         }
-        if (q4) {
-            /* Exercise both a full panel and a three-row tail on the old path. */
-            CHECK_CALL(kuMemsetD8(dy, 0xff, sizeof(result)));
-            struct torq_q4_stats start = torq_q4_stats();
-            torq_q4_enable(0);
-            CUresult rc = launch_gemm(gemm, dw, dx, dy, 7, rows, k);
-            torq_q4_enable(1);
-            CHECK_CALL(rc);
-            CHECK_CALL(kuMemcpyDtoH(result, dy, 7 * sizeof(result[0])));
-            struct torq_q4_stats end = torq_q4_stats();
-            if (memcmp(result, reference, 7 * sizeof(result[0])) ||
-                end.panels != start.panels || end.rows != start.rows) {
-                puts("TORQ Q4_K serial comparison failed");
-                return 1;
-            }
-        }
     }
+    enable(default_mode);
     if (launch_gemm(gemm, raw, dx, dy, 0, rows, k) != KUDA_ERROR_INVALID_VALUE ||
         launch_gemm(gemm, raw, dx, dy, 2, -1, k) != KUDA_ERROR_INVALID_VALUE ||
         launch_gemm(gemm, raw, dx, dy, 2, rows, k - 1) != KUDA_ERROR_INVALID_VALUE ||
@@ -215,6 +246,15 @@ static int check_case(const struct gemv_case *test, CUmodule rvv_mod)
             memset(block + 4, 1, 4);
             memset(block + 12, 1, 4);
             memset(block + 16, b < blocks_per_row ? 0 : 0xff, block_size - 16);
+        }
+    } else {
+        /* All six bits clear/set give -32 and +31 with unit scales. */
+        for (size_t b = 0; b < 2 * blocks_per_row; ++b) {
+            uint8_t *block = weights + b * block_size;
+            memset(block, b < blocks_per_row ? 0 : 0xff, 192);
+            memset(block + 192, 1, 16);
+            block[208] = 0;
+            block[209] = 0x3c;
         }
     }
     for (int i = 0; i < k; ++i)
@@ -337,9 +377,20 @@ static int check_case(const struct gemv_case *test, CUmodule rvv_mod)
         return 1;
     }
 
-    if (check_gemm(rvv_mod, test, rvv_fn, weight_base + weight_offset, dw,
+    /* Keep a second matrix with the original [row,group] scales. */
+    CUdeviceptr strided;
+    CHECK_CALL(kuMemAlloc(&strided, weight_bytes));
+    CHECK_CALL(kuMemcpyHtoD(strided, weights, weight_bytes));
+    void *old_args[] = {&strided, &n, &k, &type};
+    torq_q4_enable(TORQ_Q4_FOUR);
+    torq_gemv_enable(0, 0);
+    CHECK_CALL(kuLaunchKernel(prepack, 1, 1, 1, 1, 1, 1, 0, NULL, old_args, NULL));
+    torq_gemv_enable(1, 1);
+    torq_q4_enable(TORQ_Q4_WIDE);
+    if (check_gemm(rvv_mod, test, rvv_fn, weight_base + weight_offset, dw, strided,
                    after.prepacked_tiles - before.prepacked_tiles))
         return 1;
+    CHECK_CALL(kuMemFree(strided));
     CHECK_CALL(kuMemFree(weight_base));
 
     /* A partial upload must invalidate scales and preserve surrounding bytes. */
@@ -376,7 +427,8 @@ static int check_case(const struct gemv_case *test, CUmodule rvv_mod)
 
 static int check_modules(void)
 {
-    torq_q4_enable(1);
+    torq_q4_enable(TORQ_Q4_WIDE);
+    torq_q6_enable(1);
     static const struct gemv_case cases[] = {
         {GGML_TYPE_Q4_K, "q4k_gemv", block_cols},
         {GGML_TYPE_Q4_K, "q4k_gemv", max_cols},
@@ -389,6 +441,8 @@ static int check_modules(void)
         if (check_case(&cases[i], rvv))
             return 1;
     puts("TORQ_QUANT_GEMV_OK formats=2 cases=4 rows=17");
+    puts("TORQ_GEMV_COMPARE_OK formats=2 layouts=3 inputs=9");
+    puts("TORQ_Q4_GEMM_OK tokens=2-9 modes=4 layouts=3");
     return 0;
 }
 
