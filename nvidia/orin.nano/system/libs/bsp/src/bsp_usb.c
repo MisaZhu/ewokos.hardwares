@@ -19,6 +19,8 @@
 #include <ewoksys/kernel_tic.h>
 #include <ewoksys/klog.h>
 #include <ewoksys/usbmsc.h>
+#include <ewoksys/dma.h>
+#include <ewoksys/sys.h>
 
 #define BSP_USB_MAX_DEVS 16
 
@@ -129,6 +131,7 @@ typedef struct {
     uint32_t sector_count;
     uint32_t sector_size;
     int child_pid;
+    bool dma;
 } usb_msc_t;
 
 static usb_msc_t _msc;
@@ -444,6 +447,35 @@ int bsp_usb_ep_clear_halt(bsp_usb_dev_t* dev, uint8_t ep_addr) {
 
 #define MSC_BULK_TIMEOUT_MS 800u
 #define MSC_CBW_TIMEOUT_MS 500u
+/* Device-safe SCSI phases: 256KB READ10 works on this USB2 class; larger
+ * WRITE10 phases (>=64KB) wedge the bridge, so writes stay at 32KB.
+ * The USBMSC control API batches multiple device phases per IPC request. */
+#define MSC_READ_STEP_SECTORS 512u
+#define MSC_WRITE_STEP_SECTORS 64u
+#define MSC_MAX_READ_SECTORS 2048u
+#define MSC_MAX_WRITE_SECTORS 1024u
+#define MSC_MAX_SECTORS MSC_READ_STEP_SECTORS
+#define MSC_DMA_ALIGN 65536u
+static uint8_t _msc_io_buf[MSC_READ_STEP_SECTORS * USB_MSC_SECTOR_SIZE];
+static uint8_t* _msc_dma;
+static uint64_t _msc_dma_phy;
+
+static bool msc_dma_init(void) {
+    if (_msc_dma != NULL)
+        return true;
+    ewokos_addr_t raw = dma_alloc_cached(
+            MSC_MAX_SECTORS * USB_MSC_SECTOR_SIZE + MSC_DMA_ALIGN);
+    if (raw == 0)
+        return false;
+    uint64_t phy = dma_phy_addr(raw);
+    if (phy == 0)
+        return false;
+    uint32_t pad = (uint32_t)((MSC_DMA_ALIGN - (phy & (MSC_DMA_ALIGN - 1u)))
+            & (MSC_DMA_ALIGN - 1u));
+    _msc_dma = (uint8_t*)(uintptr_t)raw + pad;
+    _msc_dma_phy = phy + pad;
+    return true;
+}
 
 void bsp_usb_set_msc_auto_mount(bool enabled) {
     _msc_auto_mount = enabled;
@@ -514,10 +546,9 @@ static usbmsc_stats_t _msc_stats;
 static uint32_t _msc_depth;
 
 static int usb_msc_command(const uint8_t* cdb, uint8_t cdb_len, bool dir_in,
-        void* data, uint32_t data_len) {
+        void* data, uint64_t data_phys, uint32_t data_len) {
     usb_cbw_t cbw;
     usb_csw_t csw;
-    uint8_t* payload = NULL;
     uint32_t tag;
     int ret = -1;
     const uint32_t lba = (cdb_len >= 10) ? be32(cdb + 2) : 0;
@@ -525,15 +556,8 @@ static int usb_msc_command(const uint8_t* cdb, uint8_t cdb_len, bool dir_in,
             (((uint32_t)cdb[7] << 8) | cdb[8]) : 0;
 
     if (!_msc.claimed || _msc.transport_failed || _msc.dev == NULL ||
-            cdb_len > 16)
+            cdb_len > 16 || (data_len > 0 && data == NULL))
         return -1;
-    if (data_len > 0) {
-        payload = (uint8_t*)malloc(data_len);
-        if (payload == NULL)
-            return -1;
-        if (!dir_in)
-            memcpy(payload, data, data_len);
-    }
 
     uint64_t start = 0, end = 0;
     kernel_tic_nsec(&start);
@@ -572,9 +596,15 @@ static int usb_msc_command(const uint8_t* cdb, uint8_t cdb_len, bool dir_in,
             continue;
         }
         if (data_len > 0) {
-            int xret = msc_bulk_xfer(dir_in,
-                    dir_in ? _msc.ep_in : _msc.ep_out,
-                    payload, data_len, MSC_BULK_TIMEOUT_MS);
+            int xret;
+            if (data_phys != 0)
+                xret = xhci_bulk_xfer_dma(&_msc.dev->xdev,
+                        dir_in ? _msc.ep_in : _msc.ep_out,
+                        data, data_phys, data_len, dir_in, MSC_BULK_TIMEOUT_MS);
+            else
+                xret = msc_bulk_xfer(dir_in,
+                        dir_in ? _msc.ep_in : _msc.ep_out,
+                        data, data_len, MSC_BULK_TIMEOUT_MS);
             if (xret != (int)data_len) {
                 klog("bsp_usb: msc op=%02x lba=%u blocks=%u data %s failed got=%d\n",
                         cdb[0], lba, blocks, dir_in ? "in" : "out", xret);
@@ -615,8 +645,6 @@ static int usb_msc_command(const uint8_t* cdb, uint8_t cdb_len, bool dir_in,
             ret = -1;
             goto out;
         }
-        if (dir_in && data != NULL && data_len > 0)
-            memcpy(data, payload, data_len);
         ret = 0;
         goto out;
     }
@@ -626,7 +654,6 @@ out:
     _msc_stats.service_us += (uint32_t)((end - start) / 1000);
     _msc_stats.errors += ret != 0;
     _msc_depth--;
-    free(payload);
     return ret;
 }
 
@@ -634,7 +661,7 @@ static int usb_msc_test_unit_ready(void) {
     uint8_t cdb[6];
     memset(cdb, 0, sizeof(cdb));
     cdb[0] = SCSI_OPCODE_TEST_UNIT_READY;
-    return usb_msc_command(cdb, 6, false, NULL, 0);
+    return usb_msc_command(cdb, 6, false, NULL, 0, 0);
 }
 
 static int msc_attach(bsp_usb_dev_t* dev, uint8_t iface_num,
@@ -660,12 +687,13 @@ static int msc_attach(bsp_usb_dev_t* dev, uint8_t iface_num,
         memset(&_msc, 0, sizeof(_msc));
         return -1;
     }
+    _msc.dma = msc_dma_init();
 
     memset(cdb, 0, sizeof(cdb));
     cdb[0] = SCSI_OPCODE_INQUIRY;
     cdb[4] = sizeof(inquiry);
     memset(inquiry, 0, sizeof(inquiry));
-    if (usb_msc_command(cdb, 6, true, inquiry, sizeof(inquiry)) != 0) {
+    if (usb_msc_command(cdb, 6, true, inquiry, 0, sizeof(inquiry)) != 0) {
         klog("bsp_usb: msc inquiry_failed\n");
         memset(&_msc, 0, sizeof(_msc));
         return -1;
@@ -688,7 +716,7 @@ static int msc_attach(bsp_usb_dev_t* dev, uint8_t iface_num,
     memset(cdb, 0, sizeof(cdb));
     cdb[0] = SCSI_OPCODE_READ_CAPACITY10;
     memset(capacity, 0, sizeof(capacity));
-    if (usb_msc_command(cdb, 10, true, capacity, sizeof(capacity)) != 0) {
+    if (usb_msc_command(cdb, 10, true, capacity, 0, sizeof(capacity)) != 0) {
         klog("bsp_usb: msc read_capacity_failed\n");
         memset(&_msc, 0, sizeof(_msc));
         return -1;
@@ -795,34 +823,77 @@ bool bsp_usb_msc_attached(bsp_usb_dev_t* dev) {
 static int usb_msc_read_sectors(uint32_t sector, uint32_t count, proto_t* out) {
     uint8_t cdb[10];
     uint32_t len = count * USB_MSC_SECTOR_SIZE;
-    uint8_t buf[USBMSC_MAX_SECTORS * USB_MSC_SECTOR_SIZE];
+    uint8_t* buf = _msc.dma ? _msc_dma : _msc_io_buf;
+    uint64_t phy = _msc.dma ? _msc_dma_phy : 0;
 
-    if (len > sizeof(buf))
+    if (count == 0 || len > MSC_MAX_READ_SECTORS * USB_MSC_SECTOR_SIZE)
         return -1;
-    memset(cdb, 0, sizeof(cdb));
-    cdb[0] = SCSI_OPCODE_READ10;
-    put_be32(cdb + 2, sector);
-    cdb[7] = (uint8_t)(count >> 8);
-    cdb[8] = (uint8_t)(count & 0xFFu);
-    if (usb_msc_command(cdb, 10, true, buf, len) != 0)
+    /* One contiguous data factor with a preallocated reply buffer;
+     * the inner SCSI phases stream directly into it. */
+    PF->reserve(out, len + 4);
+    if (out->data == NULL || out->total_size < len + 4)
         return -1;
-    PF->add(out, buf, len);
+    uint32_t item = len;
+    memcpy(out->data, &item, 4);
+    uint8_t* dst = (uint8_t*)out->data + 4;
+    uint32_t left = count;
+    while (left > 0) {
+        uint32_t n = left > MSC_READ_STEP_SECTORS ?
+                MSC_READ_STEP_SECTORS : left;
+        uint32_t blen = n * USB_MSC_SECTOR_SIZE;
+        memset(cdb, 0, sizeof(cdb));
+        cdb[0] = SCSI_OPCODE_READ10;
+        put_be32(cdb + 2, sector);
+        cdb[7] = (uint8_t)(n >> 8);
+        cdb[8] = (uint8_t)(n & 0xFFu);
+        if (usb_msc_command(cdb, 10, true, buf, phy, blen) != 0)
+            return -1;
+        if (_msc.dma)
+            sys_cache_op(buf, blen, SYS_CACHE_OP_INVAL);
+        memcpy(dst, buf, blen);
+        dst += blen;
+        sector += n;
+        left -= n;
+    }
+    out->size = 4 + len;
+    out->offset = 0;
     return 0;
 }
 
 static int usb_msc_write_sectors(uint32_t sector, uint32_t count,
         const void* data, int32_t data_len) {
     uint8_t cdb[10];
-    uint32_t len = count * USB_MSC_SECTOR_SIZE;
+    const uint8_t* p = (const uint8_t*)data;
 
-    if ((uint32_t)data_len < len)
+    if (count == 0 ||
+            count > MSC_MAX_WRITE_SECTORS ||
+            (uint32_t)data_len < count * USB_MSC_SECTOR_SIZE)
         return -1;
-    memset(cdb, 0, sizeof(cdb));
-    cdb[0] = SCSI_OPCODE_WRITE10;
-    put_be32(cdb + 2, sector);
-    cdb[7] = (uint8_t)(count >> 8);
-    cdb[8] = (uint8_t)(count & 0xFFu);
-    return usb_msc_command(cdb, 10, false, (void*)data, len);
+    while (count > 0) {
+        uint32_t n = count > MSC_WRITE_STEP_SECTORS ?
+                MSC_WRITE_STEP_SECTORS : count;
+        uint32_t blen = n * USB_MSC_SECTOR_SIZE;
+        memset(cdb, 0, sizeof(cdb));
+        cdb[0] = SCSI_OPCODE_WRITE10;
+        put_be32(cdb + 2, sector);
+        cdb[7] = (uint8_t)(n >> 8);
+        cdb[8] = (uint8_t)(n & 0xFFu);
+        int rc;
+        if (_msc.dma) {
+            memcpy(_msc_dma, p, blen);
+            sys_cache_op(_msc_dma, blen, SYS_CACHE_OP_CLEAN);
+            rc = usb_msc_command(cdb, 10, false, _msc_dma, _msc_dma_phy, blen);
+        }
+        else {
+            rc = usb_msc_command(cdb, 10, false, (void*)p, 0, blen);
+        }
+        if (rc != 0)
+            return -1;
+        sector += n;
+        count -= n;
+        p += blen;
+    }
+    return 0;
 }
 
 int bsp_usb_msc_cntl(vdevice_t* vdev, int from_pid, int cmd,
@@ -844,11 +915,13 @@ int bsp_usb_msc_cntl(vdevice_t* vdev, int from_pid, int cmd,
         PF->addi(out, _msc.ready ? 1 : 0);
         PF->addi(out, _msc.sector_count);
         PF->addi(out, _msc.sector_size);
+        PF->addi(out, (int)MSC_MAX_READ_SECTORS);
+        PF->addi(out, (int)MSC_MAX_WRITE_SECTORS);
         return 0;
     case USBMSC_CMD_READ: {
         uint32_t sector = (uint32_t)proto_read_int(in);
         uint32_t count = (uint32_t)proto_read_int(in);
-        if (!_msc.ready || count == 0 || count > USBMSC_MAX_SECTORS ||
+        if (!_msc.ready || count == 0 || count > MSC_MAX_READ_SECTORS ||
                 sector + count > _msc.sector_count)
             return -1;
         return usb_msc_read_sectors(sector, count, out);
@@ -858,7 +931,7 @@ int bsp_usb_msc_cntl(vdevice_t* vdev, int from_pid, int cmd,
         uint32_t count = (uint32_t)proto_read_int(in);
         int32_t sz = 0;
         void* data = proto_read(in, &sz);
-        if (!_msc.ready || count == 0 || count > USBMSC_MAX_SECTORS ||
+        if (!_msc.ready || count == 0 || count > MSC_MAX_WRITE_SECTORS ||
                 sector + count > _msc.sector_count || data == NULL)
             return -1;
         return usb_msc_write_sectors(sector, count, data, sz);
