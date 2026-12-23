@@ -7,6 +7,7 @@
 #include <ewoksys/klog.h>
 #include <stdint.h>
 #include <unistd.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -105,7 +106,7 @@ static int wait_bits(uint32_t off, uint32_t mask, uint32_t want) {
     for(int i = 0; i < 1000; i++) {
         if((rd(off) & mask) == want)
             return 0;
-        usleep(100);
+        usleep(10);
     }
     return -1;
 }
@@ -119,7 +120,7 @@ static int i2c_init(void) {
     for(int i = 0; i < 1000; i++) {
         if(!(rd(IC_ENABLE_STATUS) & 1u))
             break;
-        usleep(100);
+        usleep(10);
     }
     wr(IC_INTR_MASK, 0);
     wr(IC_SS_SCL_HCNT, 642);
@@ -128,7 +129,9 @@ static int i2c_init(void) {
     wr(IC_FS_SCL_LCNT, 240);
     wr(IC_TX_TL, 0);
     wr(IC_RX_TL, 0);
-    wr(IC_CON, 0x63u);
+    /* Fast-mode (400kHz) master, restart enabled, slave disabled; the FS
+       SCL counts above are already programmed for this rate. */
+    wr(IC_CON, 0x65u);
     wr(IC_ENABLE, IC_ENABLE_EN);
     if(wait_bits(IC_ENABLE_STATUS, 1u, 1u) != 0)
         return -1;
@@ -141,7 +144,7 @@ static int i2c_read_reg(uint8_t addr, uint32_t reg, uint32_t *val) {
     for(int i = 0; i < 1000; i++) {
         if(!(rd(IC_ENABLE_STATUS) & 1u))
             break;
-        usleep(100);
+        usleep(10);
     }
     clear_irqs();
     wr(IC_TAR, addr & 0x7fu);
@@ -173,7 +176,7 @@ static int i2c_read_reg(uint8_t addr, uint32_t reg, uint32_t *val) {
             done = 1;
             break;
         }
-        usleep(100);
+        usleep(10);
     }
     if(!done) {
         slog("cs35l41: i2c addr=%02x reg=%08x timeout raw=%08x\n",
@@ -183,7 +186,7 @@ static int i2c_read_reg(uint8_t addr, uint32_t reg, uint32_t *val) {
     for(int i = 0; i < 500; i++) {
         if((rd(IC_RXFLR) & 0xffu) >= 4u)
             break;
-        usleep(100);
+        usleep(10);
     }
     uint32_t v = 0;
     for(int i = 0; i < 4; i++)
@@ -201,7 +204,7 @@ static int i2c_write_reg_once(uint8_t addr, uint32_t reg, uint32_t val) {
     for(int i = 0; i < 1000; i++) {
         if(!(rd(IC_ENABLE_STATUS) & 1u))
             break;
-        usleep(100);
+        usleep(10);
     }
     clear_irqs();
     wr(IC_TAR, addr & 0x7fu);
@@ -227,7 +230,7 @@ static int i2c_write_reg_once(uint8_t addr, uint32_t reg, uint32_t val) {
             rd(IC_CLR_STOP_DET);
             return 0;
         }
-        usleep(100);
+        usleep(10);
     }
     if(!_quiet)
         slog("cs35l41: i2c wr addr=%02x reg=%08x timeout raw=%08x\n",
@@ -235,20 +238,29 @@ static int i2c_write_reg_once(uint8_t addr, uint32_t reg, uint32_t val) {
     return -1;
 }
 static int i2c_write_reg(uint8_t addr, uint32_t reg, uint32_t val) {
-    int r = i2c_write_reg_once(addr, reg, val);
-    if(r != 0) {
-        usleep(20000);
+    int oldq = _quiet;
+    int r = -1;
+    for(int i = 0; i < 21; i++) {
         r = i2c_write_reg_once(addr, reg, val);
+        if(r == 0) {
+            _quiet = oldq;
+            return 0;
+        }
+        if(i == 0)
+            _quiet = 1;
+        if(i < 20)
+            usleep(1000);
     }
+    _quiet = oldq;
     return r;
 }
 static int cs35_wait_boot(uint8_t addr, uint32_t *sts4, uint32_t *sts3) {
     uint32_t v = 0;
     _quiet = 1;
-    for(int i = 0; i < 100; i++) {
+    for(int i = 0; i < 1000; i++) {
         if(i2c_read_reg(addr, CS35_IRQ1_STS4, &v) == 0 && (v & 2u))
             break;
-        usleep(1000);
+        usleep(100);
     }
     _quiet = 0;
     *sts4 = v;
@@ -292,11 +304,20 @@ static uint32_t mask_range(uint32_t hi, uint32_t lo) {
     return mask_lo(hi) & (lo == 0u ? 0xffffffffu : ~mask_lo(lo - 1u));
 }
 static int cs35_read_retry(uint8_t addr, uint32_t reg, uint32_t *val) {
-    int r = i2c_read_reg(addr, reg, val);
-    if(r != 0) {
-        usleep(20000);
+    int oldq = _quiet;
+    int r = -1;
+    for(int i = 0; i < 21; i++) {
         r = i2c_read_reg(addr, reg, val);
+        if(r == 0) {
+            _quiet = oldq;
+            return 0;
+        }
+        if(i == 0)
+            _quiet = 1;
+        if(i < 20)
+            usleep(1000);
     }
+    _quiet = oldq;
     return r;
 }
 static int cs35_update_bits(uint8_t addr, uint32_t reg, uint32_t mask,
@@ -304,27 +325,62 @@ static int cs35_update_bits(uint8_t addr, uint32_t reg, uint32_t mask,
     uint32_t old = 0;
     if(cs35_read_retry(addr, reg, &old) != 0)
         return -1;
+    if((old & mask) == (val & mask))
+        return 0;
     uint32_t nv = (old & ~mask) | (val & mask);
     return i2c_write_reg(addr, reg, nv);
 }
+static int i2c_read_block(uint8_t addr, uint32_t reg, uint8_t *data, uint32_t len);
+static int i2c_write_block(uint8_t addr, uint32_t reg, const uint8_t *data, uint32_t len);
 static int cs35_errata_b2(uint8_t addr) {
     static const uint32_t r[10] = { CS35_VIMON_RST, 0x00004310u,
             CS35_VPVBST_FS, CS35_BST_DCM, CS35_YM_ACCEL, CS35_XM_ACCEL,
             CS35_PWR_CTRL2, CS35_AMP_GAIN, CS35_ASP_TX3, CS35_ASP_TX4 };
     static const uint32_t v[10] = { 0, 0, 0, 0x51u, 0, 0, 0, 0, 0, 0 };
-    for(int i = 0; i < 10; i++) {
+    for(int i = 0; i < 8; i++) {
         if(i2c_write_reg(addr, r[i], v[i]) != 0)
             return -1;
     }
+    uint8_t tail[8] = { 0 };
+    if(i2c_write_block(addr, CS35_ASP_TX3, tail, sizeof(tail)) != 0)
+        return -1;
     return i2c_write_reg(addr, CS35_CCM_CORE, 0);
 }
+
 static int cs35_otp_unpack(uint8_t addr) {
     uint32_t otp[32];
-    for(int i = 0; i < 32; i++) {
-        if(cs35_read_retry(addr, CS35_OTP_MEM0 + (uint32_t)i * 4u,
-                &otp[i]) != 0)
-            return -1;
+    int got = 0;
+    {
+        uint8_t b0[64], b1[64];
+        if(i2c_read_block(addr, CS35_OTP_MEM0, b0, sizeof(b0)) == 0 &&
+                i2c_read_block(addr, CS35_OTP_MEM0 + 64u, b1, sizeof(b1)) == 0) {
+            for(int i = 0; i < 16; i++) {
+                const uint8_t *p = b0 + i * 4;
+                otp[i] = ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+                        ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+            }
+            for(int i = 0; i < 16; i++) {
+                const uint8_t *p = b1 + i * 4;
+                otp[16 + i] = ((uint32_t)p[0] << 24) |
+                        ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) |
+                        (uint32_t)p[3];
+            }
+            uint32_t chk0 = 0, chk1 = 0;
+            if(cs35_read_retry(addr, CS35_OTP_MEM0, &chk0) == 0 &&
+                    cs35_read_retry(addr, CS35_OTP_MEM0 + 4u, &chk1) == 0 &&
+                    chk0 == otp[0] && chk1 == otp[1])
+                got = 1;
+        }
     }
+    if(!got) {
+        for(int i = 0; i < 32; i++) {
+            if(cs35_read_retry(addr, CS35_OTP_MEM0 + (uint32_t)i * 4u,
+                    &otp[i]) != 0)
+                return -1;
+        }
+    }
+    static uint32_t upd_reg[64], upd_mask[64], upd_val[64];
+    int nupd = 0;
     int bit_offset = 16, word_offset = 2;
     for(uint32_t i = 0; i < sizeof(_otp_map_1) / sizeof(_otp_map_1[0]); i++) {
         uint32_t size = _otp_map_1[i].size;
@@ -350,18 +406,119 @@ static int cs35_otp_unpack(uint8_t addr) {
         if(reg != 0) {
             uint32_t mask = mask_range(_otp_map_1[i].shift + size - 1u,
                     _otp_map_1[i].shift);
-            if(cs35_update_bits(addr, reg, mask,
-                    otp_val << _otp_map_1[i].shift) != 0)
-                return -1;
+            uint32_t val = (otp_val << _otp_map_1[i].shift) & mask;
+            int j;
+            for(j = 0; j < nupd; j++) {
+                if(upd_reg[j] == reg)
+                    break;
+            }
+            if(j == nupd) {
+                if(nupd >= 64)
+                    return -1;
+                upd_reg[nupd] = reg;
+                upd_mask[nupd] = 0;
+                upd_val[nupd] = 0;
+                nupd++;
+            }
+            upd_mask[j] |= mask;
+            upd_val[j] = (upd_val[j] & ~mask) | val;
         }
+    }
+    for(int a = 1; a < nupd; a++) {
+        uint32_t r = upd_reg[a], m = upd_mask[a], v = upd_val[a];
+        int b = a - 1;
+        while(b >= 0 && upd_reg[b] > r) {
+            upd_reg[b + 1] = upd_reg[b];
+            upd_mask[b + 1] = upd_mask[b];
+            upd_val[b + 1] = upd_val[b];
+            b--;
+        }
+        upd_reg[b + 1] = r;
+        upd_mask[b + 1] = m;
+        upd_val[b + 1] = v;
+    }
+    for(int i = 0; i < nupd; ) {
+        int j = i + 1;
+        while(j < nupd && upd_reg[j] == upd_reg[j - 1] + 4u)
+            j++;
+        int len = j - i;
+        int done = 0;
+        if(len >= 2 && len <= 25) {
+            uint8_t raw[100];
+            if(i2c_read_block(addr, upd_reg[i], raw, (uint32_t)len * 4u) == 0) {
+                int changed = 0;
+                for(int k = 0; k < len; k++) {
+                    uint8_t *p = raw + k * 4;
+                    uint32_t old = ((uint32_t)p[0] << 24) |
+                            ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) |
+                            (uint32_t)p[3];
+                    uint32_t nv = (old & ~upd_mask[i + k]) |
+                            (upd_val[i + k] & upd_mask[i + k]);
+                    if(nv != old)
+                        changed = 1;
+                    p[0] = (uint8_t)(nv >> 24);
+                    p[1] = (uint8_t)(nv >> 16);
+                    p[2] = (uint8_t)(nv >> 8);
+                    p[3] = (uint8_t)nv;
+                }
+                if(!changed) {
+                    done = 1;
+                }
+                else if(i2c_write_block(addr, upd_reg[i], raw,
+                        (uint32_t)len * 4u) == 0) {
+                    uint8_t chk[100];
+                    if(i2c_read_block(addr, upd_reg[i], chk,
+                            (uint32_t)len * 4u) == 0) {
+                        int ok = 1;
+                        for(int k = 0; k < len; k++) {
+                            uint8_t *p = chk + k * 4;
+                            uint32_t v = ((uint32_t)p[0] << 24) |
+                                    ((uint32_t)p[1] << 16) |
+                                    ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+                            if((v & upd_mask[i + k]) !=
+                                    (upd_val[i + k] & upd_mask[i + k])) {
+                                ok = 0;
+                                break;
+                            }
+                        }
+                        done = ok;
+                    }
+                }
+            }
+        }
+        if(!done) {
+            for(int k = i; k < j; k++) {
+                if(cs35_update_bits(addr, upd_reg[k], upd_mask[k],
+                        upd_val[k]) != 0)
+                    return -1;
+            }
+        }
+        i = j;
     }
     return 0;
 }
 static int cs35_boost_config(uint8_t addr) {
-    if(cs35_update_bits(addr, CS35_BST_COEFF, 0x0000ffffu, 0x4932u) != 0)
+    uint8_t b[8];
+    if(i2c_read_block(addr, CS35_BST_COEFF, b, sizeof(b)) != 0)
         return -1;
-    if(cs35_update_bits(addr, CS35_BST_SLOPE, 0x0000ff03u, 0x7500u) != 0)
-        return -1;
+    uint32_t old0 = ((uint32_t)b[0] << 24) | ((uint32_t)b[1] << 16) |
+            ((uint32_t)b[2] << 8) | (uint32_t)b[3];
+    uint32_t old1 = ((uint32_t)b[4] << 24) | ((uint32_t)b[5] << 16) |
+            ((uint32_t)b[6] << 8) | (uint32_t)b[7];
+    uint32_t nv0 = (old0 & ~0x0000ffffu) | 0x4932u;
+    uint32_t nv1 = (old1 & ~0x0000ff03u) | 0x7500u;
+    if(nv0 != old0 || nv1 != old1) {
+        b[0] = (uint8_t)(nv0 >> 24);
+        b[1] = (uint8_t)(nv0 >> 16);
+        b[2] = (uint8_t)(nv0 >> 8);
+        b[3] = (uint8_t)nv0;
+        b[4] = (uint8_t)(nv1 >> 24);
+        b[5] = (uint8_t)(nv1 >> 16);
+        b[6] = (uint8_t)(nv1 >> 8);
+        b[7] = (uint8_t)nv1;
+        if(i2c_write_block(addr, CS35_BST_COEFF, b, sizeof(b)) != 0)
+            return -1;
+    }
     if(cs35_update_bits(addr, CS35_BST_PEAK, 0x7fu, 0x4au) != 0)
         return -1;
     if(cs35_update_bits(addr, CS35_PWR_CTRL2, 0x0030u, 0x0020u) != 0)
@@ -393,15 +550,31 @@ static uint16_t le16(const uint8_t *p) {
     return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
 }
 static uint8_t *read_file_all(const char *path, uint32_t *len) {
-    FILE *f = fopen(path, "rb");
-    if(!f) return NULL;
-    if(fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
-    long n = ftell(f);
-    if(n <= 0 || n > 0x40000 || fseek(f, 0, SEEK_SET) != 0) { fclose(f); return NULL; }
+    int fd = open(path, O_RDONLY);
+    if(fd < 0)
+        return NULL;
+    off_t n = lseek(fd, 0, SEEK_END);
+    if(n <= 0 || n > 0x40000 || lseek(fd, 0, SEEK_SET) < 0) {
+        close(fd);
+        return NULL;
+    }
     uint8_t *b = (uint8_t *)malloc((size_t)n);
-    if(!b) { fclose(f); return NULL; }
-    if(fread(b, 1, (size_t)n, f) != (size_t)n) { fclose(f); free(b); return NULL; }
-    fclose(f);
+    if(!b) {
+        close(fd);
+        return NULL;
+    }
+    int got = 0;
+    while(got < (int)n) {
+        int r = (int)read(fd, b + got, (size_t)((int)n - got));
+        if(r <= 0)
+            break;
+        got += r;
+    }
+    close(fd);
+    if(got != (int)n) {
+        free(b);
+        return NULL;
+    }
     *len = (uint32_t)n;
     return b;
 }
@@ -419,7 +592,7 @@ static int i2c_wait_stop(uint32_t timeout_us) {
             rd(IC_CLR_STOP_DET);
             return 0;
         }
-        usleep(50);
+        usleep(10);
     }
     if(!_quiet)
         slog("cs35l41: i2c burst stop timeout raw=%08x\n",
@@ -433,7 +606,7 @@ static int i2c_write_block(uint8_t addr, uint32_t reg, const uint8_t *data, uint
     wr(IC_ENABLE, 0);
     for(int i = 0; i < 1000; i++) {
         if(!(rd(IC_ENABLE_STATUS) & 1u)) break;
-        usleep(100);
+        usleep(10);
     }
     clear_irqs();
     wr(IC_TAR, addr & 0x7fu);
@@ -458,7 +631,7 @@ static int i2c_read_block(uint8_t addr, uint32_t reg, uint8_t *data, uint32_t le
     wr(IC_ENABLE, 0);
     for(int i = 0; i < 1000; i++) {
         if(!(rd(IC_ENABLE_STATUS) & 1u)) break;
-        usleep(100);
+        usleep(10);
     }
     clear_irqs();
     wr(IC_TAR, addr & 0x7fu);
@@ -474,7 +647,7 @@ static int i2c_read_block(uint8_t addr, uint32_t reg, uint8_t *data, uint32_t le
     if(i2c_wait_stop(1000000u) != 0) return -1;
     for(int i = 0; i < 500; i++) {
         if((rd(IC_RXFLR) & 0xffu) >= len) break;
-        usleep(100);
+        usleep(10);
     }
     for(uint32_t i = 0; i < len; i++) data[i] = (uint8_t)(rd(IC_DATA_CMD) & 0xffu);
     return 0;
@@ -647,6 +820,18 @@ static int cs35_dsp_mailbox(uint8_t addr, uint32_t cmd, uint32_t expect) {
     }
     return -1;
 }
+static uint32_t cs35_play_val(uint32_t reg, uint32_t v, int use_dsp) {
+    if(use_dsp) {
+        if(reg == CS35_SP_HIZ) v = 3u;
+        else if(reg == CS35_DAC_SRC) v = 0x32u;
+        else if(reg == CS35_ASP_TX3) v = 0x28u;
+        else if(reg == CS35_ASP_TX4) v = 0x29u;
+        else if(reg == CS35_DSP_RX5) v = 0x28u;
+        else if(reg == CS35_DSP_RX6) v = 0x29u;
+        else if(reg == CS35_SP_ENABLE) v = 0x00010001u;
+    }
+    return v;
+}
 static int cs35_play_setup(uint8_t addr, int use_dsp) {
     static const uint32_t regs[] = { CS35_PLL_CLK, CS35_DSP_CLK,
             CS35_GCLK_CTRL, CS35_SP_RATE, CS35_SP_FMT, CS35_SP_TX_WL,
@@ -660,19 +845,30 @@ static int cs35_play_setup(uint8_t addr, int use_dsp) {
             0x00000019u, 0x00000002u, 0x00000008u, 0x00000000u,
             0x00000000u, 0x00000020u, 0x00000021u, 0x00010000u,
             0x00000008u, 0x00000008u };
-    for(uint32_t i = 0; i < sizeof(regs) / sizeof(regs[0]); i++) {
-        uint32_t v = vals[i];
-        if(use_dsp) {
-            if(regs[i] == CS35_SP_HIZ) v = 3u;
-            else if(regs[i] == CS35_DAC_SRC) v = 0x32u;
-            else if(regs[i] == CS35_ASP_TX3) v = 0x28u;
-            else if(regs[i] == CS35_ASP_TX4) v = 0x29u;
-            else if(regs[i] == CS35_DSP_RX5) v = 0x28u;
-            else if(regs[i] == CS35_DSP_RX6) v = 0x29u;
-            else if(regs[i] == CS35_SP_ENABLE) v = 0x00010001u;
+    uint32_t n = sizeof(regs) / sizeof(regs[0]);
+    for(uint32_t i = 0; i < n; ) {
+        uint32_t j = i + 1;
+        while(j < n && regs[j] == regs[j - 1] + 4u)
+            j++;
+        uint32_t run = j - i;
+        if(run >= 2) {
+            uint8_t raw[32];
+            for(uint32_t k = 0; k < run; k++) {
+                uint32_t v = cs35_play_val(regs[i + k], vals[i + k],
+                        use_dsp);
+                raw[k * 4u + 0] = (uint8_t)(v >> 24);
+                raw[k * 4u + 1] = (uint8_t)(v >> 16);
+                raw[k * 4u + 2] = (uint8_t)(v >> 8);
+                raw[k * 4u + 3] = (uint8_t)v;
+            }
+            if(i2c_write_block(addr, regs[i], raw, run * 4u) != 0)
+                return -1;
         }
-        if(i2c_write_reg(addr, regs[i], v) != 0)
+        else if(i2c_write_reg(addr, regs[i],
+                cs35_play_val(regs[i], vals[i], use_dsp)) != 0) {
             return -1;
+        }
+        i = j;
     }
     if(cs35_update_bits(addr, CS35_PWR_CTRL2, use_dsp ? 0x3001u : 1u,
             use_dsp ? 0x3001u : 1u) != 0)
@@ -689,13 +885,13 @@ static int cs35_global_enable(uint8_t addr, uint32_t *sts1_out) {
     uint32_t v = 0;
     int ok = -1;
     _quiet = 1;
-    for(int i = 0; i < 100; i++) {
+    for(int i = 0; i < 1000; i++) {
         if(cs35_read_retry(addr, CS35_IRQ1_STS1, &v) == 0 &&
                 (v & CS35_PUP_DONE)) {
             ok = 0;
             break;
         }
-        usleep(1000);
+        usleep(100);
     }
     _quiet = 0;
     if(ok == 0)
@@ -768,10 +964,10 @@ int bsp_cs35l41_init(void) {
     bsp_gpio_config(GPIO_RESET_PIN, GPIO_OUTPUT);
     bsp_gpio_pull(GPIO_RESET_PIN, GPIO_PULL_UP);
     bsp_gpio_write(GPIO_RESET_PIN, 0);
-    usleep(20000);
+    usleep(10000);
     uint8_t lo = bsp_gpio_read(GPIO_RESET_PIN);
     bsp_gpio_write(GPIO_RESET_PIN, 1);
-    usleep(50000);
+    usleep(30000);
     uint8_t hi = bsp_gpio_read(GPIO_RESET_PIN);
     slog("cs35l41: gpio29 reset_low/high=%u/%u spkid139=%u\n",
             (unsigned)lo, (unsigned)hi, (unsigned)bsp_gpio_read(GPIO_SPKID_PIN));
@@ -811,6 +1007,9 @@ int bsp_cs35l41_init(void) {
 int bsp_cs35l41_set_mute(int mute) {
     if(_state <= 0)
         return -1;
+    int want = mute ? 1 : 0;
+    if(_mute_state == want)
+        return 0;
     static const uint8_t addrs[] = {0x40, 0x41};
     if(mute) {
         for(uint32_t i = 0; i < 2; i++) {
@@ -827,11 +1026,8 @@ int bsp_cs35l41_set_mute(int mute) {
                 slog("cs35l41: dsp %02x resume timeout\n", addrs[i]);
         }
     }
-    int want = mute ? 1 : 0;
-    if(_mute_state != want) {
-        _mute_state = want;
-        slog("cs35l41: %s\n", mute ? "muted" : "unmuted");
-    }
+    _mute_state = want;
+    slog("cs35l41: %s\n", mute ? "muted" : "unmuted");
     return 0;
 }
 

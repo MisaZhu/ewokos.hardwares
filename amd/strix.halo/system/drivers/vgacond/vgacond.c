@@ -132,9 +132,34 @@ static inline void fb_store(volatile uint8_t *p, uint32_t c) {
 static void fb_fill_row(volatile uint8_t *p, uint32_t pixels, uint32_t c) {
     uint32_t i;
     if (_fb_bytes == 4) {
-        volatile uint32_t *q = (volatile uint32_t *)p;
-        for (i = 0; i < pixels; ++i) {
-            q[i] = c;
+        i = 0;
+        while (i < pixels && (((uintptr_t)p) & 15u) != 0) {
+            *(volatile uint32_t *)p = c;
+            p += 4;
+            i++;
+        }
+        uint32_t groups = (pixels - i) / 4u;
+        if (groups > 0) {
+            uint64_t v = (uint64_t)c | ((uint64_t)c << 32);
+            void *q = (void *)p;
+            uint64_t n = groups;
+            __asm__ __volatile__(
+                "movq %0, %%xmm0\n\t"
+                "punpcklqdq %%xmm0, %%xmm0\n\t"
+                "1:\n\t"
+                "movdqu %%xmm0, (%1)\n\t"
+                "add $16, %1\n\t"
+                "dec %2\n\t"
+                "jnz 1b\n\t"
+                : "+r"(v), "+r"(q), "+r"(n)
+                :: "xmm0", "memory");
+            p = (volatile uint8_t *)q;
+            i += groups * 4u;
+        }
+        while (i < pixels) {
+            *(volatile uint32_t *)p = c;
+            p += 4;
+            i++;
         }
     } else if (_fb_bytes == 2) {
         volatile uint16_t *q = (volatile uint16_t *)p;
@@ -157,6 +182,118 @@ static void fb_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t c) 
     }
 }
 
+/* Pre-expanded glyph rows: one row is 16 pixels (64B) at 2x or 8 pixels
+   (32B) at 1x, stored at a fixed 64B stride so one strided loop can copy a
+   whole glyph to the scan-out instead of 32 small per-row copies. */
+static uint8_t _glyph_buf[32][64] __attribute__((aligned(16)));
+static uint32_t _glyph1[256][8] __attribute__((aligned(16)));
+static uint32_t _glyph2[256][16] __attribute__((aligned(16)));
+static int _glyph_ready;
+
+static void glyph_init(void) {
+    if (_glyph_ready) {
+        return;
+    }
+    for (uint32_t b = 0; b < 256; ++b) {
+        for (uint32_t fx = 0; fx < 8; ++fx) {
+            uint32_t v = (b & (0x80u >> fx)) ? FB_FG : FB_BG;
+            _glyph1[b][fx] = v;
+            _glyph2[b][fx * 2] = v;
+            _glyph2[b][fx * 2 + 1] = v;
+        }
+    }
+    _glyph_ready = 1;
+}
+
+#if defined(__x86_64__)
+static void fb_glyph_table(uint32_t x0, uint32_t y0, const uint8_t *g) {
+    uint64_t stride = _fb_pitch;
+    void *d = (void *)(fb_row(y0) + (uint64_t)x0 * 4u);
+    if (_fb_scale == 2) {
+        for (uint32_t fy = 0; fy < 16; ++fy) {
+            const void *s = _glyph2[g[fy]];
+            __asm__ __volatile__(
+                "movdqu 0(%1), %%xmm0\n\t"
+                "movdqu 16(%1), %%xmm1\n\t"
+                "movdqu 32(%1), %%xmm2\n\t"
+                "movdqu 48(%1), %%xmm3\n\t"
+                "movdqu %%xmm0, 0(%0)\n\t"
+                "movdqu %%xmm1, 16(%0)\n\t"
+                "movdqu %%xmm2, 32(%0)\n\t"
+                "movdqu %%xmm3, 48(%0)\n\t"
+                "add %2, %0\n\t"
+                "movdqu %%xmm0, 0(%0)\n\t"
+                "movdqu %%xmm1, 16(%0)\n\t"
+                "movdqu %%xmm2, 32(%0)\n\t"
+                "movdqu %%xmm3, 48(%0)\n\t"
+                "add %2, %0\n\t"
+                : "+r"(d)
+                : "r"(s), "r"(stride)
+                : "xmm0", "xmm1", "xmm2", "xmm3", "memory");
+        }
+    } else {
+        for (uint32_t fy = 0; fy < 16; ++fy) {
+            const void *s = _glyph1[g[fy]];
+            __asm__ __volatile__(
+                "movdqu 0(%1), %%xmm0\n\t"
+                "movdqu 16(%1), %%xmm1\n\t"
+                "movdqu %%xmm0, 0(%0)\n\t"
+                "movdqu %%xmm1, 16(%0)\n\t"
+                "add %2, %0\n\t"
+                : "+r"(d)
+                : "r"(s), "r"(stride)
+                : "xmm0", "xmm1", "memory");
+        }
+    }
+}
+#endif
+
+static void fb_glyph_copy(uint8_t* dst, uint32_t rows) {
+#if defined(__x86_64__)
+    const void* s = _glyph_buf;
+    void* d = dst;
+    uint64_t n = rows;
+    uint64_t stride = _fb_pitch;
+    if (_fb_scale == 2) {
+        __asm__ __volatile__(
+            "1:\n\t"
+            "movdqu (%0), %%xmm0\n\t"
+            "movdqu 16(%0), %%xmm1\n\t"
+            "movdqu 32(%0), %%xmm2\n\t"
+            "movdqu 48(%0), %%xmm3\n\t"
+            "movdqu %%xmm0, (%1)\n\t"
+            "movdqu %%xmm1, 16(%1)\n\t"
+            "movdqu %%xmm2, 32(%1)\n\t"
+            "movdqu %%xmm3, 48(%1)\n\t"
+            "add $64, %0\n\t"
+            "add %3, %1\n\t"
+            "dec %2\n\t"
+            "jnz 1b\n\t"
+            : "+r"(s), "+r"(d), "+r"(n)
+            : "r"(stride)
+            : "xmm0", "xmm1", "xmm2", "xmm3", "memory");
+    } else {
+        __asm__ __volatile__(
+            "1:\n\t"
+            "movdqu (%0), %%xmm0\n\t"
+            "movdqu 16(%0), %%xmm1\n\t"
+            "movdqu %%xmm0, (%1)\n\t"
+            "movdqu %%xmm1, 16(%1)\n\t"
+            "add $64, %0\n\t"
+            "add %3, %1\n\t"
+            "dec %2\n\t"
+            "jnz 1b\n\t"
+            : "+r"(s), "+r"(d), "+r"(n)
+            : "r"(stride)
+            : "xmm0", "xmm1", "memory");
+    }
+#else
+    uint32_t row_bytes = _fb_scale == 2 ? 64u : 32u;
+    for (uint32_t y = 0; y < rows; ++y)
+        memcpy(dst + (uint64_t)y * _fb_pitch, _glyph_buf[y], row_bytes);
+#endif
+}
+
 static void fb_glyph(uint32_t col, uint32_t row, char c, uint32_t color) {
     if (c < 0x20 || c > 0x7e) {
         c = '.';
@@ -164,6 +301,33 @@ static void fb_glyph(uint32_t col, uint32_t row, char c, uint32_t color) {
     const uint8_t *g = fb_font[c - 0x20];
     uint32_t x0 = col * 8 * _fb_scale;
     uint32_t y0 = row * 16 * _fb_scale;
+    if (_fb_bytes == 4 && (_fb_scale == 1 || _fb_scale == 2)) {
+#if defined(__x86_64__)
+        if (_glyph_ready && color == FB_FG) {
+            fb_glyph_table(x0, y0, g);
+            return;
+        }
+#endif
+        uint32_t scale = _fb_scale;
+        for (uint32_t fy = 0; fy < 16; ++fy) {
+            uint8_t bits = g[fy];
+            uint32_t* out = (uint32_t*)_glyph_buf[fy * scale];
+            for (uint32_t fx = 0; fx < 8; ++fx) {
+                uint32_t v = (bits & (0x80 >> fx)) ? color : FB_BG;
+                if (scale == 1) {
+                    out[fx] = v;
+                } else {
+                    out[fx * 2] = v;
+                    out[fx * 2 + 1] = v;
+                }
+            }
+            if (scale == 2)
+                memcpy(_glyph_buf[fy * 2 + 1], _glyph_buf[fy * 2], 64);
+        }
+        uint8_t* dst = (uint8_t*)(fb_row(y0) + (uint64_t)x0 * 4u);
+        fb_glyph_copy(dst, 16u * scale);
+        return;
+    }
     for (uint32_t ry = 0; ry < 16; ++ry) {
         uint8_t bits = g[ry];
         for (uint32_t rx = 0; rx < 8; ++rx) {
@@ -192,22 +356,31 @@ static void fb_wrap(void) {
     _fb_cy = 0;
 }
 
-static void fb_putchar(char c) {
+static void fb_write(const char* s, uint32_t len) {
+    if (len == 0) {
+        return;
+    }
     fb_cursor(0);
-    if (c == '\n') {
-        _fb_cx = 0;
-        _fb_cy++;
-    } else if (c == '\r') {
-        _fb_cx = 0;
-    } else {
-        fb_glyph(_fb_cx, _fb_cy, c, FB_FG);
-        if (++_fb_cx >= _fb_cols) {
+    for (uint32_t i = 0; i < len; ++i) {
+        char c = s[i];
+        if (c == '\n') {
             _fb_cx = 0;
             _fb_cy++;
+        } else if (c == '\r') {
+            _fb_cx = 0;
+        } else {
+            /* The glyph repaints the whole cell, including any previous
+               cursor pixels, so only one cursor erase/draw per burst is
+               needed instead of two per character. */
+            fb_glyph(_fb_cx, _fb_cy, c, FB_FG);
+            if (++_fb_cx >= _fb_cols) {
+                _fb_cx = 0;
+                _fb_cy++;
+            }
         }
-    }
-    if (_fb_cy >= _fb_rows) {
-        fb_wrap();
+        if (_fb_cy >= _fb_rows) {
+            fb_wrap();
+        }
     }
     fb_cursor(1);
 }
@@ -275,21 +448,22 @@ static int fb_init(void) {
     }
     void *va = (void *)0x40000000UL;
     uint32_t size = _fb_pitch * _fb_h;
-    /* SYS_MEM_MAP_NOCACHE 返回映射到的 vaddr (失败才返回 0); 按 0 判失败会把
-     * 成功当失败, 于是回落 VGA 文本 —— GOP-only 机器上就是黑屏 */
-    if (syscall3(SYS_MEM_MAP_NOCACHE, (ewokos_addr_t)va,
+    /* Linear framebuffer writes want write-combining: NOCACHE turns one
+     * full-screen clear into millions of individual uncached stores (a
+     * single text wrap took ~184ms on the 4K panel). Try WC first and keep
+     * the old uncached map as fallback for older kernels. SYS_MEM_MAP_*
+     * returns the mapped vaddr (0 only on failure). */
+    if (syscall3(SYS_MEM_MAP_WC, (ewokos_addr_t)va,
             (ewokos_addr_t)pd->fb.phy_base, (ewokos_addr_t)size) != (ewokos_addr_t)va) {
-        return -1;
+        if (syscall3(SYS_MEM_MAP_NOCACHE, (ewokos_addr_t)va,
+                (ewokos_addr_t)pd->fb.phy_base, (ewokos_addr_t)size) != (ewokos_addr_t)va) {
+            return -1;
+        }
     }
     _fb = (volatile uint8_t *)va;
     fb_locate();
+    glyph_init();
     return 0;
-}
-
-static void fb_write(const char* s, uint32_t len) {
-    for (uint32_t i = 0; i < len; ++i) {
-        fb_putchar(s[i]);
-    }
 }
 
 /* ---- 设备 ---- */

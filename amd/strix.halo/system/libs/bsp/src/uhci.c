@@ -8,6 +8,7 @@
  */
 #include <bsp/uhci.h>
 #include <bsp/x86_pio.h>
+#include <bsp/x86_pci_walk.h>
 #include <stdlib.h>
 #include <string.h>
 #include <ewoksys/dma.h>
@@ -773,6 +774,49 @@ static int uhci_init_controller(uhci_ctrl_t* hc) {
     return 0;
 }
 
+typedef struct { int *count; } uhci_scan_ctx_t;
+
+static int uhci_pci_match(const x86_pci_dev_t* d, void* p) {
+    int* count = ((uhci_scan_ctx_t*)p)->count;
+    if (*count >= UHCI_MAX_CONTROLLERS)
+        return 1;
+    uint32_t class_reg = pci_cfg_read32(d->bus, d->dev, d->fn, 0x08);
+    uint8_t class_code = (uint8_t)(class_reg >> 24);
+    uint8_t subclass = (uint8_t)(class_reg >> 16);
+    uint8_t prog_if = (uint8_t)(class_reg >> 8);
+    if (class_code != PCI_CLASS_SERIAL_BUS ||
+            subclass != PCI_SUBCLASS_USB ||
+            prog_if != PCI_PROGIF_UHCI) {
+        return 0;
+    }
+    uint16_t io_base = 0;
+    for (uint8_t bar = 0; bar < 6; ++bar) {
+        uint32_t barv = pci_cfg_read32(d->bus, d->dev, d->fn,
+                (uint8_t)(0x10 + bar * 4));
+        if ((barv & 0x1u) != 0 && (barv & ~0x1Fu) != 0) {
+            io_base = (uint16_t)(barv & ~0x1Fu);
+            break;
+        }
+    }
+    if (io_base == 0)
+        return 0;
+    uint16_t cmd = pci_cfg_read16(d->bus, d->dev, d->fn, 0x04);
+    cmd |= PCI_CMD_IO_ENABLE | PCI_CMD_MEM_ENABLE | PCI_CMD_BUS_MASTER;
+    pci_cfg_write16(d->bus, d->dev, d->fn, 0x04, cmd);
+    memset(&_ctrls[*count], 0, sizeof(_ctrls[*count]));
+    _ctrls[*count].present = true;
+    _ctrls[*count].bus = d->bus;
+    _ctrls[*count].dev = d->dev;
+    _ctrls[*count].func = d->fn;
+    _ctrls[*count].io_base = io_base;
+    if (uhci_init_controller(&_ctrls[*count]) == 0) {
+        (*count)++;
+    } else {
+        memset(&_ctrls[*count], 0, sizeof(_ctrls[*count]));
+    }
+    return *count >= UHCI_MAX_CONTROLLERS ? 1 : 0;
+}
+
 int uhci_init(void) {
     int count = 0;
 
@@ -784,65 +828,9 @@ int uhci_init(void) {
     if (dma_pool_init() != 0) {
         return 0; /* degrade to zero ports, never fail the daemon */
     }
-
-    for (uint16_t bus = 0; bus < 256 && count < UHCI_MAX_CONTROLLERS; ++bus) {
-        for (uint8_t dev = 0; dev < 32 && count < UHCI_MAX_CONTROLLERS; ++dev) {
-            for (uint8_t func = 0; func < 8 && count < UHCI_MAX_CONTROLLERS; ++func) {
-                uint16_t vendor = pci_cfg_read16((uint8_t)bus, dev, func, 0x00);
-                uint32_t class_reg;
-                uint8_t class_code;
-                uint8_t subclass;
-                uint8_t prog_if;
-                uint16_t cmd;
-                uint16_t io_base = 0;
-
-                if (vendor == 0xFFFF) {
-                    if (func == 0) {
-                        break;
-                    }
-                    continue;
-                }
-
-                class_reg = pci_cfg_read32((uint8_t)bus, dev, func, 0x08);
-                class_code = (uint8_t)(class_reg >> 24);
-                subclass = (uint8_t)(class_reg >> 16);
-                prog_if = (uint8_t)(class_reg >> 8);
-                if (class_code != PCI_CLASS_SERIAL_BUS ||
-                        subclass != PCI_SUBCLASS_USB ||
-                        prog_if != PCI_PROGIF_UHCI) {
-                    continue;
-                }
-
-                for (uint8_t bar = 0; bar < 6; ++bar) {
-                    uint32_t barv = pci_cfg_read32((uint8_t)bus, dev, func, (uint8_t)(0x10 + bar * 4));
-                    if ((barv & 0x1u) != 0 && (barv & ~0x1Fu) != 0) {
-                        io_base = (uint16_t)(barv & ~0x1Fu);
-                        break;
-                    }
-                }
-                if (io_base == 0) {
-                    continue;
-                }
-
-                cmd = pci_cfg_read16((uint8_t)bus, dev, func, 0x04);
-                cmd |= PCI_CMD_IO_ENABLE | PCI_CMD_MEM_ENABLE | PCI_CMD_BUS_MASTER;
-                pci_cfg_write16((uint8_t)bus, dev, func, 0x04, cmd);
-
-                memset(&_ctrls[count], 0, sizeof(_ctrls[count]));
-                _ctrls[count].present = true;
-                _ctrls[count].bus = (uint8_t)bus;
-                _ctrls[count].dev = dev;
-                _ctrls[count].func = func;
-                _ctrls[count].io_base = io_base;
-                if (uhci_init_controller(&_ctrls[count]) == 0) {
-                    count++;
-                }
-                else {
-                    memset(&_ctrls[count], 0, sizeof(_ctrls[count]));
-                }
-            }
-        }
-    }
+    uhci_scan_ctx_t ctx;
+    ctx.count = &count;
+    x86_pci_walk(uhci_pci_match, &ctx);
     _ctrl_count = count;
     return 0;
 }

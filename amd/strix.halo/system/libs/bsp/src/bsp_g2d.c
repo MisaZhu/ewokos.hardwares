@@ -122,6 +122,37 @@ static int32_t gpu_launch(const uint32_t* code, uint32_t words,
     return G2D_ERR_FAILED;
 }
 
+static int32_t gpu_launch_vec4(const uint32_t* code, uint32_t words,
+        uint32_t r1, uint32_t r2, uint32_t r3,
+        uint32_t w, uint32_t h,
+        const void* karg, uint32_t kbytes) {
+    if(w == 0 || h == 0)
+        return G2D_ERR_FAILED;
+    uint32_t gx = (w + 255u) / 256u;
+    int32_t rc = bsp_amdgpu_gpu_launch(code, words, r1, r2, r3,
+            gx, h, 1u, karg, kbytes);
+    if(rc == 0)
+        return G2D_OK;
+    if(rc == -3)
+        return G2D_ERR_TIMEOUT;
+    return G2D_ERR_FAILED;
+}
+
+static int32_t gpu_launch_grid(const uint32_t* code, uint32_t words,
+        uint32_t r1, uint32_t r2, uint32_t r3,
+        uint32_t gx, uint32_t gy,
+        const void* karg, uint32_t kbytes) {
+    if(gx == 0 || gy == 0)
+        return G2D_ERR_FAILED;
+    int32_t rc = bsp_amdgpu_gpu_launch_lsize(code, words, r1, r2, r3,
+            64, 1, 1, gx, gy, 1u, karg, kbytes);
+    if(rc == 0)
+        return G2D_OK;
+    if(rc == -3)
+        return G2D_ERR_TIMEOUT;
+    return G2D_ERR_FAILED;
+}
+
 static void step_q32(uint32_t sw, uint32_t dw, uint32_t* lo, uint32_t* hi) {
     uint64_t st = dw ? (((uint64_t)sw << 32) / dw) : 0;
     *lo = (uint32_t)st;
@@ -164,9 +195,23 @@ static int32_t fill_gpu(uint64_t phy, int32_t bw, int32_t bh,
     k.x = (uint32_t)x; k.y = (uint32_t)y;
     k.w = (uint32_t)w; k.h = (uint32_t)h;
     k.color = color;
-    if(alpha)
-        rc = gpu_launch(g2d_fill_alpha_code, G2D_FILL_ALPHA_WORDS,
-                G2D_FILL_ALPHA_RSRC1, G2D_FILL_ALPHA_RSRC2, G2D_FILL_ALPHA_RSRC3,
+    if(alpha) {
+        if(((k.stride | k.x | k.w) & 3u) == 0 && k.w >= 4u)
+            rc = gpu_launch_vec4(g2d_fill_alpha_vec_code,
+                    G2D_FILL_ALPHA_VEC_WORDS,
+                    G2D_FILL_ALPHA_VEC_RSRC1, G2D_FILL_ALPHA_VEC_RSRC2,
+                    G2D_FILL_ALPHA_VEC_RSRC3,
+                    (uint32_t)w, (uint32_t)h, &k, sizeof(k));
+        else
+            rc = gpu_launch(g2d_fill_alpha_code, G2D_FILL_ALPHA_WORDS,
+                    G2D_FILL_ALPHA_RSRC1, G2D_FILL_ALPHA_RSRC2,
+                    G2D_FILL_ALPHA_RSRC3,
+                    (uint32_t)w, (uint32_t)h, &k, sizeof(k));
+    }
+    else if(((k.stride | k.x | k.w) & 3u) == 0 && k.w >= 4u)
+        rc = gpu_launch_vec4(g2d_fill_rect_vec_code, G2D_FILL_RECT_VEC_WORDS,
+                G2D_FILL_RECT_VEC_RSRC1, G2D_FILL_RECT_VEC_RSRC2,
+                G2D_FILL_RECT_VEC_RSRC3,
                 (uint32_t)w, (uint32_t)h, &k, sizeof(k));
     else
         rc = gpu_launch(g2d_fill_rect_code, G2D_FILL_RECT_WORDS,
@@ -362,6 +407,15 @@ int32_t bsp_g2d_scale_to(uint32_t* argb_src, ewokos_addr_t src_phy, int32_t src_
     if(src_phy == 0 || dst_phy == 0 ||
             src_w <= 0 || src_h <= 0 || dst_w <= 0 || dst_h <= 0)
         return G2D_ERR_FAILED;
+    if(src_w == dst_w && src_h == dst_h) {
+        int32_t crc = bsp_amdgpu_gpu_copy_rect_phys((uint64_t)src_phy,
+                (uint32_t)src_w * 4u, (uint64_t)dst_phy,
+                (uint32_t)dst_w * 4u, 0, 0, 0, 0,
+                (uint32_t)src_w, (uint32_t)src_h);
+        if(crc == 0)
+            return G2D_OK;
+        return crc == -3 ? G2D_ERR_TIMEOUT : G2D_ERR_FAILED;
+    }
     uint64_t sg, dg;
     int32_t rc = gpu_map((uint64_t)src_phy,
             (uint64_t)src_w * (uint64_t)src_h * 4ULL, &sg);
@@ -455,9 +509,26 @@ int32_t bsp_g2d_rotate(uint32_t* argb_src, ewokos_addr_t src_phy, int32_t src_w,
         k.sw = (uint32_t)src_w; k.sh = (uint32_t)src_h;
         k.dw = (uint32_t)dst_w; k.dh = (uint32_t)dst_h;
         k.mode = (uint32_t)degree;
-        rc = gpu_launch(g2d_rotate_quad_code, G2D_ROTATE_QUAD_WORDS,
-                G2D_ROTATE_QUAD_RSRC1, G2D_ROTATE_QUAD_RSRC2, G2D_ROTATE_QUAD_RSRC3,
-                (uint32_t)dst_w, (uint32_t)dst_h, &k, sizeof(k));
+        if(degree == 180 && dst_w == src_w && dst_h == src_h &&
+                ((k.sstride | k.dstride | k.sw) & 3u) == 0 && k.sw >= 4u)
+            rc = gpu_launch_vec4(g2d_rotate180_vec_code,
+                    G2D_ROTATE180_VEC_WORDS,
+                    G2D_ROTATE180_VEC_RSRC1, G2D_ROTATE180_VEC_RSRC2,
+                    G2D_ROTATE180_VEC_RSRC3,
+                    (uint32_t)dst_w, (uint32_t)dst_h, &k, sizeof(k));
+        else if(degree == 90 && dst_w == src_h && dst_h == src_w &&
+                ((k.sstride | k.dstride | k.sw | k.sh) & 3u) == 0)
+            rc = gpu_launch_grid(g2d_rotate90_tile_code,
+                    G2D_ROTATE90_TILE_WORDS,
+                    G2D_ROTATE90_TILE_RSRC1, G2D_ROTATE90_TILE_RSRC2,
+                    G2D_ROTATE90_TILE_RSRC3,
+                    ((uint32_t)dst_w + 15u) / 16u,
+                    ((uint32_t)dst_h + 15u) / 16u, &k, sizeof(k));
+        else
+            rc = gpu_launch(g2d_rotate_quad_code, G2D_ROTATE_QUAD_WORDS,
+                    G2D_ROTATE_QUAD_RSRC1, G2D_ROTATE_QUAD_RSRC2,
+                    G2D_ROTATE_QUAD_RSRC3,
+                    (uint32_t)dst_w, (uint32_t)dst_h, &k, sizeof(k));
     } else {
         karg_rota_t k;
         k.src = sg; k.dst = dg;
@@ -467,9 +538,18 @@ int32_t bsp_g2d_rotate(uint32_t* argb_src, ewokos_addr_t src_phy, int32_t src_w,
         k.bw = (uint32_t)bw; k.bh = (uint32_t)bh;
         k.c = cos_fp(degree);
         k.s = sin_fp(degree);
-        rc = gpu_launch(g2d_rotate_arb_code, G2D_ROTATE_ARB_WORDS,
-                G2D_ROTATE_ARB_RSRC1, G2D_ROTATE_ARB_RSRC2, G2D_ROTATE_ARB_RSRC3,
-                (uint32_t)dst_w, (uint32_t)dst_h, &k, sizeof(k));
+        if(dst_w == bw && dst_h == bh)
+            rc = gpu_launch_grid(g2d_rotate_arb_rows_code,
+                    G2D_ROTATE_ARB_ROWS_WORDS,
+                    G2D_ROTATE_ARB_ROWS_RSRC1, G2D_ROTATE_ARB_ROWS_RSRC2,
+                    G2D_ROTATE_ARB_ROWS_RSRC3,
+                    ((uint32_t)dst_w + 63u) / 64u,
+                    ((uint32_t)dst_h + 3u) / 4u, &k, sizeof(k));
+        else
+            rc = gpu_launch(g2d_rotate_arb_code, G2D_ROTATE_ARB_WORDS,
+                    G2D_ROTATE_ARB_RSRC1, G2D_ROTATE_ARB_RSRC2,
+                    G2D_ROTATE_ARB_RSRC3,
+                    (uint32_t)dst_w, (uint32_t)dst_h, &k, sizeof(k));
     }
     bsp_amdgpu_gpu_unmap_phys(sg);
     bsp_amdgpu_gpu_unmap_phys(dg);
@@ -518,6 +598,8 @@ int32_t bsp_g2d_gaussian_blur(uint32_t* argb, ewokos_addr_t argb_phy,
     }
     int stages[80];
     int ns = gauss_stages(radius, stages);
+    int hvec = ((rect_w & 3) == 0);
+    int vvec = hvec && ((argb_w & 3) == 0) && ((rect_x & 3) == 0);
     for(int si = 0; si < ns; si++) {
         int r = stages[si];
         int ks = r * 2 + 1;
@@ -532,9 +614,21 @@ int32_t bsp_g2d_gaussian_blur(uint32_t* argb, ewokos_addr_t argb_phy,
         k.w = (uint32_t)rect_w; k.h = (uint32_t)rect_h;
         k.radius = (uint32_t)r; k.dir = 0;
         k.src = ag; k.dst = tg;
-        rc = gpu_launch(g2d_gauss_pass_code, G2D_GAUSS_PASS_WORDS,
-                G2D_GAUSS_PASS_RSRC1, G2D_GAUSS_PASS_RSRC2, G2D_GAUSS_PASS_RSRC3,
-                (uint32_t)rect_w, (uint32_t)rect_h, &k, sizeof(k));
+        if(r == 2 && hvec)
+            rc = gpu_launch_vec4(gauss_h2_vec_code, GAUSS_H2_VEC_WORDS,
+                    GAUSS_H2_VEC_RSRC1, GAUSS_H2_VEC_RSRC2,
+                    GAUSS_H2_VEC_RSRC3,
+                    (uint32_t)rect_w, (uint32_t)rect_h, &k, sizeof(k));
+        else if(r == 4 && hvec)
+            rc = gpu_launch_vec4(gauss_h4_vec_code, GAUSS_H4_VEC_WORDS,
+                    GAUSS_H4_VEC_RSRC1, GAUSS_H4_VEC_RSRC2,
+                    GAUSS_H4_VEC_RSRC3,
+                    (uint32_t)rect_w, (uint32_t)rect_h, &k, sizeof(k));
+        else
+            rc = gpu_launch(g2d_gauss_pass_code, G2D_GAUSS_PASS_WORDS,
+                    G2D_GAUSS_PASS_RSRC1, G2D_GAUSS_PASS_RSRC2,
+                    G2D_GAUSS_PASS_RSRC3,
+                    (uint32_t)rect_w, (uint32_t)rect_h, &k, sizeof(k));
         if(rc != G2D_OK)
             break;
         k.sstride = (uint32_t)rect_w;
@@ -543,9 +637,21 @@ int32_t bsp_g2d_gaussian_blur(uint32_t* argb, ewokos_addr_t argb_phy,
         k.dx0 = (uint32_t)rect_x; k.dy0 = (uint32_t)rect_y;
         k.dir = 1;
         k.src = tg; k.dst = ag;
-        rc = gpu_launch(g2d_gauss_pass_code, G2D_GAUSS_PASS_WORDS,
-                G2D_GAUSS_PASS_RSRC1, G2D_GAUSS_PASS_RSRC2, G2D_GAUSS_PASS_RSRC3,
-                (uint32_t)rect_w, (uint32_t)rect_h, &k, sizeof(k));
+        if(r == 2 && vvec)
+            rc = gpu_launch_vec4(gauss_v2_vec_code, GAUSS_V2_VEC_WORDS,
+                    GAUSS_V2_VEC_RSRC1, GAUSS_V2_VEC_RSRC2,
+                    GAUSS_V2_VEC_RSRC3,
+                    (uint32_t)rect_w, (uint32_t)rect_h, &k, sizeof(k));
+        else if(r == 4 && vvec)
+            rc = gpu_launch_vec4(gauss_v4_vec_code, GAUSS_V4_VEC_WORDS,
+                    GAUSS_V4_VEC_RSRC1, GAUSS_V4_VEC_RSRC2,
+                    GAUSS_V4_VEC_RSRC3,
+                    (uint32_t)rect_w, (uint32_t)rect_h, &k, sizeof(k));
+        else
+            rc = gpu_launch(g2d_gauss_pass_code, G2D_GAUSS_PASS_WORDS,
+                    G2D_GAUSS_PASS_RSRC1, G2D_GAUSS_PASS_RSRC2,
+                    G2D_GAUSS_PASS_RSRC3,
+                    (uint32_t)rect_w, (uint32_t)rect_h, &k, sizeof(k));
         if(rc != G2D_OK)
             break;
     }

@@ -71,23 +71,25 @@ int main(int argc, char** argv) {
         reg = (volatile uint32_t*)(pm + 0xb00);
         ctrl = reg[0];
     }
+    int hw_armed = 0;
     if((ctrl & 0x08u) != 0) {
-        printf("tco-guard: tco disabled dec=%02x e3=%02x ctrl=%08x\n",
+        printf("tco-guard: tco disabled dec=%02x e3=%02x ctrl=%08x; "
+               "software lifetime only\n",
                 (unsigned)dec, (unsigned)e3, (unsigned)ctrl);
-        return 1;
+    } else {
+        /* action=0 (reset), set timeout, start, trigger. */
+        ctrl &= ~0x04u;
+        reg[0] = ctrl;
+        reg[1] = timeout;
+        reg[0] = ctrl | 0x01u;
+        reg[0] = ctrl | 0x01u | 0x80u;
+        hw_armed = 1;
+        printf("tco-guard: tco armed dec=%02x e3=%02x base=%p ctrl=%08x "
+               "timeout=%u pet=%u lifetime=%u\n",
+                (unsigned)dec, (unsigned)e3, (const void*)reg,
+                (unsigned)reg[0], (unsigned)timeout, (unsigned)pet,
+                (unsigned)lifetime);
     }
-
-    /* action=0 (reset), set timeout, start, trigger. */
-    ctrl &= ~0x04u;
-    reg[0] = ctrl;
-    reg[1] = timeout;
-    reg[0] = ctrl | 0x01u;
-    reg[0] = ctrl | 0x01u | 0x80u;
-    printf("tco-guard: tco armed dec=%02x e3=%02x base=%p ctrl=%08x "
-           "timeout=%u pet=%u lifetime=%u\n",
-            (unsigned)dec, (unsigned)e3, (const void*)reg,
-            (unsigned)reg[0], (unsigned)timeout, (unsigned)pet,
-            (unsigned)lifetime);
 
     uint32_t elapsed = 0;
     for(;;) {
@@ -99,7 +101,8 @@ int main(int argc, char** argv) {
         elapsed += chunk;
         if(lifetime != 0 && elapsed >= lifetime)
             break;
-        reg[0] = reg[0] | 0x80u;
+        if(hw_armed)
+            reg[0] = reg[0] | 0x80u;
     }
 
     printf("tco-guard: lifetime %u s reached, resetting\n",

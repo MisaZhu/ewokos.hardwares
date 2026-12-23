@@ -79,7 +79,7 @@ void test_write(uint32_t off,uint32_t value) {
     assert(off != MPI_CONTROL && off != MPI_CONTROL2);
     regs[off/4] = value;
 }
-int usleep(useconds_t value) { assert(value == 1 || value == 1000); sleeps++; return 0; }
+int usleep(useconds_t value) { assert(value == 1 || value == 100 || value == 1000); sleeps++; return 0; }
 static void reset(void) {
     free(raw); raw = NULL;
     memset(regs, 0, sizeof(regs));
@@ -143,9 +143,9 @@ int main(void) {
     assert(aqc113_write(data, 96) == 96 && !memcmp(_tx_buf[0], data, 96));
     assert(regs[TX_TAIL/4] == 1 && _tx_desc[0].buf_addr == _tx_phys[0]);
     reset(); bad_transaction = true;
-    assert(aqc113_init() == -1 && !_present && !raw && !ack_count && sleeps == 1000);
+    assert(aqc113_init() == -1 && !_present && !raw && !ack_count && sleeps == 10000);
     reset(); bad_ack = true;
-    assert(aqc113_init() == -1 && !_present && !raw && sleeps == 5000);
+    assert(aqc113_init() == -1 && !_present && !raw && sleeps == 50000);
     reset(); regs[0x1377c/4] = 16u << 16;
     assert(aqc113_init() == -1 && !_present && !raw);
     reset(); busy_sem = true;
@@ -153,9 +153,9 @@ int main(void) {
     reset(); regs[0x12008/4] = regs[0x1200c/4] = 0;
     assert(aqc113_init() == -1 && !_present && !raw);
     reset(); boot_hang = true;
-    assert(aqc113_init() == -1 && !_present && !raw && sleeps == 200 && !ack_count);
-    reset(); boot_timeout = true;
     assert(aqc113_init() == -1 && !_present && !raw && sleeps == 2000 && !ack_count);
+    reset(); boot_timeout = true;
+    assert(aqc113_init() == -1 && !_present && !raw && sleeps == 20000 && !ack_count);
     reset(); boot_failed = true;
     assert(aqc113_init() == -1 && !_present && !raw && !sleeps && !ack_count);
     reset(); host_boot = true;

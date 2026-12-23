@@ -30,6 +30,56 @@
    later load/store; enough for the cycle-bit/doorbell ordering xHCI wants */
 #define xhci_dmb() __asm__ volatile("mfence" ::: "memory")
 
+/* xHCI bounce buffers live in uncached dma_alloc() memory; keep large
+   payload copies on 16-byte SSE stores instead of libc rep movsb. */
+static void xhci_copy16(void *dst, const void *src, uint32_t bytes) {
+#if defined(__x86_64__)
+    if (bytes >= 16) {
+        const void *s = src;
+        void *d = dst;
+        uint64_t n = bytes >> 4;
+        __asm__ __volatile__(
+            "1:\n\t"
+            "movdqu (%0), %%xmm0\n\t"
+            "movdqu %%xmm0, (%1)\n\t"
+            "add $16, %0\n\t"
+            "add $16, %1\n\t"
+            "dec %2\n\t"
+            "jnz 1b\n\t"
+            : "+r"(s), "+r"(d), "+r"(n)
+            :: "xmm0", "memory");
+        uint32_t tail = bytes & 15u;
+        if (tail)
+            memcpy((uint8_t *)d, (const uint8_t *)s, tail);
+        return;
+    }
+#endif
+    memcpy(dst, src, bytes);
+}
+
+static void xhci_zero(void *dst, uint32_t bytes) {
+#if defined(__x86_64__)
+    if (bytes >= 16) {
+        void *p = dst;
+        uint64_t n = bytes >> 4;
+        __asm__ __volatile__(
+            "pxor %%xmm0, %%xmm0\n\t"
+            "1:\n\t"
+            "movdqu %%xmm0, (%0)\n\t"
+            "add $16, %0\n\t"
+            "dec %1\n\t"
+            "jnz 1b\n\t"
+            : "+r"(p), "+r"(n)
+            :: "xmm0", "memory");
+        uint32_t tail = bytes & 15u;
+        if (tail)
+            memset((uint8_t *)p, 0, tail);
+        return;
+    }
+#endif
+    memset(dst, 0, bytes);
+}
+
 /* CPU physical -> bus address for DMA; identity on x86 (no IOMMU) */
 #define XHCI_DMA_BUS_OFFSET 0
 
@@ -320,7 +370,7 @@ static xhci_arena_t* arena_take(void) {
         _arenas[i].virt = _pool.virt + off;
         _arenas[i].bus = _pool.bus + off;
         _arenas[i].bump = ARENA_BUMP_START;
-        memset(_arenas[i].virt, 0, XHCI_ARENA_SIZE);
+        xhci_zero(_arenas[i].virt, XHCI_ARENA_SIZE);
         return &_arenas[i];
     }
     return NULL;
@@ -590,7 +640,7 @@ static void cmd_abort(xhci_hc_t* hc) {
     }
     /* drain the Command Ring Stopped/Aborted events the abort generated */
     xhci_process_events(hc);
-    memset(hc->cmd, 0, RING_BYTES);
+    xhci_zero(hc->cmd, RING_BYTES);
     hc->cmd_enq = 0;
     hc->cmd_cycle = 1;
     hc->cmd_done = false;
@@ -1185,7 +1235,7 @@ int xhci_control_submit(xhci_dev_t* dev, const usb_setup_pkt_t* setup,
     uint64_t bounce_bus = arena->bus + ARENA_OFF_CTRL_BUF;
     uint16_t len = setup->wLength;
     if (len > 0 && !dir_in) {
-        memcpy(bounce, data, len);
+        xhci_copy16(bounce, data, len);
     }
 
     uint32_t setup_lo, setup_hi;
@@ -1264,7 +1314,7 @@ int xhci_control_poll(xhci_dev_t* dev, void* data, uint32_t capacity,
         }
         if (dev->ctrl_dir_in && got > 0) {
             xhci_arena_t* arena = (xhci_arena_t*)dev->arena;
-            memcpy(data, arena->virt + ARENA_OFF_CTRL_BUF, got);
+            xhci_copy16(data, arena->virt + ARENA_OFF_CTRL_BUF, got);
         }
         if (actual != NULL) {
             *actual = got;
@@ -1300,14 +1350,16 @@ int xhci_control_xfer(xhci_dev_t* dev, const usb_setup_pkt_t* setup,
 }
 
 /*
- * Under TCG the guest's PCI MMIO/doorbell writes are expensive interpreter
- * round trips, and an interrupt-IN endpoint armed at 1ms (bInterval=1 on
- * HS/SS, common on gaming mice) keeps the event ring churning forever even
- * with no reports pending. hid_moused coalesces reports to <=100Hz anyway,
- * so floor the polling period at 8ms (125Hz): no perceptible latency,
- * ~8x fewer transactions per polled pass.
+ * Interrupt-IN polling floor. Devices advertise their report cadence in
+ * bInterval (2ms is typical for a wireless HID receiver mouse, 1ms for
+ * many gaming keyboards/pads); xHCI schedules the posted TD in hardware,
+ * and an idle endpoint just NAKs without producing completion events.
+ * The old 8ms floor polled a 2ms mouse 4x slower than requested, and a
+ * 2ms floor still halves the report rate of 1ms keyboards/pads. Keep the
+ * floor at 1ms, which lines up with usbhostd's one-tick (~976us) drain
+ * loop while bounding faster 125us endpoints to modest periodic load.
  */
-#define INT_IN_MIN_EXP 6u /* 125us * 2^6 = 8ms */
+#define INT_IN_MIN_EXP 3u /* 125us * 2^3 = 1ms */
 
 /* interrupt interval -> xHCI EP context interval exponent (125us * 2^n) */
 static uint32_t int_interval(int speed, uint8_t bInterval) {
@@ -1356,7 +1408,7 @@ int xhci_int_in_open(xhci_dev_t* dev, uint8_t ep_addr, uint16_t mps,
                 dev->hc->id, dev->slot_id, ep_addr);
         return -1;
     }
-    memset(ep->ring, 0, RING_BYTES);
+    xhci_zero(ep->ring, RING_BYTES);
     ep->enq = 0;
     ep->cycle = 1;
     ep->mps = mps;
@@ -1452,7 +1504,7 @@ int xhci_int_in_poll(xhci_dev_t* dev, uint8_t ep_addr, void* buf, int size) {
                 n = size;
             }
             if (n > 0) {
-                memcpy(buf, ep->data, n);
+                xhci_copy16(buf, ep->data, (uint32_t)n);
             }
             /* re-arm immediately: otherwise the next report waits a whole
                usbhostd loop cycle (~2ms quantized sleep) for a fresh TD */
@@ -1534,7 +1586,7 @@ int xhci_bulk_open(xhci_dev_t* dev, uint8_t ep_addr, uint16_t mps) {
         return -1;
     }
     ep->buf_cap = buf_size;
-    memset(ep->ring, 0, RING_BYTES);
+    xhci_zero(ep->ring, RING_BYTES);
     ep->enq = 0;
     ep->cycle = 1;
     ep->mps = mps;
@@ -1594,7 +1646,7 @@ int xhci_bulk_out_xfer(xhci_dev_t* dev, uint8_t ep_addr,
     uint32_t left = len;
     while (left > 0) {
         uint32_t chunk = left > XHCI_BULK_OUT_BUF ? XHCI_BULK_OUT_BUF : left;
-        memcpy(ep->data, p, chunk);
+        xhci_copy16(ep->data, p, chunk);
 
         ep->done = false;
         ep->short_left = 0;
@@ -1683,7 +1735,7 @@ int xhci_bulk_in_xfer(xhci_dev_t* dev, uint8_t ep_addr, void* data,
             n = chunk;
         }
         if (n > 0) {
-            memcpy(p + done, ep->data, n);
+            xhci_copy16(p + done, ep->data, n);
         }
         done += n;
         if (n < chunk) {

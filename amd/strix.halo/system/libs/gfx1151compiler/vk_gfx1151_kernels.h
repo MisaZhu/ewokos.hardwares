@@ -11300,10 +11300,10 @@ static const uint32_t gfx1151_vk_vkmatrix_cs_code[1360u] = {
 };
 
 static const gfx1151_kernel_desc_t gfx1151_vk_kernels[] = {
-    { 0xa323b368b9a39956ULL, gfx1151_vk_teapot_xf_code, GFX1151_VK_TEAPOT_XF_WORDS, 0xe0af0002u, 0x00000884u, 0x00000040u, 8u, 8u, 1u, 24u, 5u, gfx1151_vk_teapot_xf_uniforms, 1u },
-    { 0x6dd49142c28b4934ULL, gfx1151_vk_teapot_rs_code, GFX1151_VK_TEAPOT_RS_WORDS, 0xe0af0007u, 0x00000884u, 0x00000130u, 16u, 16u, 1u, 15u, 11u, gfx1151_vk_teapot_rs_uniforms, 1u },
-    { 0xfe027b89b2a581e7ULL, gfx1151_vk_imgui_xf_code, GFX1151_VK_IMGUI_XF_WORDS, 0xe0af0002u, 0x00000884u, 0x00000030u, 8u, 8u, 1u, 12u, 6u, gfx1151_vk_imgui_xf_uniforms, 1u },
-    { 0xe859149b928adffdULL, gfx1151_vk_imgui_rs_code, GFX1151_VK_IMGUI_RS_WORDS, 0xe0af0005u, 0x00000884u, 0x00000270u, 8u, 8u, 1u, 15u, 11u, gfx1151_vk_imgui_rs_uniforms, 1u },
+    { 0xa323b368b9a39956ULL, gfx1151_geom_xform_color_code, GFX1151_GEOM_XFORM_COLOR_WORDS, 0xe0af0002u, 0x00000884u, 0x00000050u, 8u, 8u, 1u, 20u, 4u, gfx1151_geom_xform_color_uniforms, 1u },
+    { 0x6dd49142c28b4934ULL, gfx1151_geom_raster_code, GFX1151_GEOM_RASTER_WORDS, 0xe0af0004u, 0x00000884u, 0x00000120u, 8u, 8u, 1u, 8u, 7u, gfx1151_geom_raster_uniforms, 1u },
+    { 0xfe027b89b2a581e7ULL, gfx1151_geom_xform_texcol_code, GFX1151_GEOM_XFORM_TEXCOL_WORDS, 0xe0af0002u, 0x00000884u, 0x00000040u, 8u, 8u, 1u, 19u, 3u, gfx1151_geom_xform_texcol_uniforms, 1u },
+    { 0xe859149b928adffdULL, gfx1151_geom_raster_texcol_tile_code, GFX1151_GEOM_RASTER_TEXCOL_TILE_WORDS, 0xe0af0007u, 0x00000984u, 0x00000190u, 8u, 8u, 1u, 11u, 7u, gfx1151_geom_raster_texcol_uniforms, 1u },
     { 0xa45ed3eca8da74acULL, gfx1151_vk_vkfonts_fs_code, GFX1151_VK_VKFONTS_FS_WORDS, 0xe0af0004u, 0x00000184u, 0x000003f0u, 64u, 1u, 1u, 9u, 7u, gfx1151_vk_vkfonts_fs_uniforms, 1u },
     { 0x8ffe8d84819f0a1aULL, gfx1151_vk_vkolddisp_fs_code, GFX1151_VK_VKOLDDISP_FS_WORDS, 0xe0af0002u, 0x00000184u, 0x00000190u, 64u, 1u, 1u, 13u, 8u, gfx1151_vk_vkolddisp_fs_uniforms, 1u },
     { 0xb595f9a2c54919f6ULL, gfx1151_vk_vktuner_fs_code, GFX1151_VK_VKTUNER_FS_WORDS, 0xe0af0008u, 0x00000184u, 0x000003f0u, 64u, 1u, 1u, 8u, 5u, gfx1151_vk_vktuner_fs_uniforms, 1u },

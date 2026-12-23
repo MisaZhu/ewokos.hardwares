@@ -43,10 +43,20 @@ void put32(uintptr_t a, uint32_t v);
 #include <stdlib.h>
 #include <stdint.h>
 static inline void *dma_alloc(uint32_t n) { return malloc(n); }
+static inline void *dma_alloc_cached(uint32_t n) { return malloc(n); }
 static inline uintptr_t dma_phy_addr(uintptr_t a) { return a; }
 """,
     "ewoksys/klog.h": "#define klog(...) ((void)0)\n#define slog(...) ((void)0)\n",
     "ewoksys/proc.h": "",
+    "ewoksys/kernel_tic.h": """
+#include <stdint.h>
+static inline int32_t kernel_tic_nsec(uint64_t* nsec) {
+    static uint64_t t = 0;
+    t += 200000ULL;
+    *nsec = t;
+    return 0;
+}
+""",
 }
 
 harness = r'''
@@ -55,7 +65,7 @@ harness = r'''
 #include "nvme.c"
 
 static uint8_t regs[0x4000];
-static uint8_t queues[0x7000];
+static uint8_t queues[0x10000] __attribute__((aligned(4096)));
 static int submitted;
 static int mode;
 static int32_t (*flush_callback)(void);
@@ -101,10 +111,13 @@ static void reset(void) {
     _nv.acq = (nvme_cq_entry_t *)(queues + ACQ_OFF);
     _nv.iosq = (nvme_cmd_t *)(queues + IOSQ_OFF);
     _nv.iocq = (nvme_cq_entry_t *)(queues + IOCQ_OFF);
+    _nv.bounce = queues + DATA_OFF;
+    _nv.bounce_phys = (uintptr_t)(queues + DATA_OFF);
     _nv.acq_phase = _nv.iocq_phase = 1;
     _nv.stride = 4;
     _nv.lba_shift = 9;
     _nv.nsze = 32;
+    _nv.xfer_pages = PRP_PAGES_MAX;
     _nv.ready = true;
     submitted = mode = 0;
     next_cid = 1;
@@ -115,12 +128,12 @@ int main(void) {
     assert(sizeof(nvme_cmd_t) == 64);
     assert(sizeof(nvme_cq_entry_t) == 16);
     assert(bsp_nvme_init() == 0 && flush_callback == bsp_nvme_flush);
-    for (int i = 0; i < 24; i++) {
+    for (int i = 0; i < IOQ_SIZE; i++) {
         assert(bsp_nvme_flush() == 0);
         assert(last.opcode == 0 && last.nsid == 1 && last.cid == i + 1);
         assert(!last.prp1 && !last.prp2 && !last.cdw10 && !last.cdw12);
     }
-    assert(submitted == 24 && _nv.iocq_head == 0 && _nv.iocq_phase == 0);
+    assert(submitted == IOQ_SIZE && _nv.iocq_head == 0 && _nv.iocq_phase == 0);
     reset();
     next_cid = 65535;
     assert(bsp_nvme_flush() == 0 && last.cid == 65535);
@@ -147,6 +160,21 @@ int main(void) {
     assert(bsp_nvme_write(0, data, 8) == 8);
     assert(last.opcode == 1 && last.cdw12 == 7 && last.prp1 == (uintptr_t)queues + DATA_OFF);
     assert(memcmp(queues + DATA_OFF, data, sizeof(data)) == 0);
+    reset();
+    _nv.nsze = 65536;
+    uint64_t fake_phys = 0x2000000ULL;
+    assert(bsp_nvme_read_phys(16, NULL, fake_phys, 256) == 256);
+    assert(last.opcode == 2 && last.cdw12 == 255);
+    assert(last.prp1 == fake_phys && last.prp2 == (uint64_t)(uintptr_t)(queues + PRP_OFF));
+    {
+        uint64_t* list = (uint64_t*)(queues + PRP_OFF);
+        for(int i = 0; i < 31; i++)
+            assert(list[i] == fake_phys + (uint64_t)(i + 1) * 4096ULL);
+    }
+    reset();
+    _nv.nsze = 65536;
+    assert(bsp_nvme_read_phys(16, NULL, fake_phys, 16) == 16);
+    assert(last.prp1 == fake_phys && last.prp2 == fake_phys + 4096ULL && last.cdw12 == 15);
     reset();
     nvme_cmd_t c = {0};
     c.cid = 77;

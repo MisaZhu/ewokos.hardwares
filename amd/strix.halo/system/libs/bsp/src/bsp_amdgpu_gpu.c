@@ -1,7 +1,6 @@
 #include <bsp/bsp_amdgpu_gpu.h>
 #include <bsp/bsp_amdgpu.h>
 #include <ewoksys/syscall.h>
-#include <ewoksys/klog.h>
 #include <stdint.h>
 #include <string.h>
 #include <stdio.h>
@@ -110,11 +109,11 @@ static const uint32_t _add3_code[] = {
  * of 512 bytes fit between the single-slot area and the dynamic shader
  * window. */
 #define KARG_SLOT_BYTES   512u
-#define KARG_SLOT_MAX     64u
+#define KARG_SLOT_MAX     256u
 #define DYN_SHADER_OFF    0x700000ULL
 #define DYN_SHADER_SLOT   0x40000ULL
 #define DYN_SHADER_SLOTS  8u
-#define CP_RING_SIZE      0x4000U
+#define CP_RING_SIZE      0x8000U
 #define MES_RING_SIZE     0x8000U
 #define MES_EOP_SIZE      2048U
 #define MES_DOORBELL_0    0x00Bu
@@ -179,6 +178,7 @@ static volatile int _gpu_lock;
 /* The LLM image has ~150 distinct tensors.  A 64-entry cache thrashed the
  * PTE cache on every layer, so size it for the whole model plus scratch. */
 #define GART_CACHE_MAX 512u
+#define GART_HINT_BUCKETS 1024u
 #define GART_FIRST_PAGE 0x100u
 struct gart_entry {
     uint64_t phy;
@@ -192,6 +192,14 @@ struct gart_entry {
     uint8_t used;
 };
 static struct gart_entry _gart_cache[GART_CACHE_MAX];
+static uint32_t _gart_map_hint[GART_HINT_BUCKETS];
+static uint32_t _gart_unmap_hint[GART_HINT_BUCKETS];
+static inline uint32_t gart_hint_slot(uint64_t key) {
+    key ^= key >> 33;
+    key *= 0xff51afd7ed558ccdULL;
+    key ^= key >> 33;
+    return (uint32_t)key & (GART_HINT_BUCKETS - 1u);
+}
 static uint8_t _gart_bits[((GCVM_GART_SIZE / 8u) + 7u) / 8u];
 static uint64_t _gart_lru_seq;
 
@@ -675,6 +683,22 @@ static int psp_load_toc_cmd(const void *data, uint32_t dsize) {
     return (ret == 0 && get32(cmd, 864) == 0) ? 0 : -1;
 }
 
+static uint32_t smu_cmd(uint32_t mp1b, uint32_t msg, uint32_t arg) {
+    bsp_amdgpu_wreg(mp1b + 0x029au, 0);
+    __sync_synchronize();
+    bsp_amdgpu_wreg(mp1b + 0x0292u, arg);
+    bsp_amdgpu_wreg(mp1b + 0x0282u, msg);
+    __sync_synchronize();
+    uint32_t resp = 0;
+    for(int t = 0; t < 2000; t++) {
+        resp = bsp_amdgpu_rreg(mp1b + 0x029au);
+        if(resp != 0)
+            break;
+        usleep(10);
+    }
+    return resp;
+}
+
 static int gfx_wake(const void *data, uint32_t size) {
     bsp_amdgpu_ip_t mp1, gc;
     if(bsp_amdgpu_discovery_ip(data, size, 0, 1, 0, &mp1) != 0 ||
@@ -974,6 +998,13 @@ static void cp_wptr_write(uint32_t me, uint32_t pipe, uint32_t wptr) {
     __sync_synchronize();
 }
 
+static void cp_wptr_write_fast(uint32_t wptr) {
+    gc_grbm_select(1, 0, 0, 0);
+    bsp_amdgpu_wreg(_gc0 + 0x1fdfu, wptr);
+    bsp_amdgpu_wreg(_gc0 + 0x1fe0u, 0);
+    __sync_synchronize();
+}
+
 static uint32_t emit_sh_regs(volatile uint32_t *ring, uint32_t pos,
         uint32_t reg, const uint32_t *vals, uint32_t n) {
     ring[pos++] = 0xC0000000u | (0x76u << 8) | (n << 16);
@@ -994,29 +1025,54 @@ static uint32_t emit_cache_flush(volatile uint32_t *ring, uint32_t pos) {
     ring[pos++] = 0;
     ring[pos++] = 0;
     ring[pos++] = 0x0000000Au;
-    ring[pos++] = 0x0000C3B1u;
+    ring[pos++] = 0x000003A1u;
     return pos;
+}
+static int sh_eq(const uint32_t *a, const uint32_t *b, int n) {
+    for (int i = 0; i < n; i++) if (a[i] != b[i]) return 0;
+    return 1;
 }
 static uint32_t emit_compute_state_l(volatile uint32_t *ring, uint32_t pos,
         uint64_t shader_mc, uint32_t rsrc1, uint32_t rsrc2, uint32_t rsrc3,
         uint64_t karg_mc, uint32_t lx, uint32_t ly, uint32_t lz) {
+    static uint32_t c_pgm[2], c_rsrc[2], c_rsrc3, c_nt[3], c_ud[2];
+    static int have_pgm, have_rsrc, have_rsrc3, have_const, have_nt, have_ud;
     uint64_t src = shader_mc >> 8;
     uint32_t pgm[2] = { (uint32_t)src, (uint32_t)(src >> 32) };
-    pos = emit_sh_regs(ring, pos, 0x1bacu, pgm, 2);
+    if (!have_pgm || !sh_eq(pgm, c_pgm, 2)) {
+        pos = emit_sh_regs(ring, pos, 0x1bacu, pgm, 2);
+        c_pgm[0] = pgm[0]; c_pgm[1] = pgm[1]; have_pgm = 1;
+    }
     uint32_t rsrc[2] = { rsrc1, rsrc2 };
-    pos = emit_sh_regs(ring, pos, 0x1bb2u, rsrc, 2);
-    pos = emit_sh1(ring, pos, 0x1bc8u, rsrc3);
-    pos = emit_sh1(ring, pos, 0x1bb5u, 0);
-    pos = emit_sh1(ring, pos, 0x1bb4u, 0);
-    uint32_t start[3] = { 0, 0, 0 };
-    pos = emit_sh_regs(ring, pos, 0x1ba4u, start, 3);
+    if (!have_rsrc || !sh_eq(rsrc, c_rsrc, 2)) {
+        pos = emit_sh_regs(ring, pos, 0x1bb2u, rsrc, 2);
+        c_rsrc[0] = rsrc[0]; c_rsrc[1] = rsrc[1]; have_rsrc = 1;
+    }
+    if (!have_rsrc3 || c_rsrc3 != rsrc3) {
+        pos = emit_sh1(ring, pos, 0x1bc8u, rsrc3);
+        c_rsrc3 = rsrc3; have_rsrc3 = 1;
+    }
+    if (!have_const) {
+        pos = emit_sh1(ring, pos, 0x1bb5u, 0);
+        pos = emit_sh1(ring, pos, 0x1bb4u, 0);
+        uint32_t start[3] = { 0, 0, 0 };
+        pos = emit_sh_regs(ring, pos, 0x1ba4u, start, 3);
+        uint32_t se[5] = { 0xffffffffu, 0xffffffffu, 0, 0xffffffffu,
+                           0xffffffffu };
+        pos = emit_sh_regs(ring, pos, 0x1bb6u, se, 5);
+        have_const = 1;
+    }
     uint32_t nt[3] = { lx, ly, lz };
-    pos = emit_sh_regs(ring, pos, 0x1ba7u, nt, 3);
-    uint32_t se[5] = { 0xffffffffu, 0xffffffffu, 0, 0xffffffffu,
-                       0xffffffffu };
-    pos = emit_sh_regs(ring, pos, 0x1bb6u, se, 5);
+    if (!have_nt || !sh_eq(nt, c_nt, 3)) {
+        pos = emit_sh_regs(ring, pos, 0x1ba7u, nt, 3);
+        c_nt[0] = nt[0]; c_nt[1] = nt[1]; c_nt[2] = nt[2]; have_nt = 1;
+    }
     uint32_t ud[2] = { (uint32_t)karg_mc, (uint32_t)(karg_mc >> 32) };
-    return emit_sh_regs(ring, pos, 0x1be0u, ud, 2);
+    if (!have_ud || !sh_eq(ud, c_ud, 2)) {
+        pos = emit_sh_regs(ring, pos, 0x1be0u, ud, 2);
+        c_ud[0] = ud[0]; c_ud[1] = ud[1]; have_ud = 1;
+    }
+    return pos;
 }
 static uint32_t emit_compute_state(volatile uint32_t *ring, uint32_t pos,
         uint64_t shader_mc, uint32_t rsrc1, uint32_t rsrc2, uint32_t rsrc3) {
@@ -1062,6 +1118,15 @@ static uint32_t emit_dispatch_xyz(volatile uint32_t *ring, uint32_t pos,
     ring[pos++] = 0x0000A045u;
     return pos;
 }
+static uint32_t emit_wait_fence(volatile uint32_t *ring, uint32_t pos,
+        uint32_t value) {
+    (void)value;
+    /* CS_PARTIAL_FLUSH joins the preceding compute dispatch at the CP
+     * without a host-visible fence round trip. */
+    ring[pos++] = 0xC0004600u;
+    ring[pos++] = 0x80000407u;
+    return pos;
+}
 static uint32_t emit_release_fence(volatile uint32_t *ring, uint32_t pos,
         uint32_t value) {
     ring[pos++] = 0xC0000000u | (0x49u << 8) | (6u << 16);
@@ -1077,7 +1142,31 @@ static uint32_t emit_release_fence(volatile uint32_t *ring, uint32_t pos,
 
 static bool gart_is_vram(uint64_t phy) {
     uint64_t fb_base = bsp_amdgpu_fb_aperture_base();
-    return fb_base != 0 && phy >= fb_base;
+    uint64_t vram_bytes = (uint64_t)bsp_amdgpu_vram_mb() << 20;
+    if(fb_base != 0 && phy >= fb_base &&
+            (vram_bytes == 0 || phy - fb_base < vram_bytes))
+        return true;
+    if(_fb_mc_base != 0 && phy >= _fb_mc_base &&
+            (vram_bytes == 0 || phy - _fb_mc_base < vram_bytes))
+        return true;
+    return false;
+}
+
+/* A VRAM range can arrive either as a BAR0 CPU physical address (UEFI GOP
+ * framebuffer, fbinfo->phy_base) or as a GPU MC address. Translate both to
+ * the system-physical address the GART PTE expects. The two addresses only
+ * coincide when firmware places BAR0 at the VRAM GPU MC base; on large-RAM
+ * configs BIOS relocates BAR0, so subtracting GPU base from a BAR address
+ * yields a bogus PTE target and hangs GPU work. */
+static uint64_t gart_vram_page_base(uint64_t base) {
+    uint64_t fb_base = bsp_amdgpu_fb_aperture_base();
+    uint64_t vram_bytes = (uint64_t)bsp_amdgpu_vram_mb() << 20;
+    if(fb_base != 0 && base >= fb_base &&
+            (vram_bytes == 0 || base - fb_base < vram_bytes))
+        return _vram_pa_off + (base - fb_base);
+    if(_fb_mc_base != 0 && base >= _fb_mc_base)
+        return _vram_pa_off + (base - _fb_mc_base);
+    return base;
 }
 
 static inline int gart_bit_get(uint32_t p) {
@@ -1155,10 +1244,27 @@ static uint64_t gart_map_phys_flags(uint64_t phy, uint32_t bytes, bool vram) {
     }
     if(pages == 0)
         return 0;
+    uint64_t map_key = base | (uint64_t)(vram ? 1u : 0u) |
+            ((uint64_t)frag << 1);
+    uint32_t map_bucket = gart_hint_slot(map_key);
+    uint32_t hint = _gart_map_hint[map_bucket];
+    if(hint != 0) {
+        uint32_t i = hint - 1u;
+        if(i < GART_CACHE_MAX) {
+            struct gart_entry* e = &_gart_cache[i];
+            if(e->used && e->phy == base && e->vram == (uint8_t)vram &&
+                    e->frag == (uint8_t)frag && e->pages >= pages) {
+                e->lru = ++_gart_lru_seq;
+                e->pin++;
+                return e->gva + (phy - base);
+            }
+        }
+    }
     for(uint32_t i = 0; i < GART_CACHE_MAX; i++) {
         struct gart_entry* e = &_gart_cache[i];
         if(e->used && e->phy == base && e->vram == (uint8_t)vram &&
                 e->frag == (uint8_t)frag && e->pages >= pages) {
+            _gart_map_hint[map_bucket] = i + 1u;
             e->lru = ++_gart_lru_seq;
             e->pin++;
             return e->gva + (phy - base);
@@ -1191,14 +1297,15 @@ static uint64_t gart_map_phys_flags(uint64_t phy, uint32_t bytes, bool vram) {
     ent->vram = (uint8_t)vram;
     ent->frag = (uint8_t)frag;
     ent->used = 1;
+    uint32_t ent_idx = (uint32_t)(ent - _gart_cache);
+    _gart_map_hint[map_bucket] = ent_idx + 1u;
+    _gart_unmap_hint[gart_hint_slot(gva)] = ent_idx + 1u;
     volatile uint64_t *gart = (volatile uint64_t *)
             (_vram + GCVM_GART_OFF);
     uint64_t flags = vram ? GCVM_PTE_VRAM_FLAGS : GCVM_PTE_SYS_FLAGS;
     if(frag != 0)
         flags |= GCVM_PTE_FRAG(frag);
-    uint64_t page_base = base;
-    if(vram && _fb_mc_base != 0 && base >= _fb_mc_base)
-        page_base = base - _fb_mc_base + _vram_pa_off;
+    uint64_t page_base = vram ? gart_vram_page_base(base) : base;
     for(uint32_t i = 0; i < pages; i++)
         gart[slot + i] = (page_base + (uint64_t)i * 4096ULL) | flags;
     __sync_synchronize();
@@ -1213,11 +1320,26 @@ static uint64_t gart_map_phys_flags(uint64_t phy, uint32_t bytes, bool vram) {
 static void gart_unmap_phys(uint64_t gva) {
     if(gva == 0)
         return;
+    uint32_t bucket = gart_hint_slot(gva);
+    uint32_t hint = _gart_unmap_hint[bucket];
+    if(hint != 0) {
+        uint32_t i = hint - 1u;
+        if(i < GART_CACHE_MAX) {
+            struct gart_entry* e = &_gart_cache[i];
+            if(e->used && gva >= e->gva &&
+                    gva < e->gva + (uint64_t)e->pages * 4096ULL) {
+                if(e->pin > 0)
+                    e->pin--;
+                return;
+            }
+        }
+    }
     for(uint32_t i = 0; i < GART_CACHE_MAX; i++) {
         struct gart_entry* e = &_gart_cache[i];
         if(!e->used)
             continue;
         if(gva >= e->gva && gva < e->gva + (uint64_t)e->pages * 4096ULL) {
+            _gart_unmap_hint[bucket] = i + 1u;
             if(e->pin > 0)
                 e->pin--;
             return;
@@ -1844,12 +1966,42 @@ static int32_t gpu_init_body(void) {
         printf("amdgpu-runtime: queue setup failed\n");
         return -1;
     }
+    {
+        bsp_amdgpu_ip_t mp1;
+        if(bsp_amdgpu_discovery_ip(_disc, (uint32_t)dsize, 0, 1, 0, &mp1) == 0
+                && mp1.base_count > 0) {
+            uint32_t mp1b = bsp_amdgpu_ip_reg_base(&mp1, 0);
+            uint32_t q = smu_cmd(mp1b, 0x17u, 0u);
+            printf("amdgpu-runtime: gfxclk query=%u r292=%x r296=%x r29a=%x r29e=%x\n",
+                   (unsigned)q,
+                   (unsigned)bsp_amdgpu_rreg(mp1b + 0x0292u),
+                   (unsigned)bsp_amdgpu_rreg(mp1b + 0x0296u),
+                   (unsigned)bsp_amdgpu_rreg(mp1b + 0x029au),
+                   (unsigned)bsp_amdgpu_rreg(mp1b + 0x029eu));
+            const char *cf = getenv("KUDA_GFXCLK_MIN");
+            if(cf && cf[0]) {
+                uint32_t mhz = (uint32_t)atoi(cf);
+                if(mhz > 0) {
+                    uint32_t r = smu_cmd(mp1b, 0x1Cu, mhz);
+                    printf("amdgpu-runtime: set gfxclk min=%u resp=%u r292=%x r296=%x\n",
+                           (unsigned)mhz, (unsigned)r,
+                           (unsigned)bsp_amdgpu_rreg(mp1b + 0x0292u),
+                           (unsigned)bsp_amdgpu_rreg(mp1b + 0x0296u));
+                }
+            }
+        }
+    }
     return 0;
 }
 
 static void gpu_submit_lock(void) {
     while(__sync_lock_test_and_set(&_gpu_lock, 1)) {
-        usleep(1000);
+        for(int i = 0; i < 256; i++) {
+#if defined(__x86_64__)
+            __asm__ __volatile__("pause");
+#endif
+        }
+        syscall0(SYS_YIELD);
     }
 }
 static void gpu_submit_unlock(void) {
@@ -1941,12 +2093,15 @@ static int32_t fill_phys_impl(uint64_t phys, uint32_t bytes,
     uint32_t fv = ++_fence_seq;
     if(fv == 0)
         fv = ++_fence_seq;
+    pos = emit_wait_fence(ring, pos, fv);
     pos = emit_cache_flush(ring, pos);
     pos = emit_release_fence(ring, pos, fv);
     __sync_synchronize();
     _ring_wptr = abs_start + (pos - off);
-    cp_wptr_write(1, 0, _ring_wptr);
-    if(wait_fence(fence, fv, 5000) == 0) {
+    cp_wptr_write_fast(_ring_wptr);
+    int32_t wrc = wait_fence(fence, fv, 5000);
+    gc_grbm_select(0, 0, 0, 0);
+    if(wrc == 0) {
         gart_unmap_phys(gva);
         return 0;
     }
@@ -1967,8 +2122,8 @@ int32_t bsp_amdgpu_gpu_fill_phys(uint64_t phys, uint32_t bytes,
 /* Upper bound of CP words one dispatch needs (state + dispatch + flushes +
  * end-of-pipeline event), and of the release-fence tail that closes a
  * submission. */
-#define LAUNCH_WORDS_MAX  72u
-#define SUBMIT_TAIL_WORDS 24u
+#define LAUNCH_WORDS_MAX  80u
+#define SUBMIT_TAIL_WORDS 32u
 
 static int32_t add3_phys_impl(uint64_t a_phys, uint64_t b_phys,
         uint64_t c_phys, uint32_t bytes) {
@@ -2022,12 +2177,15 @@ static int32_t add3_phys_impl(uint64_t a_phys, uint64_t b_phys,
     uint32_t fv = ++_fence_seq;
     if(fv == 0)
         fv = ++_fence_seq;
+    pos = emit_wait_fence(ring, pos, fv);
     pos = emit_cache_flush(ring, pos);
     pos = emit_release_fence(ring, pos, fv);
     __sync_synchronize();
     _ring_wptr = abs_start + (pos - off);
-    cp_wptr_write(1, 0, _ring_wptr);
-    if(wait_fence(fence, fv, 5000) == 0) {
+    cp_wptr_write_fast(_ring_wptr);
+    int32_t wrc = wait_fence(fence, fv, 5000);
+    gc_grbm_select(0, 0, 0, 0);
+    if(wrc == 0) {
         gart_unmap_phys(ga);
         gart_unmap_phys(gb);
         gart_unmap_phys(gc);
@@ -2048,6 +2206,8 @@ int32_t bsp_amdgpu_gpu_add3_phys(uint64_t a_phys, uint64_t b_phys,
     gpu_submit_unlock();
     return r;
 }
+
+static uint64_t resolve_shader_mc(const uint32_t* code, uint32_t code_words);
 
 static int32_t copy_rect_phys_impl(uint64_t src_phys, uint32_t src_pitch,
         uint64_t dst_phys, uint32_t dst_pitch,
@@ -2107,20 +2267,41 @@ static int32_t copy_rect_phys_impl(uint64_t src_phys, uint32_t src_pitch,
         abs_start += pad;
         off = 0;
     }
+    int use_vec = ((sx & 3u) == 0 && (dx & 3u) == 0 && (w & 3u) == 0 &&
+            (src_pitch & 15u) == 0 && (dst_pitch & 15u) == 0 && w >= 4u);
+    uint64_t shader_mc = _copy_shader_mc;
+    uint32_t rsrc1 = COPY_RECT_RSRC1, rsrc2 = COPY_RECT_RSRC2,
+             rsrc3 = COPY_RECT_RSRC3;
+    if(use_vec) {
+        uint64_t vm = resolve_shader_mc(_copy_rect_vec_code,
+                (uint32_t)(sizeof(_copy_rect_vec_code) / sizeof(uint32_t)));
+        if(vm != 0) {
+            shader_mc = vm;
+            rsrc1 = COPY_RECT_VEC_RSRC1;
+            rsrc2 = COPY_RECT_VEC_RSRC2;
+            rsrc3 = COPY_RECT_VEC_RSRC3;
+        }
+        else
+            use_vec = 0;
+    }
     uint32_t pos = off;
     pos = emit_cache_flush(ring, pos);
-    pos = emit_copy_rect_state(ring, pos);
-    uint32_t gx = (w + 63u) / 64u;
+    pos = emit_compute_state_l(ring, pos, shader_mc, rsrc1, rsrc2, rsrc3,
+            _karg_mc, 64, 1, 1);
+    uint32_t gx = use_vec ? (w + 255u) / 256u : (w + 63u) / 64u;
     pos = emit_dispatch_xy(ring, pos, gx, h);
     uint32_t fv = ++_fence_seq;
     if(fv == 0)
         fv = ++_fence_seq;
+    pos = emit_wait_fence(ring, pos, fv);
     pos = emit_cache_flush(ring, pos);
     pos = emit_release_fence(ring, pos, fv);
     __sync_synchronize();
     _ring_wptr = abs_start + (pos - off);
-    cp_wptr_write(1, 0, _ring_wptr);
-    if(wait_fence(fence, fv, 5000) == 0) {
+    cp_wptr_write_fast(_ring_wptr);
+    int32_t wrc = wait_fence(fence, fv, 5000);
+    gc_grbm_select(0, 0, 0, 0);
+    if(wrc == 0) {
         gart_unmap_phys(sgva);
         gart_unmap_phys(dgva);
         return 0;
@@ -2191,16 +2372,16 @@ static uint64_t resolve_shader_mc(const uint32_t* code, uint32_t code_words) {
 /* Copy a kernarg payload into one of the karg slots. */
 static void write_karg_slot(uint32_t slot, const void* karg,
         uint32_t karg_bytes) {
-    volatile uint32_t *kb = (volatile uint32_t *)
+    volatile uint64_t *kb = (volatile uint64_t *)
             (_vram + COMP_KARG_OFF + (uint64_t)slot * KARG_SLOT_BYTES);
-    uint32_t kwords = (karg_bytes + 3u) / 4u;
+    uint32_t kq = (karg_bytes + 7u) / 8u;
     const uint8_t *ks = (const uint8_t *)karg;
-    for(uint32_t i = 0; i < kwords; i++) {
-        uint32_t v = 0;
-        uint32_t n = karg_bytes - i * 4u;
-        if(n > 4u) n = 4u;
+    for(uint32_t i = 0; i < kq; i++) {
+        uint64_t v = 0;
+        uint32_t n = karg_bytes - i * 8u;
+        if(n > 8u) n = 8u;
         for(uint32_t j = 0; j < n; j++)
-            v |= (uint32_t)ks[i * 4u + j] << (8u * j);
+            v |= (uint64_t)ks[i * 8u + j] << (8u * j);
         kb[i] = v;
     }
 }
@@ -2251,13 +2432,17 @@ static int32_t launch_impl(const uint32_t* code, uint32_t code_words,
     uint32_t fv = ++_fence_seq;
     if(fv == 0)
         fv = ++_fence_seq;
+    pos = emit_wait_fence(ring, pos, fv);
     pos = emit_cache_flush(ring, pos);
     pos = emit_release_fence(ring, pos, fv);
     __sync_synchronize();
     _ring_wptr = abs_start + (pos - off);
-    cp_wptr_write(1, 0, _ring_wptr);
-    return wait_fence_ge(fence, fv, 5000);
+    cp_wptr_write_fast(_ring_wptr);
+    int32_t wrc = wait_fence_ge(fence, fv, 5000);
+    gc_grbm_select(0, 0, 0, 0);
+    return wrc;
 }
+
 
 
 
@@ -2291,6 +2476,7 @@ int32_t bsp_amdgpu_gpu_launch(const uint32_t* code, uint32_t code_words,
  * may still be reading its arguments from the slot it was launched with. */
 static uint32_t _staged_fence, _submitted_fence, _staged_slot;
 static uint32_t _staged_wptr_before;
+static uint32_t _staged_count;
 
 static int32_t launch_staged_impl(const bsp_amdgpu_gpu_launch_t* d,
         uint32_t flags) {
@@ -2306,7 +2492,7 @@ static int32_t launch_staged_impl(const bsp_amdgpu_gpu_launch_t* d,
     if(d->karg_bytes > KARG_SLOT_BYTES ||
             (d->karg_bytes != 0 && d->karg == NULL))
         return -1;
-    if(_staged_fence != 0)
+    if(_staged_count >= 48u)
         return -1;
     uint64_t shader_mc = resolve_shader_mc(d->code, d->code_words);
     if(shader_mc == 0)
@@ -2316,7 +2502,8 @@ static int32_t launch_staged_impl(const bsp_amdgpu_gpu_launch_t* d,
     write_karg_slot(slot, d->karg, d->karg_bytes);
     volatile uint32_t *ring = _comp_ring;
     const uint32_t ring_words = CP_RING_SIZE / 4u;
-    _staged_wptr_before = _ring_wptr;
+    if(_staged_count == 0)
+        _staged_wptr_before = _ring_wptr;
     uint32_t abs_start = _ring_wptr;
     uint32_t off = abs_start & (ring_words - 1u);
     if(off + LAUNCH_WORDS_MAX + SUBMIT_TAIL_WORDS > ring_words) {
@@ -2340,18 +2527,19 @@ static int32_t launch_staged_impl(const bsp_amdgpu_gpu_launch_t* d,
             d->local_x, d->local_y, d->local_z);
     pos = emit_dispatch_xyz(ring, pos,
             d->groups_x, d->groups_y, d->groups_z);
-    /* The writeback is only needed before the CPU reads device memory again;
-     * the invalidate in front of every dispatch is not optional: without it
-     * the CP can fetch a stale kernarg and the dispatch never retires. */
-    if(flags & BSP_LAUNCH_WRITEBACK)
+    pos = emit_wait_fence(ring, pos, 0);
+    uint32_t fv = 0;
+    if(flags & BSP_LAUNCH_WRITEBACK) {
         pos = emit_cache_flush(ring, pos);
-    uint32_t fv = ++_fence_seq;
-    if(fv == 0)
         fv = ++_fence_seq;
-    pos = emit_release_fence(ring, pos, fv);
+        if(fv == 0)
+            fv = ++_fence_seq;
+        pos = emit_release_fence(ring, pos, fv);
+        _staged_fence = fv;
+    }
     __sync_synchronize();
     _ring_wptr = abs_start + (pos - off);
-    _staged_fence = fv;
+    _staged_count++;
     return 0;
 }
 
@@ -2359,30 +2547,57 @@ static int32_t launch_staged_impl(const bsp_amdgpu_gpu_launch_t* d,
  * doorbell keeps the compute pipe selected and skips the readback that only
  * guards the deselect; that readback is a PCIe round trip per submission.
  * wait_staged_impl() puts the default selection back. */
-static void cp_wptr_write_staged(uint32_t wptr) {
-    gc_grbm_select(1, 0, 0, 0);
-    bsp_amdgpu_wreg(_gc0 + 0x1fdfu, wptr);
-    bsp_amdgpu_wreg(_gc0 + 0x1fe0u, 0);
+int32_t bsp_amdgpu_gpu_fence_staged(void) {
+    if(bsp_amdgpu_gpu_init() != 0)
+        return -1;
+    gpu_submit_lock();
+    volatile uint32_t *ring = _comp_ring;
+    const uint32_t ring_words = CP_RING_SIZE / 4u;
+    if(_staged_count == 0)
+        _staged_wptr_before = _ring_wptr;
+    uint32_t abs_start = _ring_wptr;
+    uint32_t off = abs_start & (ring_words - 1u);
+    if(off + 32u > ring_words) {
+        uint32_t pad = ring_words - off;
+        if(pad == 1u) {
+            ring[off] = 0xFFFF1000u;
+        } else {
+            ring[off] = 0xC0000000u | (0x10u << 8) | ((pad - 2u) << 16);
+            for(uint32_t i = 1; i < pad; i++)
+                ring[off + i] = 0;
+        }
+        abs_start += pad;
+        off = 0;
+    }
+    uint32_t pos = off;
+    pos = emit_cache_flush(ring, pos);
+    uint32_t fv = ++_fence_seq;
+    if(fv == 0)
+        fv = ++_fence_seq;
+    pos = emit_release_fence(ring, pos, fv);
+    pos = emit_wait_fence(ring, pos, fv);
     __sync_synchronize();
+    _ring_wptr = abs_start + (pos - off);
+    _staged_fence = fv;
+    _staged_count++;
+    gpu_submit_unlock();
+    return 0;
+}
+
+static void cp_wptr_write_staged(uint32_t wptr) {
+    cp_wptr_write_fast(wptr);
 }
 
 static int32_t submit_staged_impl(void) {
-    if(_staged_fence == 0)
-        return -1;
-    volatile uint32_t *fence =
-            (volatile uint32_t *)(_wb_va + MES_WB_FENCE);
-    if(_submitted_fence != 0 &&
-            wait_fence_ge(fence, _submitted_fence, 5000) != 0) {
-        /* the previous dispatch never retired: drop the staged packets so a
-         * later submission cannot pick them up, and forget both fences */
-        _ring_wptr = _staged_wptr_before;
-        _staged_fence = 0;
-        _submitted_fence = 0;
-        return -3;
-    }
+    /* Ring the doorbell immediately so the CPU can stage the next dispatch
+     * while the GPU runs; only the batch's final dispatch carries the
+     * host-visible release fence waited by wait_staged_impl(). */
     cp_wptr_write_staged(_ring_wptr);
-    _submitted_fence = _staged_fence;
-    _staged_fence = 0;
+    if(_staged_fence != 0) {
+        _submitted_fence = _staged_fence;
+        _staged_fence = 0;
+    }
+    _staged_count = 0;
     return 0;
 }
 

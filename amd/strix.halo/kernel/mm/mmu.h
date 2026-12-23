@@ -8,14 +8,13 @@
 #ifndef X86_MMU_OVERLAY_H
 #define X86_MMU_OVERLAY_H
 
-/* x86 内核半区布局紧凑: usable RAM 上限 MAX_USABLE_MEM_SIZE(512MB), 直映射
- * 顶端可达 0xA0000000 = MMIO_BASE, 共享的 "直映射之上" 窗口公式没有空隙。
- * 固定窗口: MMIO [0xA0000000,0xA2000000), sys_dma 0xA8000000 起,
- * GOP 0xB8000000 / VGA 0xBE000000 / AHCI 0xC0000000 / ramdisk 0xC4000000
- * (PDPT[3] 空闲区, 见 x86_bootinfo.h; 镜像 >128MB 不再压 VGA/fb)。
- * 故把 kmalloc 窗口钉进 MMIO 与 sys_dma 之间的空洞 [0xA2000000,0xA8000000)
- * (96MB, 纯 VA 上限, 按需页填充)。KMALLOC_VA_LIMIT 须在 include_next 之前
- * 定义, 共享 mmu.h 的 #ifndef 才会采纳。 */
+/* x86 内核半区布局: usable RAM 上限 MAX_USABLE_MEM_SIZE(64GB), 直映射顶端
+ * 可达 P2V(64GB) = MMIO_BASE - phy_offset; MMIO [MMIO_BASE, MMIO_END),
+ * sys_dma 紧随 MMIO_END。固定窗口 (fb/VGA/AHCI/ramdisk/NVMe/IOAPIC) 已搬到
+ * PML4[1] 的 512GB+ 区域, 与直映射/MMIO 完全分离。
+ * kmalloc 主窗口钉在 PML4[1] 低区 [0x8000000000, +96MB) (纯 VA 上限, 按需
+ * 页填充)。KMALLOC_VA_LIMIT 须在 include_next 之前定义, 共享 mmu.h 的
+ * #ifndef 才会采纳。 */
 #define KMALLOC_VA_LIMIT              0x8006000000ULL
 
 #include_next <mm/mmu.h>
@@ -25,9 +24,13 @@
 
 /* 页对齐: E820/GOP 上报的内存总量非规整值时 (如 255MB), 未对齐尾数会让
  * KMALLOC_BASE 落在页中间, kmalloc 初始化即 Panic (GPD 实测)。
- * 共享公式对所有平台本也应如此, 暂以 overlay 收敛为 x86 专属 */
+ * 共享公式对所有平台本也应如此, 暂以 overlay 收敛为 x86 专属。
+ * 池给直映射 4KB 页表: 每 4KB 物理页一个 8 字节 PTE = 2 * total/KB 字节;
+ * 中间级页表 (每 GB 一个 PD + PDPT) 也从同一池取, 另加 1MB 余量 (64GB
+ * 直映射约需 128MB 叶表 + 256KB PD, 余量充足)。 */
 #undef ALLOCABLE_PAGE_DIR_SIZE
-#define ALLOCABLE_PAGE_DIR_SIZE       (ALIGN_UP(2 * (_sys_info.total_phy_mem_size / KB), PAGE_SIZE))
+#define ALLOCABLE_PAGE_DIR_SIZE       \
+	(ALIGN_UP(2 * (_sys_info.total_phy_mem_size / KB) + (1*MB), PAGE_SIZE))
 
 /* Early page-table pool. set_kernel_vm() builds every kernel mapping from it
  * before the allocator is up, and it does NOT check map_pages()'s return: a
@@ -45,7 +48,9 @@
  * Growing the image - e.g. sys_info_t going to a fixed 4096 bytes - pushes
  * _kernel_end up, and at 4MB the pool end crossed 0x80600000 and the kernel
  * reset in a loop. 2MB (512 pages) still leaves ~7x the need and ~1.5MB of
- * headroom for the image to grow. */
+ * headroom for the image to grow: at 64GB, set_kernel_vm() needs ~65 PTs for
+ * the 129MB allocable page-dir pool, ~34 for the 68MB kmalloc bootstrap, ~16
+ * for MMIO and a handful for the kernel image/fixed windows (well under 200). */
 #undef KERNEL_PAGE_DIR_SIZE
 #define KERNEL_PAGE_DIR_SIZE          (2*MB)
 

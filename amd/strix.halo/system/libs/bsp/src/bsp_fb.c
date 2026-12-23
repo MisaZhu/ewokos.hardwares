@@ -280,6 +280,17 @@ int32_t bsp_fb_dcn_handoff(uint64_t fb_phys, uint32_t width, uint32_t height,
         return -1;
     if (bsp_amdgpu_init() != 0)
         return -2;
+    /* GOP hands out the BAR0 CPU physical address; DCN surface registers take
+     * the GPU MC address, which only coincides with BAR0 when firmware placed
+     * BAR0 exactly at the VRAM GPU base. Large-memory BIOS relocates BAR0, so
+     * translate back through the aperture base before programming the plane. */
+    {
+        uint64_t bar0 = bsp_amdgpu_fb_aperture_base();
+        uint64_t vram_bytes = (uint64_t)bsp_amdgpu_vram_mb() << 20;
+        if (bar0 != 0 && fb_phys >= bar0 &&
+                (vram_bytes == 0 || fb_phys - bar0 < vram_bytes))
+            fb_phys = BSP_AMDGPU_VRAM_MC_BASE + (fb_phys - bar0);
+    }
     disc = malloc(BSP_AMDGPU_DISCOVERY_MAX_SIZE);
     if (disc == NULL)
         return -2;

@@ -11,6 +11,9 @@
 #include <ewoksys/vdevice.h>
 #include <ewoksys/vfsc.h>
 #include <ewoksys/vfs.h>
+#include <ewoksys/interrupt.h>
+#include <ewoksys/syscall.h>
+#include <x86_msix.h>
 
 static bool _rx_ready = false;
 static bool _wr_ready = true;
@@ -26,9 +29,36 @@ static uint32_t _idle_sleep_us = 400;
 #define NET_IDLE_SLEEP_STEP_US 1000U
 /* No RX interrupt: the first frame after a quiet period is only seen by the
  * next poll, so this cap IS the worst-case inbound latency for sparse traffic
- * (ping, ARP, SSH keystrokes). 50ms here taxed every such frame 0..50ms; 2ms
- * bounds that at ~0.5% idle CPU (an empty poll is a few MMIO reads). */
-#define NET_IDLE_SLEEP_MAX_US 2000U
+ * (ping, ARP, SSH keystrokes). usleep() is tick-quantized (1024Hz = 976us):
+ * 2000us parked for 3 ticks (~2.9ms), while 900us stays inside one tick and
+ * cuts sparse-RX latency to <=1 tick at the cost of ~1 poll/ms idle. */
+#define NET_IDLE_SLEEP_MAX_US 900U
+/* After a transmit burst, spin-poll briefly (150us precise TSC sleeps, below
+ * the 200us precise-spin threshold) so a reply/ACK is picked up before the
+ * 1-tick idle cadence. Only runs for a few polls following TX, not idle. */
+#define NET_TX_REPLY_SLEEP_US 150U
+#define NET_TX_REPLY_POLLS 8U
+static uint32_t _tx_reply_polls;
+
+static vdevice_t* _net_dev;
+static x86_msix_request_t _irq_req;
+static interrupt_handler_t _irq_handler;
+static volatile int _irq_ok;
+static volatile int _irq_hw_on;
+static volatile int _main_busy;
+
+static void net_irq_handler(uint32_t interrupt, ewokos_addr_t data) {
+    (void)interrupt;
+    (void)data;
+    uint32_t st = bsp_eth_irq_ack();
+    if (st == 0 || _main_busy)
+        return;
+    _main_busy = 1;
+    bsp_eth_poll();
+    if (_net_dev != NULL && bsp_eth_pending_rx() > 0)
+        vfs_wakeup(_net_dev->mnt_info.node, VFS_EVT_RD);
+    _main_busy = 0;
+}
 
 static int net_read_batch(void *buf, int size)
 {
@@ -72,6 +102,8 @@ static int net_read(vdevice_t* dev, int fd, int from_pid, fsinfo_t *info,
             : bsp_eth_read(buf, (uint32_t)size);
     if (ret >= 0 && bsp_eth_pending_rx() == 0)
         _rx_ready = false;
+    if (ret > 0)
+        _tx_reply_polls = 0;
     if (ret == 0 && size > 0)
     {
         return VFS_ERR_RETRY;
@@ -113,6 +145,8 @@ static int net_write(vdevice_t* dev, int fd, int from_pid, fsinfo_t *info,
     }
     if (off > 0 && bsp_eth_can_write() <= 0)
         _wr_ready = false;
+    if (off > 0)
+        _tx_reply_polls = NET_TX_REPLY_POLLS;
     return (off > 0) ? off : VFS_ERR_RETRY;
 }
 
@@ -181,6 +215,12 @@ static int net_loop_step(vdevice_t* dev, void *p)
     int can_write = 0;
     uint32_t wake_events = 0;
 
+    _main_busy = 1;
+    _net_dev = dev;
+    if (_irq_ok && !_irq_hw_on) {
+        _irq_hw_on = 1;
+        bsp_eth_irq_enable(1);
+    }
     /*
      * Single-task IPC upcalls can suspend this main context and resume it
      * later. Keep the ring/queue poll and ready-edge bookkeeping inside
@@ -218,6 +258,11 @@ static int net_loop_step(vdevice_t* dev, void *p)
     {
         _idle_sleep_us = NET_BUSY_SLEEP_US;
     }
+    else if (_tx_reply_polls > 0)
+    {
+        _tx_reply_polls--;
+        _idle_sleep_us = NET_TX_REPLY_SLEEP_US;
+    }
     else if (_idle_sleep_us < NET_IDLE_SLEEP_MAX_US)
     {
         _idle_sleep_us += NET_IDLE_SLEEP_STEP_US;
@@ -227,8 +272,41 @@ static int net_loop_step(vdevice_t* dev, void *p)
     ipc_enable();
     if (wake_events != 0)
         vfs_wakeup(dev->mnt_info.node, (int)wake_events);
+    _main_busy = 0;
     usleep(_idle_sleep_us);
     return 0;
+}
+
+static int net_read_guard(vdevice_t* dev, int fd, int from_pid, fsinfo_t* info,
+                    void* buf, int size, off_t offset, void* p) {
+    _main_busy = 1;
+    int r = net_read(dev, fd, from_pid, info, buf, size, offset, p);
+    _main_busy = 0;
+    return r;
+}
+
+static int net_write_guard(vdevice_t* dev, int fd, int from_pid, fsinfo_t* info,
+                     const void* buf, int size, off_t offset, void* p) {
+    _main_busy = 1;
+    int r = net_write(dev, fd, from_pid, info, buf, size, offset, p);
+    _main_busy = 0;
+    return r;
+}
+
+static int net_dcntl_guard(vdevice_t* dev, int from_pid, int cmd,
+                     proto_t* in, proto_t* out, void* p) {
+    _main_busy = 1;
+    int r = net_dcntl(dev, from_pid, cmd, in, out, p);
+    _main_busy = 0;
+    return r;
+}
+
+static uint32_t net_poll_guard(vdevice_t* dev, int fd, int from_pid,
+        fsinfo_t* info, void* p) {
+    _main_busy = 1;
+    uint32_t r = net_check_poll_events(dev, fd, from_pid, info, p);
+    _main_busy = 0;
+    return r;
 }
 
 int main(int argc, char **argv)
@@ -240,14 +318,40 @@ int main(int argc, char **argv)
         return -1;
     }
 
+    uint16_t devid = bsp_eth_irq_devid();
+    if (devid != 0) {
+        memset(&_irq_req, 0, sizeof(_irq_req));
+        _irq_req.devid = devid;
+        _irq_req.entry = 0;
+        if (syscall3(SYS_PLATFORM_CTL, X86_PLATFORM_MSIX_ALLOC,
+                (ewokos_addr_t)&_irq_req, sizeof(_irq_req)) == 0) {
+            _irq_handler.handler = net_irq_handler;
+            _irq_handler.data = 0;
+            if (sys_interrupt_setup(_irq_req.vector, &_irq_handler) == 0) {
+                if (syscall3(SYS_PLATFORM_CTL, X86_PLATFORM_MSIX_ARM,
+                        (ewokos_addr_t)&_irq_req, sizeof(_irq_req)) == 0) {
+                    _irq_ok = 1;
+                } else {
+                    sys_interrupt_setup(_irq_req.vector, NULL);
+                    (void)syscall3(SYS_PLATFORM_CTL, X86_PLATFORM_MSIX_RELEASE,
+                            (ewokos_addr_t)&_irq_req, sizeof(_irq_req));
+                }
+            } else {
+                (void)syscall3(SYS_PLATFORM_CTL, X86_PLATFORM_MSIX_RELEASE,
+                        (ewokos_addr_t)&_irq_req, sizeof(_irq_req));
+            }
+        }
+    }
+
     vdevice_t dev;
     memset(&dev, 0, sizeof(vdevice_t));
     strcpy(dev.desc, "ethernet");
-    dev.read = net_read;
-    dev.write = net_write;
-    dev.dev_cntl = net_dcntl;
-    dev.check_poll_events = net_check_poll_events;
+    dev.read = net_read_guard;
+    dev.write = net_write_guard;
+    dev.dev_cntl = net_dcntl_guard;
+    dev.check_poll_events = net_poll_guard;
     dev.loop_step = net_loop_step;
+    _net_dev = &dev;
 
     device_run(&dev, mnt_point, FS_TYPE_CHAR, 0666, false);
     return 0;
