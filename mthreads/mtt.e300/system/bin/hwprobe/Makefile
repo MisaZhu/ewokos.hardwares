@@ -12,7 +12,7 @@ HWPROBE = $(TARGET_DIR)/bin/hwprobe
 
 $(HWPROBE): $(HWPROBE_OBJS) $(BUILD_DIR)/lib/libewoksys.a
 	@mkdir -p $(dir $@)
-	$(LD) -Ttext=100 $(HWPROBE_OBJS) -o $@ $(LDFLAGS) $(BSP_LFLAGS) $(EWOK_LIBC)
+	$(LD) -Ttext=100 $(HWPROBE_OBJS) -o $@ $(LDFLAGS) $(BSP_LFLAGS) -lz $(EWOK_LIBC)
 
 clean:
 	rm -f $(HWPROBE_OBJS) $(HWPROBE)

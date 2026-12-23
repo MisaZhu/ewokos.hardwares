@@ -1,0 +1,8 @@
+# M1000 pgl_m1 GPU bundle layout (VAs captured from stock Linux MUSA)
+fb 107445000 7e9000
+depth 107c46000 7e9000
+pos 108447000 500000
+attr1 108a48000 200000
+tex 108c49000 1000000
+state 10842f000 1000
+submission 4100606000 1550

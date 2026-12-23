@@ -8,17 +8,28 @@ TARGET_DIR = $(BUILD_DIR)
 LDFLAGS = -L $(TARGET_DIR)/lib
 
 CFLAGS += -I $(SYS_DIR)/basic/libc/libewoksys/ewoksys/include \
+	-I $(SYS_DIR)/platform/$(ARCH)/include/$(ARCH) \
+	-I $(SYS_DIR)/gui/libs/g2dclient/include \
+	-I $(SYS_DIR)/basic/libs/openlibm/include \
+	-I $(SYS_DIR)/basic/libs/openlibm/src \
 	-I $(SYS_DIR)/basic/libs/sd/include \
 	-I $(MAKEINC_DIR)/../include \
 	-I include -I $(TARGET_DIR)/include \
 	-I $(SYS_DIR)/gui/libs/usb/include \
 	-I $(SYS_DIR)/gui/libs/hid/include \
-	-I $(SYS_DIR)/basic/libs/gpio/include -std=gnu11
+	-I $(SYS_DIR)/basic/libs/gpio/include \
+	-I $(SYS_DIR)/basic/libs/zlib -std=gnu11
 
 LIB_BSP_OBJS = $(ARCH)/src/bsp_init.o \
 	$(ARCH)/src/bsp_bootfs.o \
 	$(ARCH)/src/bsp_sd.o \
 	$(ARCH)/src/bsp_nvme.o \
+	$(ARCH)/src/bsp_gpu.o \
+	$(ARCH)/src/bsp_disp.o \
+	$(ARCH)/src/bsp_g2d.o \
+	$(SYS_DIR)/platform/$(ARCH)/src/g2d_arch.o \
+	$(ARCH)/src/bsp_g3d.o \
+	$(ARCH)/src/bsp_cl.o \
 	$(ARCH)/src/bsp_gpio.o \
 	$(ARCH)/src/bsp_i2c.o \
 	$(ARCH)/src/bsp_pca9555.o \
