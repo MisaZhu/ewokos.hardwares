@@ -406,9 +406,12 @@ static int fdt_parse_hex(const char* s, uint64_t* out) {
     return 1;
 }
 
-/* MPIDR affinity of every /cpus/cpu@* node, in firmware order.  Linux puts
- * the affinity in the node name (cpu@10000 == MPIDR 0x10000), which avoids
- * depending on the cpus node's #address-cells. */
+/* MPIDR affinity of every /cpus/cpu@* node, in firmware order.  The
+ * CPU binding puts the MPIDR in the node's reg property; the unit-address
+ * (cpu@10000) follows it on most DTBs, so the name is only a fallback.
+ * Reading reg explicitly keeps this working when firmware numbers the
+ * nodes sequentially (cpu@0..cpu@7) while still handing over the real
+ * affinity in reg. */
 static uint32_t fdt_cores(uint64_t dtb, uint64_t* out, uint32_t cap) {
     uint32_t n = 0;
     if (!dtb || !cap)
@@ -425,9 +428,13 @@ static uint32_t fdt_cores(uint64_t dtb, uint64_t* out, uint32_t cap) {
     if (off_struct + 4 > totalsize || off_str > totalsize ||
             size_str > totalsize || off_str + size_str > totalsize)
         return 0;
+    const uint8_t* strblk = f + off_str;
     const uint8_t* st = f + off_struct;
     uint32_t p = 0;
     int depth = 0, in_cpus = 0;
+    uint32_t addr_cells = 1;
+    uint64_t name_mpidr = 0;
+    int have_name = 0, have_reg = 0;
     char namebuf[48];
     while (p + 4 <= totalsize - off_struct) {
         uint32_t tok = fdt_be32(st + p);
@@ -444,21 +451,58 @@ static uint32_t fdt_cores(uint64_t dtb, uint64_t* out, uint32_t cap) {
             p = (q + 1 + 3) & ~3u;
             depth++;
             /* root is depth 1, so /cpus is depth 2 and its cpu nodes depth 3 */
-            if (depth == 2)
+            if (depth == 2) {
                 in_cpus = fdt_str_eq(namebuf, "cpus");
-            else if (in_cpus && depth == 3 &&
-                    fdt_str_prefix(namebuf, "cpu@")) {
-                uint64_t mpidr = 0;
-                if (fdt_parse_hex(namebuf + 4, &mpidr) && n < cap)
-                    out[n++] = mpidr & 0xFFFFFFULL;
+                addr_cells = 1;
+            } else if (in_cpus && depth == 3) {
+                have_name = 0;
+                have_reg = 0;
+                name_mpidr = 0;
+                if (fdt_str_eq(namebuf, "cpu") ||
+                        fdt_str_prefix(namebuf, "cpu@")) {
+                    if (fdt_str_prefix(namebuf, "cpu@")) {
+                        uint64_t m = 0;
+                        if (fdt_parse_hex(namebuf + 4, &m)) {
+                            name_mpidr = m & 0xFFFFFFULL;
+                            have_name = 1;
+                        }
+                    }
+                }
             }
         } else if (tok == 3) {                /* FDT_PROP */
             if (p + 8 > totalsize - off_struct)
                 break;
             uint32_t len = fdt_be32(st + p);
-            p = (uint32_t)(p + 8 + len);
+            uint32_t nameoff = fdt_be32(st + p + 4);
+            uint64_t data = (uint64_t)p + 8;
+            p = (uint32_t)(data + len);
             p = (p + 3) & ~3u;
+            if (nameoff >= size_str)
+                continue;
+            const char* pn = (const char*)(strblk + nameoff);
+            if (in_cpus && depth == 2 && len >= 4 &&
+                    fdt_str_eq(pn, "#address-cells")) {
+                uint32_t ac = fdt_be32(st + data);
+                if (ac == 1 || ac == 2)
+                    addr_cells = ac;
+            } else if (in_cpus && depth == 3 && len >= 4 &&
+                    fdt_str_eq(pn, "reg")) {
+                uint64_t m;
+                (void)addr_cells;
+                if (len >= 8)
+                    m = ((uint64_t)fdt_be32(st + data) << 32) |
+                            fdt_be32(st + data + 4);
+                else
+                    m = fdt_be32(st + data);
+                if (!have_reg) {
+                    if (n < cap)
+                        out[n++] = m & 0xFFFFFFULL;
+                    have_reg = 1;
+                }
+            }
         } else if (tok == 2) {                /* FDT_END_NODE */
+            if (in_cpus && depth == 3 && !have_reg && have_name && n < cap)
+                out[n++] = name_mpidr;
             if (depth == 2)
                 in_cpus = 0;
             depth--;
@@ -470,6 +514,23 @@ static uint32_t fdt_cores(uint64_t dtb, uint64_t* out, uint32_t cap) {
     }
     return n;
 }
+
+static int mpidr_in_list(const uint64_t* list, uint32_t count, uint64_t mpidr) {
+    for (uint32_t i = 0; i < count; i++)
+        if (list[i] == mpidr)
+            return 1;
+    return 0;
+}
+
+/* Fallback layouts for the two known Tegra234 modules, used only when the
+ * firmware DTB parse does not produce a complete table. */
+static const uint64_t g_orin_nano_mpidr[6] = {
+    0x0ULL, 0x100ULL, 0x200ULL, 0x300ULL, 0x10200ULL, 0x10300ULL,
+};
+static const uint64_t g_orin_nx_mpidr[8] = {
+    0x10000ULL, 0x10100ULL, 0x10200ULL, 0x10300ULL,
+    0x20000ULL, 0x20100ULL, 0x20200ULL, 0x20300ULL,
+};
 
 /* Affinity of the core this loader runs on: the kernel needs it as logical
  * id 0, whatever core UEFI picked. */
@@ -2000,21 +2061,47 @@ uint64_t efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE* SystemTable) {
         uint64_t boot_mpidr = read_mpidr();
         uint64_t dtb_mpidr[ORIN_MAX_CORES];
         uint32_t dtb_n = fdt_cores(dtb_addr, dtb_mpidr, ORIN_MAX_CORES);
-        int boot_listed = 0;
-
-        core_mpidr[core_count++] = boot_mpidr;
-        for (uint32_t i = 0; i < dtb_n && core_count < ORIN_MAX_CORES; i++) {
-            if (dtb_mpidr[i] == boot_mpidr) {
-                boot_listed = 1;
-                continue;
+        int nx_layout = str_has_nx(board_model) || boot_mpidr >= 0x10000ULL;
+        const uint64_t* known = nx_layout ? g_orin_nx_mpidr :
+                g_orin_nano_mpidr;
+        uint32_t known_n = nx_layout ? 8u : 6u;
+        int use_dtb = (dtb_n == known_n &&
+                mpidr_in_list(dtb_mpidr, dtb_n, boot_mpidr));
+        if (use_dtb) {
+            for (uint32_t i = 0; i < dtb_n && use_dtb; i++) {
+                if (!mpidr_in_list(known, known_n, dtb_mpidr[i]))
+                    use_dtb = 0;
+                for (uint32_t j = 0; j < i; j++)
+                    if (dtb_mpidr[j] == dtb_mpidr[i])
+                        use_dtb = 0;
             }
-            core_mpidr[core_count++] = dtb_mpidr[i];
+        }
+        int boot_listed = 0;
+        core_mpidr[core_count++] = boot_mpidr;
+        if (use_dtb) {
+            for (uint32_t i = 0; i < dtb_n && core_count < ORIN_MAX_CORES; i++) {
+                if (dtb_mpidr[i] == boot_mpidr) {
+                    boot_listed = 1;
+                    continue;
+                }
+                core_mpidr[core_count++] = dtb_mpidr[i];
+            }
+        } else {
+            for (uint32_t i = 0; i < known_n && core_count < ORIN_MAX_CORES; i++) {
+                if (known[i] == boot_mpidr) {
+                    boot_listed = 1;
+                    continue;
+                }
+                core_mpidr[core_count++] = known[i];
+            }
         }
         con_puts("[uefi] cores=");
         con_dec(core_count);
         con_puts(" boot-mpidr=");
         con_hex(boot_mpidr);
-        if (!boot_listed)
+        if (!use_dtb)
+            con_puts(" (known board layout)");
+        else if (!boot_listed)
             con_puts(" (boot core not listed in DTB /cpus)");
         con_puts("\n");
         for (uint32_t i = 0; i < core_count; i++) {
