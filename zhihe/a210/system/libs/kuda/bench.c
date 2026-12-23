@@ -43,7 +43,7 @@ static unsigned long total_calls(struct dispatch_counts calls)
 }
 
 struct options {
-    int prepack, gemm, cache, stream, shared_q4, profile, gqa_rows;
+    int prepack, gemm, cache, stream, q4_mode, extra_cache, profile, gqa_rows;
     int q6_mode, transpose_k, pack_v;
 };
 
@@ -51,7 +51,8 @@ static llm_engine *bench_load(const char *path, int context, struct options opts
 {
     /* Reset counters here so standalone GEMV checks do not affect the model. */
     torq_configure(opts.prepack, opts.cache, opts.stream);
-    torq_q4_enable(opts.shared_q4);
+    torq_q4_enable(opts.q4_mode);
+    torq_q4_cache_extra(opts.extra_cache);
     torq_q6_enable(opts.q6_mode);
     torq_gqa_enable(opts.gqa_rows);
     torq_gqa_layout(opts.transpose_k, opts.pack_v);
@@ -78,8 +79,11 @@ static struct torq_pack_stats report_pack(struct options opts, double load_ms,
     printf("TORQ_Q6 mode=%s panels=%lu panel_rows=%lu saved_passes=%lu\n",
            opts.q6_mode > 0 ? "shared" : opts.q6_mode < 0 ? "serial" : "stock",
            q6.panels, q6.rows, q6.saved_passes);
-    printf("TORQ_Q4 shared=%d panels=%lu panel_rows=%lu saved_passes=%lu\n",
-           opts.shared_q4, q4.panels, q4.rows, q4.rows - q4.panels);
+    static const char *const modes[] = {"serial", "four", "strided", "wide"};
+    printf("TORQ_Q4 shared=%d panels=%lu panel_rows=%lu saved_passes=%lu "
+           "mode=%s wide_panels=%lu wide_rows=%lu extra_cache=%d extra_bytes=%lu\n",
+           opts.q4_mode != TORQ_Q4_SERIAL, q4.panels, q4.rows, q4.rows - q4.panels,
+           modes[opts.q4_mode], q4.wide_panels, q4.wide_rows, opts.extra_cache, s.extra_bytes);
     printf("TORQ_PACK enabled=%d load_ms=%.3f prepack_us=%lu matrices=%lu "
            "prepacked_tiles=%lu reused_tiles=%lu online_tiles=%lu scratch_bytes=%lu\n",
            opts.prepack, load_ms, s.prepack_us, s.matrices, s.prepacked_tiles,
@@ -102,6 +106,10 @@ static void report_phase(const char *name, const struct torq_phase *p, uint32_t 
            name, (a->ticks - a->scale_ticks) * ms, (b->ticks - b->scale_ticks) * ms,
            p->attention_ticks * ms, (a->scale_ticks + b->scale_ticks) * ms,
            a->scale_ticks * ms, b->scale_ticks * ms);
+    printf("TORQ_Q4_PHASE phase=%s gemm_ms=%.6f gemv_ms=%.6f act_ms=%.6f "
+           "scale_hits=%lu scale_expansions=%lu wide_panels=%lu wide_rows=%lu\n",
+           name, a->gemm_ticks * ms, (a->ticks - a->scale_ticks - a->gemm_ticks) * ms,
+           a->act_ticks * ms, a->scale_hits, a->scale_tiles, a->wide_panels, a->wide_rows);
     printf("TORQ_ATTN phase=%s qk_ms=%.6f softmax_ms=%.6f pv_ms=%.6f "
            "k_pack_ms=%.6f v_pack_ms=%.6f k_blocks=%lu v_blocks=%lu\n",
            name, p->qk_ticks * ms, p->softmax_ticks * ms, p->pv_ticks * ms,
@@ -208,7 +216,7 @@ static int check_fixture(struct options opts)
 int main(int argc, char **argv)
 {
     struct options opts = {
-        .prepack = 1, .gemm = 1, .cache = 1, .stream = 1, .shared_q4 = 1,
+        .prepack = 1, .gemm = 1, .cache = 1, .stream = 1, .q4_mode = TORQ_Q4_WIDE,
         .gqa_rows = 1, .q6_mode = 1, .transpose_k = 1, .pack_v = 1
     };
     while (argc > 1) {
@@ -221,9 +229,18 @@ int main(int argc, char **argv)
             opts.cache = 0;
         else if (!strcmp(arg, "--no-gemv-stream"))
             opts.stream = 0;
-        else if (!strcmp(arg, "--q4-serial"))
-            opts.shared_q4 = 0;
-        else if (!strcmp(arg, "--q6-stock") || !strcmp(arg, "--q6-serial")) {
+        else if (!strcmp(arg, "--q4-cache-extra"))
+            opts.extra_cache = 1;
+        else if (!strcmp(arg, "--q4-serial") || !strcmp(arg, "--q4-four") ||
+                 !strcmp(arg, "--q4-strided")) {
+            int mode = !strcmp(arg, "--q4-serial") ? TORQ_Q4_SERIAL :
+                       !strcmp(arg, "--q4-four") ? TORQ_Q4_FOUR : TORQ_Q4_STRIDED;
+            if (opts.q4_mode != TORQ_Q4_WIDE && opts.q4_mode != mode) {
+                puts("TORQ: select only one Q4 mode");
+                return 1;
+            }
+            opts.q4_mode = mode;
+        } else if (!strcmp(arg, "--q6-stock") || !strcmp(arg, "--q6-serial")) {
             int mode = !strcmp(arg, "--q6-stock") ? 0 : -1;
             if (opts.q6_mode != 1 && opts.q6_mode != mode) {
                 puts("TORQ: select either --q6-stock or --q6-serial");
@@ -242,6 +259,10 @@ int main(int argc, char **argv)
             break;
         --argc;
     }
+    if (opts.extra_cache && !opts.cache) {
+        puts("TORQ: --q4-cache-extra requires scale caching");
+        return 1;
+    }
     unsigned long hart;
     if (torq_current_hart(&hart))
         printf("TORQ_HART hart_id=%lu source=firmware-a0 single_hart=1\n", hart);
@@ -258,7 +279,8 @@ int main(int argc, char **argv)
         puts("usage: a210-rvv-bench model.gguf torq-tile [2-96 tokens | 256+1] [options]");
         puts("       a210-rvv-bench --check [options]");
         puts("options: --no-gemm --no-scale-cache --no-gemv-stream --no-prepack");
-        puts("         --q4-serial [--q6-stock | --q6-serial] --gqa-serial");
+        puts("         [--q4-serial | --q4-four | --q4-strided] --q4-cache-extra");
+        puts("         [--q6-stock | --q6-serial] --gqa-serial");
         puts("         --no-k-transpose --no-v-pack --profile (generation only)");
         return 1;
     }

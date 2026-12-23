@@ -33,12 +33,21 @@ walks contiguous packed weights within each row group. Each 256-column
 block keeps its original FP32 accumulation order. `--no-gemv-stream`
 restores the block-first traversal for comparison.
 
-For Q4_K, the A210 build specializes the inner 4×1VL loop of TORQ-Tile.
-Each 256-column panel covers two, three or four token rows. A single RVV
-load supplies both nibbles to every row, with independent accumulators.
-Eight tokens therefore need two passes over these weights. A single row
-uses the original kernel. The build keeps TORQ-Tile's packing, GEMM driver
-and public interface and leaves the fetched sources untouched.
+For Q4_K, TORQ consumes two adjacent TORQ-Tile activation panels together
+when a batch has five to eight tokens. One full-width RVV weight load
+supplies both nibbles to every active row. Each group of 32 products starts
+at `-8 * sum(a)` in INT16. Adding the correction back while widening keeps
+the original FP32 accumulation order. Compute the corrections and scaled
+sums once per activation block and reuse them across all output channels.
+The wide kernel uses at most 1 KiB for partial sums. Two to four tokens use
+the four-row kernel. A single token uses TORQ-Tile's dot and epilogue.
+
+In the default mode, Q4_K scales and minima are stored by group. Adjacent
+output channels are 4 bytes apart. Each group load feeds up to eight rows.
+On a cache miss the wide path expands the GGUF metadata using RVV once for
+the batch. The physical scale layout belongs to the weight allocation,
+including when switching modes during self-tests. The fetched sources and
+the on-disk GGUF layout stay unchanged.
 
 Q6_K also uses the TORQ-Tile 4×1VL driver. For each 16-weight group,
 the RVV loop loads the low nibbles, high bits and FP32 scales once for
@@ -50,9 +59,17 @@ row pairs. `--q6-serial` runs one row at a time within the same GEMM.
 The conversion scratch limit is 256 KiB. Suballocations, oversized groups
 and scratch allocation failures keep the per-tile RVV packing path.
 TORQ also caches FP32 scale data for whole prepacked matrices in upload
-order, up to 64 MiB per process. It skips a cache allocation if it would
+order, up to 64 MiB per process by default. It skips a cache allocation if it would
 leave less than 32 MiB of reported free RAM. Uncached tiles expand scales
 once per panel. Writes and allocation teardown release the cached scales.
+
+`--q4-cache-extra` enables an additional pool of up to 96 MiB for whole
+Q4_K matrices that no longer fit the shared pool. Each extra allocation
+must leave at least 128 MiB of reported free memory at upload time.
+Allocation failure keeps on-demand expansion. Check `extra_bytes` for
+actual use. Later model allocations also need memory. This option requires
+prepacking and scale caching.
+
 The current libllm reserves batch buffers for 128 tokens when both GEMM
 operators are available, even at a prefill width of eight. For this 1B
 model that adds about 33 MiB independently of the scale cache.
@@ -111,6 +128,7 @@ including extreme activation and weight codes and partial panels.
 TORQ_VEC_ADD_OK vec_add count=259 launches=2
 TORQ_GRAPH_OK
 TORQ_QUANT_GEMV_OK formats=2 cases=4 rows=17
+TORQ_Q4_GEMM_OK tokens=2-9 modes=4 layouts=3
 TORQ_GQA_OK cases=7 rows=35 layouts=4
 TORQ_LLAMA_FIXTURE_OK positions=3 vocab=256
 ```
@@ -252,16 +270,18 @@ the Q6_K switch for the projection comparison. Compare median prefill
 
 ### Isolate Q4_K weight sharing and profile both phases
 
-Run the first pair without profiling to compare throughput on the same
-image. `--q4-serial` selects TORQ-Tile's original row loop while keeping
-GEMM, scale caching and single-token GEMV unchanged. Check both output IDs
-before comparing times. Use the second pair for attribution.
+Use the same image, GGUF, frequency and hart. Check the two output IDs
+before comparing times. The following runs test the four-row baseline,
+wide GEMM with the original 32-byte scale stride, wide GEMM with contiguous
+scales, the optional extra cache and TORQ-Tile's serial row loop, respectively.
+Remove `--profile` when measuring throughput.
 
 ```sh
-/bin/a210-rvv-bench /models/model.gguf torq-tile 256+1 --q4-serial
-/bin/a210-rvv-bench /models/model.gguf torq-tile 256+1
-/bin/a210-rvv-bench /models/model.gguf torq-tile 256+1 --q4-serial --profile
+/bin/a210-rvv-bench /models/model.gguf torq-tile 256+1 --q4-four --profile
+/bin/a210-rvv-bench /models/model.gguf torq-tile 256+1 --q4-strided --profile
 /bin/a210-rvv-bench /models/model.gguf torq-tile 256+1 --profile
+/bin/a210-rvv-bench /models/model.gguf torq-tile 256+1 --q4-cache-extra --profile
+/bin/a210-rvv-bench /models/model.gguf torq-tile 256+1 --q4-serial --profile
 ```
 
 - `TORQ_HART` reports the firmware hart ID passed in a0 to the single
@@ -269,7 +289,13 @@ before comparing times. Use the second pair for attribution.
   or a multi-hart configuration reports `unknown`.
 - `TORQ_Q4` counts shared inner panels and the token rows they cover.
   `saved_passes = panel_rows - panels` counts avoided logical traversals.
+  `wide_panels` and `wide_rows` count only the five-to-eight-row subset.
   Actual memory traffic depends on the hardware caches.
+- `TORQ_Q4_PHASE` splits `q4k_ms` into `gemm_ms` and `gemv_ms` for each
+  phase. `act_ms` is already included and covers activation quantization,
+  packing and correction preparation. Decode has zero wide panels.
+  Compare `q4k_ms + q4_scale_ms` per run and take the median. Check
+  `scale_hits` and `scale_expansions` to distinguish reuse from expansion.
 - `--profile` records `TORQ_PHASE` and `TORQ_CALLS` for prefill and decode.
   The first sampled ID marks the boundary, so the final prompt GEMV
   belongs to prefill. `q4k_ms` and `q6k_ms` include activation work and

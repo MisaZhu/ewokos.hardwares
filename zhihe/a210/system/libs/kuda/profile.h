@@ -7,7 +7,9 @@
 
 struct torq_cost {
     uint64_t ticks, scale_ticks;
+    uint64_t gemm_ticks, act_ticks;
     unsigned long gemm, gemv, scale_tiles;
+    unsigned long scale_hits, wide_panels, wide_rows;
 };
 
 struct torq_phase {

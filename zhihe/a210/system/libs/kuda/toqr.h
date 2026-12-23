@@ -3,6 +3,7 @@
 #define A210_TOQR_H
 
 #include <stddef.h>
+#include <stdint.h>
 
 #define TOQR_MODULE_IMAGE "TOQR/1\nvec_add(f32[],f32[],f32[],i32)\n"
 
@@ -28,6 +29,16 @@ void torq_gqa_enable(int enabled);
 
 struct torq_q4_stats {
     unsigned long panels, rows;
+    unsigned long wide_panels, wide_rows;
+};
+
+enum torq_q4_mode {
+    TORQ_Q4_SERIAL, TORQ_Q4_FOUR, TORQ_Q4_STRIDED, TORQ_Q4_WIDE
+};
+
+struct torq_q4_corrections {
+    int16_t center[8][8];
+    float scaled_sum[8][8];
 };
 
 struct torq_q6_stats {
@@ -37,7 +48,18 @@ struct torq_q6_stats {
 #ifdef __cplusplus
 extern "C" {
 #endif
-void torq_q4_enable(int enabled);
+void torq_q4_enable(int mode);
+int torq_q4_mode_get(void);
+/* One packed 256-column block: 5..8 tokens, one output tile, sa[m],
+ * sums[m][16]. With grouped scales, scale and minimum are each [8][nr]
+ * instead of [nr][8]. The optional C uses the same stride as D. */
+void torq_q4_prepare(struct torq_q4_corrections *fix, size_t m,
+                     const float *sa, const int16_t *sums);
+void torq_q4_wide(size_t m, size_t nr, const int8_t *a, const uint8_t *b,
+                  const float *sa, const struct torq_q4_corrections *fix,
+                  const float *scale, const float *c, float *d, size_t ld, int grouped);
+void torq_q4_single(size_t nr, const int8_t *a, const uint8_t *b, float sa,
+                    const int16_t *sums, const float *scale, const float *c, float *d);
 void torq_q4_reset(void);
 struct torq_q4_stats torq_q4_stats(void);
 /* 1 shares up to four rows, 0 keeps TORQ-Tile's row pairs, -1 runs one at a time. */
@@ -52,6 +74,7 @@ struct torq_q6_stats torq_q6_stats(void);
 struct torq_layout {
     size_t rows, stride, block_bytes, lanes;
     float *scales;
+    int grouped, extra_cache;
 };
 
 struct torq_pack_stats {
@@ -59,9 +82,11 @@ struct torq_pack_stats {
     unsigned long scratch_bytes, prepack_us;
     unsigned long scale_bytes, scale_hits, scale_expansions, batch_reuses;
     unsigned long streamed_tiles;
+    unsigned long extra_bytes;
 };
 
 void torq_configure(int prepack, int cache_scales, int stream_gemv);
+void torq_q4_cache_extra(int enabled);
 struct torq_pack_stats torq_pack_stats(void);
 void torq_prepack(void *data, struct torq_layout *layout, size_t rows,
                   size_t stride, size_t block_bytes, size_t available);
