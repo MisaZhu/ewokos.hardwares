@@ -72,8 +72,9 @@ basic_sys: kernel_heads ewok_heads platform_headers
 	@cp -p $(NANO_SYSTEM)/firmware/vic.bin $(NANO_SYSTEM)/firmware/LICENCE.nvidia $(TARGET_DIR)/drivers/$(HW)/firmware/
 	@mkdir -p ${TARGET_DIR}/etc
 	@cp -Rp $(NANO_SYSTEM)/etc/basic/. ${TARGET_DIR}/etc/
-	@sed -i '' -E 's/^[[:space:]]*rootfs[[:space:]]*=[[:space:]]*[A-Za-z]+.*/rootfs = $(ROOTFS_POLICY)/' \
+	@sed -i.bak -E 's/^[[:space:]]*rootfs[[:space:]]*=[[:space:]]*[A-Za-z]+.*/rootfs = $(ROOTFS_POLICY)/' \
 		$(TARGET_DIR)/etc/kernel/kernel.conf
+	@rm -f $(TARGET_DIR)/etc/kernel/kernel.conf.bak
 	@grep -q '^rootfs = $(ROOTFS_POLICY)' $(TARGET_DIR)/etc/kernel/kernel.conf || { \
 		echo "ERROR: failed to set rootfs=$(ROOTFS_POLICY) in kernel.conf"; exit 1; }
 	# ops.cubin next to the models: llm needs it, and the boot image's
