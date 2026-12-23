@@ -73,7 +73,7 @@ basic_sys: kernel_heads ewok_heads platform_headers
 # Shared USB host stack on the machine bsp_usb contract: usbhostd does
 # enumeration/hub/HID fan-out, hid_keybd/hid_moused consume reports,
 # usbfat32fsd mounts a claimed MSC stick at /mnt/udisk0.
-USB_DRIVERS = usbhostd hid_keybd hid_moused usbfat32fsd
+USB_DRIVERS = usbhostd hid_keybd hid_moused usbfat32fsd mtpfsd
 usb: basic_sys
 	$(MAKE) -C $(SYS_ROOT_DIR)/gui/libs/usb
 	$(MAKE) -C $(SYS_ROOT_DIR)/gui/libs/hid

@@ -1,4 +1,5 @@
 #include <stdint.h>
+#include <unistd.h>
 #include <bsp/bsp_xusb.h>
 #include <bsp/bsp_bpmp.h>
 #include <ewoksys/syscall.h>
@@ -6,12 +7,14 @@
 #include <orin_net.h>
 
 /*
- * Tegra234 XUSB host bring-up (usb@3610000), USB2-only host path.  Sequence
- * from upstream xhci-tegra.c probe + xusb-tegra186.c padctl.  BPMP supplies
- * powergate/clock/reset (genpd power-on includes reset).  T234 Falcon uses
- * IFR built-in firmware (no xusb.bin), so we only wait for USBSTS.CNR clear.
- * Hardware-unverified; bounded polls.  The xHCI ring driver takes over from
- * the returned capability base.
+ * Tegra234 XUSB host bring-up (usb@3610000), USB2 + USB3 SuperSpeed host
+ * path.  Sequence from upstream xhci-tegra.c probe + xusb-tegra186.c padctl
+ * (tegra234_xusb_padctl_soc): all four USB2 ports are routed to XUSB in host
+ * mode, all four USB3 lanes are host-capable and taken out of ELPG/clamp.
+ * BPMP supplies powergate/clock/reset (genpd power-on includes reset).  T234
+ * Falcon uses IFR built-in firmware (no xusb.bin), so we only wait for
+ * USBSTS.CNR clear.  Hardware-unverified; bounded polls.  The xHCI ring
+ * driver takes over from the returned capability base.
  */
 
 #define PADCTL_VA   0x68000000ULL
@@ -23,11 +26,21 @@
 /* padctl registers + bit fields (upstream xusb-tegra186.c, T234 soc data) */
 #define PADCTL_USB2_PAD_MUX     0x004
 #define PADCTL_USB2_PORT_CAP    0x008   /* 4 bits per port */
+#define PADCTL_SS_PORT_CAP      0x00c   /* 4 bits per USB3 port */
+#define PADCTL_ELPG_PROGRAM_1   0x024
 #define PADCTL_OTG_PAD_CTL0     0x088   /* +0x40 per port */
 #define PADCTL_OTG_PAD_CTL1     0x08c
 #define PADCTL_BIAS_PAD_CTL0    0x284
 #define PADCTL_BIAS_PAD_CTL1    0x288
 #define PADCTL_BIAS_PAD_CTL2    0x28c
+
+#define USB_PAD_MUX_XUSB        1u
+#define USB_PORT_CAP_HOST       1u
+#define SSPX_ELPG_CLAMP_EN(x)      (1u << (0 + (x) * 3))
+#define SSPX_ELPG_CLAMP_EN_EARLY(x) (1u << (1 + (x) * 3))
+#define SSPX_ELPG_VCORE_DOWN(x)    (1u << (2 + (x) * 3))
+#define ORIN_USB2_PORTS         4
+#define ORIN_USB3_PORTS         4
 
 #define OTG_CTL0_HS_CURR_LEVEL(x)  ((x) & 0x3f)
 #define OTG_CTL0_TERM_SEL          (1u << 25)
@@ -85,13 +98,15 @@ static void xusb_clocks(void) {
     }
 }
 
-static void padctl_usb2_host(void) {
-    /* USB2-1 = devkit onboard hub (USB-A ports).  Sequence mirrors upstream
-     * tegra186_utmi_phy_init + bias/pad power-on with T234 soc flags
-     * (poll_trk_completed, trk_hw_mode=false, trk_update_on_idle,
-     * has_per_pad_term). */
-    const int port = 1;
-
+static void padctl_usb_host(void) {
+    /* USB2-0..3 and USB3-0..3 follow tegra234_xusb_padctl_soc: the board
+     * wires USB-A ports through the onboard hub on USB2-1/USB3-0 and the
+     * remaining pads to the other USB-A/USB-C/M.2-key-E paths.  Route every
+     * pad to XUSB in host mode instead of leaving stale UEFI/device roles.
+     * Sequence mirrors upstream tegra186_utmi_phy_init + utmi pad power-on
+     * with T234 soc flags (poll_trk_completed, trk_hw_mode=false,
+     * trk_update_on_idle, has_per_pad_term), then the upstream USB3
+     * SS_PORT_CAP + ELPG release sequence. */
     /* eFUSE calibration values are the upstream source, but the T234 fuse
      * block (0x3810000) rejects CCPLEX reads with a RAS slave error
      * (hardware-verified).  Use mid-range defaults; connect detection does
@@ -146,44 +161,80 @@ static void padctl_usb2_host(void) {
             rd(_padctl, PADCTL_BIAS_PAD_CTL0), rd(_padctl, PADCTL_BIAS_PAD_CTL1),
             rd(_padctl, PADCTL_BIAS_PAD_CTL2));
 
-    /* Route the port1 pads to XUSB (mux value 1) and cap = host. */
+    /* Route all USB2 pads to XUSB (mux value 1) with host capability and
+     * power each UTMI pad. */
     v = rd(_padctl, PADCTL_USB2_PAD_MUX);
-    v &= ~(3u << (port * 2));
-    v |= (1u << (port * 2));
+    for (int port = 0; port < ORIN_USB2_PORTS; port++) {
+        v &= ~(3u << (port * 2));
+        v |= (USB_PAD_MUX_XUSB << (port * 2));
+    }
     wr(_padctl, PADCTL_USB2_PAD_MUX, v);
 
     v = rd(_padctl, PADCTL_USB2_PORT_CAP);
-    v &= ~(3u << (port * 4));
-    v |= (1u << (port * 4));
+    for (int port = 0; port < ORIN_USB2_PORTS; port++) {
+        v &= ~(3u << (port * 4));
+        v |= (USB_PORT_CAP_HOST << (port * 4));
+    }
     wr(_padctl, PADCTL_USB2_PORT_CAP, v);
 
-    /* OTG pad config: termination select + fuse-calibrated drive levels. */
-    v = rd(_padctl, PADCTL_OTG_PAD_CTL0 + port * 0x40);
-    v &= ~OTG_CTL0_PD_ZI;
-    v |= OTG_CTL0_TERM_SEL;
-    v &= ~OTG_CTL0_HS_CURR_LEVEL(0x3f);
-    v |= OTG_CTL0_HS_CURR_LEVEL(curr_level);
-    wr(_padctl, PADCTL_OTG_PAD_CTL0 + port * 0x40, v);
+    for (int port = 0; port < ORIN_USB2_PORTS; port++) {
+        uint32_t base = (uint32_t)port * 0x40;
+        /* OTG pad config: termination select + fuse-calibrated drive levels. */
+        v = rd(_padctl, PADCTL_OTG_PAD_CTL0 + base);
+        v &= ~OTG_CTL0_PD_ZI;
+        v |= OTG_CTL0_TERM_SEL;
+        v &= ~OTG_CTL0_HS_CURR_LEVEL(0x3f);
+        v |= OTG_CTL0_HS_CURR_LEVEL(curr_level);
+        wr(_padctl, PADCTL_OTG_PAD_CTL0 + base, v);
 
-    v = rd(_padctl, PADCTL_OTG_PAD_CTL1 + port * 0x40);
-    v &= ~OTG_CTL1_TERM_RANGE_ADJ(0xf);
-    v |= OTG_CTL1_TERM_RANGE_ADJ(term_adj);
-    v &= ~OTG_CTL1_RPD_CTRL(0x1f);
-    v |= OTG_CTL1_RPD_CTRL(rpd_ctrl);
-    wr(_padctl, PADCTL_OTG_PAD_CTL1 + port * 0x40, v);
+        v = rd(_padctl, PADCTL_OTG_PAD_CTL1 + base);
+        v &= ~OTG_CTL1_TERM_RANGE_ADJ(0xf);
+        v |= OTG_CTL1_TERM_RANGE_ADJ(term_adj);
+        v &= ~OTG_CTL1_RPD_CTRL(0x1f);
+        v |= OTG_CTL1_RPD_CTRL(rpd_ctrl);
+        wr(_padctl, PADCTL_OTG_PAD_CTL1 + base, v);
 
-    /* Pad power-on: clear PD (CTL0 bit26) and PD_DR (CTL1 bit2). */
-    v = rd(_padctl, PADCTL_OTG_PAD_CTL0 + port * 0x40);
-    v &= ~OTG_CTL0_PD;
-    wr(_padctl, PADCTL_OTG_PAD_CTL0 + port * 0x40, v);
-    v = rd(_padctl, PADCTL_OTG_PAD_CTL1 + port * 0x40);
-    v &= ~OTG_CTL1_PD_DR;
-    wr(_padctl, PADCTL_OTG_PAD_CTL1 + port * 0x40, v);
+        /* Pad power-on: clear PD (CTL0 bit26) and PD_DR (CTL1 bit2). */
+        v = rd(_padctl, PADCTL_OTG_PAD_CTL0 + base);
+        v &= ~OTG_CTL0_PD;
+        wr(_padctl, PADCTL_OTG_PAD_CTL0 + base, v);
+        v = rd(_padctl, PADCTL_OTG_PAD_CTL1 + base);
+        v &= ~OTG_CTL1_PD_DR;
+        wr(_padctl, PADCTL_OTG_PAD_CTL1 + base, v);
+    }
 
-    klog("orin xusb: padctl mux=%08x cap=%08x ctl0=%08x ctl1=%08x\n",
+    /* USB3 SuperSpeed lanes: host capability + exit ELPG/clamp on every
+     * lane.  The lane ordering matches tegra186_usb3_phy_power_on(). */
+    v = rd(_padctl, PADCTL_SS_PORT_CAP);
+    for (int port = 0; port < ORIN_USB3_PORTS; port++) {
+        v &= ~(3u << (port * 4));
+        v |= (USB_PORT_CAP_HOST << (port * 4));
+    }
+    wr(_padctl, PADCTL_SS_PORT_CAP, v);
+
+    uint32_t vcore = 0, clamp_early = 0, clamp = 0;
+    for (int port = 0; port < ORIN_USB3_PORTS; port++) {
+        vcore |= SSPX_ELPG_VCORE_DOWN(port);
+        clamp_early |= SSPX_ELPG_CLAMP_EN_EARLY(port);
+        clamp |= SSPX_ELPG_CLAMP_EN(port);
+    }
+    v = rd(_padctl, PADCTL_ELPG_PROGRAM_1);
+    v &= ~vcore;
+    wr(_padctl, PADCTL_ELPG_PROGRAM_1, v);
+    usleep(200);
+    v = rd(_padctl, PADCTL_ELPG_PROGRAM_1);
+    v &= ~clamp_early;
+    wr(_padctl, PADCTL_ELPG_PROGRAM_1, v);
+    usleep(200);
+    v = rd(_padctl, PADCTL_ELPG_PROGRAM_1);
+    v &= ~clamp;
+    wr(_padctl, PADCTL_ELPG_PROGRAM_1, v);
+    usleep(100);
+
+    klog("orin xusb: padctl usb2=%08x/%08x usb3=%08x elpg=%08x\n",
             rd(_padctl, PADCTL_USB2_PAD_MUX), rd(_padctl, PADCTL_USB2_PORT_CAP),
-            rd(_padctl, PADCTL_OTG_PAD_CTL0 + port * 0x40),
-            rd(_padctl, PADCTL_OTG_PAD_CTL1 + port * 0x40));
+            rd(_padctl, PADCTL_SS_PORT_CAP),
+            rd(_padctl, PADCTL_ELPG_PROGRAM_1));
 }
 
 uint64_t bsp_xusb_init(void) {
@@ -216,7 +267,7 @@ uint64_t bsp_xusb_init(void) {
     _fpci = (volatile uint8_t*)(uintptr_t)FPCI_VA;
     _hcd = (volatile uint8_t*)(uintptr_t)HCD_VA;
 
-    padctl_usb2_host();
+    padctl_usb_host();
 
     /* FPCI: expose BAR0 (xHCI regs) and BAR2 (mailbox), enable bus master. */
     wr(_fpci, FPCI_CFG_4, (uint32_t)(ORIN_XUSB_HCD_PHY >> 15));

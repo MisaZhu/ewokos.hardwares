@@ -74,8 +74,11 @@
 #define PORTSC_CEC       (1u << 23)
 #define PORTSC_CHANGE_BITS (PORTSC_CSC | PORTSC_PEC | PORTSC_WRC | \
         PORTSC_OCC | PORTSC_PRC | PORTSC_PLC | PORTSC_CEC)
-/* bits safe to write back unchanged (RW, not RW1C, not reserved-preserve) */
-#define PORTSC_PRESERVE  (PORTSC_PP | (3u << 14) | (7u << 25))
+/* Read-only status plus RWS bits (PLS, PP, indicator, wake enables) that a
+ * write must preserve; change bits stay out so a 1 clears them as needed. */
+#define PORTSC_RO_MASK   (PORTSC_CCS | (1u << 3) | (0xfu << 10) | (1u << 30))
+#define PORTSC_RWS_MASK  ((0xfu << 5) | PORTSC_PP | (3u << 14) | (7u << 25))
+#define PORTSC_PRESERVE  (PORTSC_RO_MASK | PORTSC_RWS_MASK)
 
 /* runtime registers: interrupter 0 register set */
 #define XHCI_IR0_IMAN    0x20
@@ -770,6 +773,30 @@ static int xhci_cmd(xhci_hc_t* hc, uint32_t d0, uint32_t d1, uint32_t d2,
 
 /* ---------------- controller init ---------------- */
 
+/* Log xHCI Supported Protocol capabilities so the USB3/USB2 root-port split
+ * is visible in the board log (Tegra234: USB3 ports 1..4, USB2 ports 5..8). */
+static void xhci_log_protocols(xhci_hc_t* hc, uint32_t hcc) {
+    uint32_t off = ((hcc >> 16) & 0xffffu) << 2;
+    for (int guard = 0; guard < 50 && off >= 0x40 && off < 0x10000; guard++) {
+        uint32_t d0 = get32(hc->base + off);
+        if (d0 == 0xffffffffu)
+            break;
+        uint8_t id = (uint8_t)(d0 & 0xffu);
+        uint8_t next = (uint8_t)((d0 >> 8) & 0xffu);
+        if (id == 2) {
+            uint32_t d2 = get32(hc->base + off + 8);
+            uint32_t first = d2 & 0xffu;
+            uint32_t count = (d2 >> 8) & 0xffu;
+            slog("xhci%d: proto USB%x.%02x ports %u..%u\n", hc->id,
+                    (d0 >> 24) & 0xffu, (d0 >> 16) & 0xffu,
+                    first, count ? first + count - 1u : first);
+        }
+        if (next == 0)
+            break;
+        off += (uint32_t)next << 2;
+    }
+}
+
 int xhci_init(xhci_hc_t* hc, int id, ewokos_addr_t cap_base) {
     if (id < 0 || id >= XHCI_MAX_CONTROLLERS)
         return -1;
@@ -796,7 +823,9 @@ int xhci_init(xhci_hc_t* hc, int id, ewokos_addr_t cap_base) {
     if (hc->max_slots > XHCI_MAX_SLOTS) {
         hc->max_slots = XHCI_MAX_SLOTS;
     }
-    hc->csz = (get32(cap_base + XHCI_HCCPARAMS1) & (1u << 2)) ? 64 : 32;
+    uint32_t hcc = get32(cap_base + XHCI_HCCPARAMS1);
+    hc->csz = (hcc & (1u << 2)) ? 64 : 32;
+    xhci_log_protocols(hc, hcc);
 
     /* halt, then reset */
     uint64_t deadline = now_ms() + XHCI_RESET_TIMEOUT_MS;
@@ -933,13 +962,20 @@ uint32_t xhci_port_take_changes(xhci_hc_t* hc) {
 
 int xhci_port_reset(xhci_hc_t* hc, int port) {
     uint32_t sc = get32(hc->op + XHCI_PORTSC(port));
+    uint32_t bit = (port >= 1 && port <= 32) ? (1u << (port - 1)) : 0;
     if ((sc & PORTSC_CCS) == 0) {
+        hc->port_retry_mask &= ~bit;
         return -1;
     }
-    /* SS ports train by themselves; a hot reset would just bounce them */
-    if ((sc & PORTSC_PED) != 0 && PORTSC_SPEED(sc) >= XHCI_SPEED_SUPER) {
+    /* SS ports train by themselves; only skip the hot reset while the port
+     * has never failed an attach.  After a failed enumerate the device may
+     * still be addressed, so Address Device would fail (code 4) unless we
+     * reset the port back to Default state. */
+    if ((sc & PORTSC_PED) != 0 && PORTSC_SPEED(sc) >= XHCI_SPEED_SUPER &&
+            (hc->port_retry_mask & bit) == 0) {
         return (int)PORTSC_SPEED(sc);
     }
+    hc->port_retry_mask &= ~bit;
 
     put32(hc->op + XHCI_PORTSC(port), (sc & PORTSC_PRESERVE) | PORTSC_PR);
     uint64_t deadline = now_ms() + XHCI_RESET_TIMEOUT_MS;
@@ -956,9 +992,15 @@ int xhci_port_reset(xhci_hc_t* hc, int port) {
         }
         usleep(1000);
     }
-    sc = get32(hc->op + XHCI_PORTSC(port));
-    if ((sc & PORTSC_PED) == 0 || (sc & PORTSC_CCS) == 0) {
-        return -1;
+    /* Give SuperSpeed link training a bounded window to report PED+CCS. */
+    deadline = now_ms() + XHCI_RESET_TIMEOUT_MS;
+    while (1) {
+        sc = get32(hc->op + XHCI_PORTSC(port));
+        if ((sc & PORTSC_PED) != 0 && (sc & PORTSC_CCS) != 0)
+            break;
+        if (now_ms() > deadline)
+            return -1;
+        usleep(1000);
     }
     usleep(50000);
     return (int)PORTSC_SPEED(sc);
@@ -1094,8 +1136,10 @@ int xhci_device_attach(xhci_hc_t* hc, int root_port, int speed,
             (uint32_t)(dev->in_ctx_phys >> 32), 0,
             TRB_TYPE(TRB_ADDR_DEV) | ((uint32_t)slot_id << 24), NULL);
     if (code != CC_SUCCESS) {
-        slog("xhci%d: address device slot=%u failed code=%d\n",
+        klog("xhci%d: address device slot=%u failed code=%d\n",
                 hc->id, slot_id, code);
+        if (parent_hub == NULL && root_port >= 1 && root_port <= 32)
+            hc->port_retry_mask |= 1u << (root_port - 1);
         xhci_device_detach(dev);
         return -1;
     }

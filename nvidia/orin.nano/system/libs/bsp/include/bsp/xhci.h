@@ -125,6 +125,8 @@ struct xhci_hc {
 	uint8_t  cmd_slot;
 	/* root port connect-status-change latch, bit(port-1) */
 	uint32_t port_change;
+	/* root ports whose previous attach failed and need a real SS reset */
+	uint32_t port_retry_mask;
 	/* slot id -> device backref for event routing */
 	xhci_dev_t* slot_dev[XHCI_MAX_SLOTS + 1];
 };
