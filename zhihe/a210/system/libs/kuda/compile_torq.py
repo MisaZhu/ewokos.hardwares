@@ -53,6 +53,7 @@ tile_cpp = [
     "elementwise/add_f32_f32/addvv_f32_f32_f32/tqt_addvv_f32_f32_f32_8vl_rvv.cpp",
     "elementwise/mul_f32_f32/mulvv_f32_f32_f32/tqt_mulvv_f32_f32_f32_8vl_rvv.cpp",
     "activation/silu_f32_f32/silu_f32_f32/tqt_silu_f32_f32_1x4vl_rvv.cpp",
+    "gemm/gemm_f32_f32/sgemm_f32_f32_f32/tqt_sgemm_f32_f32_f32_8x3vl_rvv.cpp",
     "gemm/gemm_f32_f32/sgemm_f32_f32_f32t/tqt_sgemm_f32_f32_f32t_8x3vl_rvv.cpp",
     "gemm/gemm_i8_u4/gemm_1xnbias_clamp_f32_qsi8d256p_qau4c32p/"
     "tqt_gemm_1xnbias_clamp_f32_qsi8d256p_qau4c32p_4x1vl_rvv.cpp",
@@ -63,9 +64,11 @@ cpp_flags = [*tile_flags, "-std=c++17", "-fno-exceptions", "-fno-rtti"]
 common = []
 for name in tile_cpp:
     extra = cpp_flags
-    # Specialize only the inner panel kernel of the pinned Q4_K driver.
+    # Specialize only the inner panel kernels of the pinned Q4_K and Q6_K drivers.
     if "qau4c32p" in name:
         extra = [*extra, "-include", here / "tile_q4_rvv.h"]
+    elif "qsi6c16p" in name:
+        extra = [*extra, "-include", here / "tile_q6_rvv.h"]
     common.append(obj(Path(name).stem, tile / "src" / name, extra, vector=True))
 common.extend(obj(name, here / (name + ".c"), [*tile_flags, "-DKUDA_SIM"], vector=True)
               for name in ("llama_ops_rvv", "quant_gemv_rvv"))

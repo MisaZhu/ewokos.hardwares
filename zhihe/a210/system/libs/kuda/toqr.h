@@ -30,12 +30,20 @@ struct torq_q4_stats {
     unsigned long panels, rows;
 };
 
+struct torq_q6_stats {
+    unsigned long panels, rows, saved_passes;
+};
+
 #ifdef __cplusplus
 extern "C" {
 #endif
 void torq_q4_enable(int enabled);
 void torq_q4_reset(void);
 struct torq_q4_stats torq_q4_stats(void);
+/* 1 shares up to four rows, 0 keeps TORQ-Tile's row pairs, -1 runs one at a time. */
+void torq_q6_enable(int mode);
+void torq_q6_reset(void);
+struct torq_q6_stats torq_q6_stats(void);
 #ifdef __cplusplus
 }
 #endif

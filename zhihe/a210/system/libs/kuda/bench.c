@@ -9,6 +9,7 @@
 #include <ewoksys/kernel_tic.h>
 #include "toqr.h"
 #include "profile.h"
+#include "tile_attention_rvv.h"
 
 int toqr_check_quant_gemv(void);
 int torq_check_gqa(void);
@@ -43,6 +44,7 @@ static unsigned long total_calls(struct dispatch_counts calls)
 
 struct options {
     int prepack, gemm, cache, stream, shared_q4, profile, gqa_rows;
+    int q6_mode, transpose_k, pack_v;
 };
 
 static llm_engine *bench_load(const char *path, int context, struct options opts, double *load_ms)
@@ -50,7 +52,9 @@ static llm_engine *bench_load(const char *path, int context, struct options opts
     /* Reset counters here so standalone GEMV checks do not affect the model. */
     torq_configure(opts.prepack, opts.cache, opts.stream);
     torq_q4_enable(opts.shared_q4);
+    torq_q6_enable(opts.q6_mode);
     torq_gqa_enable(opts.gqa_rows);
+    torq_gqa_layout(opts.transpose_k, opts.pack_v);
     if (setenv("LLM_PB", "8", 1) || setenv("LLM_MX", opts.gemm ? "1" : "0", 1))
         return NULL;
     struct timespec start, end;
@@ -67,8 +71,13 @@ static struct torq_pack_stats report_pack(struct options opts, double load_ms,
 {
     struct torq_pack_stats s = torq_pack_stats();
     struct torq_q4_stats q4 = torq_q4_stats();
+    struct torq_q6_stats q6 = torq_q6_stats();
     printf("TORQ_GQA enabled=%d batched=%lu single=%lu\n",
            opts.gqa_rows, calls.count[TORQ_GQA_ROWS], calls.count[TOQR_GQA]);
+    printf("TORQ_KV k_transpose=%d v_pack=%d\n", opts.transpose_k, opts.pack_v);
+    printf("TORQ_Q6 mode=%s panels=%lu panel_rows=%lu saved_passes=%lu\n",
+           opts.q6_mode > 0 ? "shared" : opts.q6_mode < 0 ? "serial" : "stock",
+           q6.panels, q6.rows, q6.saved_passes);
     printf("TORQ_Q4 shared=%d panels=%lu panel_rows=%lu saved_passes=%lu\n",
            opts.shared_q4, q4.panels, q4.rows, q4.rows - q4.panels);
     printf("TORQ_PACK enabled=%d load_ms=%.3f prepack_us=%lu matrices=%lu "
@@ -93,8 +102,10 @@ static void report_phase(const char *name, const struct torq_phase *p, uint32_t 
            name, (a->ticks - a->scale_ticks) * ms, (b->ticks - b->scale_ticks) * ms,
            p->attention_ticks * ms, (a->scale_ticks + b->scale_ticks) * ms,
            a->scale_ticks * ms, b->scale_ticks * ms);
-    printf("TORQ_ATTN phase=%s qk_ms=%.6f softmax_ms=%.6f pv_ms=%.6f\n",
-           name, p->qk_ticks * ms, p->softmax_ticks * ms, p->pv_ticks * ms);
+    printf("TORQ_ATTN phase=%s qk_ms=%.6f softmax_ms=%.6f pv_ms=%.6f "
+           "k_pack_ms=%.6f v_pack_ms=%.6f k_blocks=%lu v_blocks=%lu\n",
+           name, p->qk_ticks * ms, p->softmax_ticks * ms, p->pv_ticks * ms,
+           p->k_pack_ticks * ms, p->v_pack_ticks * ms, p->k_blocks, p->v_blocks);
     printf("TORQ_CALLS phase=%s q4_gemm=%lu q4_gemv=%lu q6_gemm=%lu q6_gemv=%lu "
            "attention=%lu attention_rows=%lu attention_batches=%lu "
            "q4_scale_tiles=%lu q6_scale_tiles=%lu\n",
@@ -196,7 +207,10 @@ static int check_fixture(struct options opts)
 
 int main(int argc, char **argv)
 {
-    struct options opts = {1, 1, 1, 1, 1, 0, 1};
+    struct options opts = {
+        .prepack = 1, .gemm = 1, .cache = 1, .stream = 1, .shared_q4 = 1,
+        .gqa_rows = 1, .q6_mode = 1, .transpose_k = 1, .pack_v = 1
+    };
     while (argc > 1) {
         const char *arg = argv[argc - 1];
         if (!strcmp(arg, "--no-prepack"))
@@ -209,8 +223,19 @@ int main(int argc, char **argv)
             opts.stream = 0;
         else if (!strcmp(arg, "--q4-serial"))
             opts.shared_q4 = 0;
-        else if (!strcmp(arg, "--gqa-serial"))
-            opts.gqa_rows = 0;
+        else if (!strcmp(arg, "--q6-stock") || !strcmp(arg, "--q6-serial")) {
+            int mode = !strcmp(arg, "--q6-stock") ? 0 : -1;
+            if (opts.q6_mode != 1 && opts.q6_mode != mode) {
+                puts("TORQ: select either --q6-stock or --q6-serial");
+                return 1;
+            }
+            opts.q6_mode = mode;
+        } else if (!strcmp(arg, "--gqa-serial"))
+            opts.gqa_rows = opts.transpose_k = opts.pack_v = 0;
+        else if (!strcmp(arg, "--no-k-transpose"))
+            opts.transpose_k = 0;
+        else if (!strcmp(arg, "--no-v-pack"))
+            opts.pack_v = 0;
         else if (!strcmp(arg, "--profile"))
             opts.profile = 1;
         else
@@ -233,7 +258,8 @@ int main(int argc, char **argv)
         puts("usage: a210-rvv-bench model.gguf torq-tile [2-96 tokens | 256+1] [options]");
         puts("       a210-rvv-bench --check [options]");
         puts("options: --no-gemm --no-scale-cache --no-gemv-stream --no-prepack");
-        puts("         --q4-serial --gqa-serial --profile (generation only)");
+        puts("         --q4-serial [--q6-stock | --q6-serial] --gqa-serial");
+        puts("         --no-k-transpose --no-v-pack --profile (generation only)");
         return 1;
     }
     enum { max_tokens = 96, prompt_len = 256 };

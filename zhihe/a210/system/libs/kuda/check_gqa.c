@@ -2,6 +2,8 @@
 #include <kuda.h>
 #include <stdint.h>
 #include <stdio.h>
+#include "profile.h"
+#include "tile_attention_rvv.h"
 #include "toqr.h"
 
 #define CHECK(call) do { \
@@ -16,7 +18,7 @@ static CUresult launch(CUfunction fn, CUdeviceptr q, CUdeviceptr k, CUdeviceptr 
                        CUdeviceptr out, int heads, int kv, int hd, int plen, int limit,
                        int rows, int block)
 {
-    float scale = 0.125f;
+    float scale = hd == 128 ? 0.08838834765f : 0.125f;
     void *args[] = {&q, &k, &v, &out, &heads, &kv, &hd, &plen, &limit, &scale};
     return kuLaunchKernel(fn, rows * heads, 1, 1, block, 1, 1, 0, NULL, args, NULL);
 }
@@ -25,12 +27,13 @@ static void fill(float *data, int count, uint32_t *state)
 {
     for (int i = 0; i < count; ++i) {
         *state = *state * UINT32_C(1664525) + UINT32_C(1013904223);
-        data[i] = ((int)(*state >> 24) - 128) / 128.0f;
+        /* Non-dyadic inputs exercise the change in FP32 summation order. */
+        data[i] = ((int)(*state >> 24) - 128) / 129.0f;
     }
 }
 
 static int check_case(CUfunction decode, CUfunction prefill, int heads, int kv, int hd,
-                      int pos0, int rows)
+                      int pos0, int rows, int overwrite, float *max_error)
 {
     /* Keep only one row of each result on the host, off the task stack. */
     static float data[16 * 128], reference[16 * 128];
@@ -45,32 +48,43 @@ static int check_case(CUfunction decode, CUfunction prefill, int heads, int kv, 
     CHECK(kuMemAlloc(&out, rows * qb));
     CHECK(kuMemAlloc(&ref, qb));
     uint32_t state = 47;
-    for (int p = 0; p < limit; ++p) {
-        fill(data, kd, &state);
-        CHECK(kuMemcpyHtoD(k + p * kb, data, kb));
-        fill(data, kd, &state);
-        /* Only the last query may see this marker, in every KV group. */
-        for (int h = 0; h < kv; ++h)
-            data[h * hd] = p == limit - 1 ? 1.0f : 0.0f;
-        CHECK(kuMemcpyHtoD(v + p * kb, data, kb));
-    }
     for (int t = 0; t < rows; ++t) {
         fill(data, qd, &state);
         CHECK(kuMemcpyHtoD(q + t * qb, data, qb));
     }
-    CHECK(kuMemsetD8(out, 0xff, rows * qb));
-    CHECK(launch(prefill, q, k, v, out, heads, kv, hd, plen, limit, rows, 64));
-    for (int t = 0; t < rows; ++t) {
-        CHECK(launch(decode, q + t * qb, k, v, ref, heads, kv, hd, plen + t, limit, 1, 256));
-        CHECK(kuMemcpyDtoH(reference, ref, qb));
-        CHECK(kuMemcpyDtoH(data, out + t * qb, qb));
-        for (int i = 0; i < qd; ++i) {
-            float diff = data[i] - reference[i];
-            int causal = t == rows - 1 ? data[i] > 0.0f : data[i] == 0.0f;
-            if (!(diff >= -2e-5f && diff <= 2e-5f) || (i % hd == 0 && !causal)) {
-                printf("TORQ GQA mismatch T=%d pos=%d i=%d got=%g expected=%g\n",
-                       rows, pos0 + t, i, (double)data[i], (double)reference[i]);
-                return 1;
+    /* Keep Q, addresses and lengths fixed. Replace K alone, then V alone,
+     * so a stale transposed key or packed value fails against row decode. */
+    for (int pass = 0; pass < (overwrite ? 3 : 1); ++pass) {
+        for (int p = 0; p < limit; ++p) {
+            if (pass != 2) {
+                fill(data, kd, &state);
+                CHECK(kuMemcpyHtoD(k + p * kb, data, kb));
+            }
+            if (pass != 1) {
+                fill(data, kd, &state);
+                /* Only the last query may see this marker, in every KV group. */
+                for (int h = 0; h < kv; ++h)
+                    data[h * hd] = p == limit - 1 ? 1.0f : 0.0f;
+                CHECK(kuMemcpyHtoD(v + p * kb, data, kb));
+            }
+        }
+        CHECK(kuMemsetD8(out, 0xff, rows * qb));
+        CHECK(launch(prefill, q, k, v, out, heads, kv, hd, plen, limit, rows, 64));
+        for (int t = 0; t < rows; ++t) {
+            CHECK(launch(decode, q + t * qb, k, v, ref, heads, kv, hd, plen + t, limit, 1, 256));
+            CHECK(kuMemcpyDtoH(reference, ref, qb));
+            CHECK(kuMemcpyDtoH(data, out + t * qb, qb));
+            for (int i = 0; i < qd; ++i) {
+                float diff = data[i] - reference[i];
+                float error = diff < 0 ? -diff : diff;
+                int causal = t == rows - 1 ? data[i] > 0.0f : data[i] == 0.0f;
+                if (!(error <= 2e-5f) || (i % hd == 0 && !causal)) {
+                    printf("TORQ GQA mismatch pass=%d T=%d pos=%d i=%d got=%g expected=%g\n",
+                           pass, rows, pos0 + t, i, (double)data[i], (double)reference[i]);
+                    return 1;
+                }
+                if (error > *max_error)
+                    *max_error = error;
             }
         }
     }
@@ -108,18 +122,49 @@ static int check_case(CUfunction decode, CUfunction prefill, int heads, int kv, 
     return 0;
 }
 
-static int check_module(void)
+static int check_module(int kt, int vp, float *max_error)
 {
     CUmodule module;
     CUfunction decode, prefill;
     CHECK(kuModuleLoad(&module, TOQR_LLAMA_PATH));
     CHECK(kuModuleGetFunction(&decode, module, "attention_decode_gqa"));
     CHECK(kuModuleGetFunction(&prefill, module, "attention_prefill_gqa_rows"));
-    if (check_case(decode, prefill, 4, 4, 64, 0, 2) ||
-        check_case(decode, prefill, 6, 2, 37, 13, 3) ||
-        check_case(decode, prefill, 16, 8, 128, 248, 8) ||
-        check_case(decode, prefill, 4, 2, 128, 0, 7))
-        return 1;
+    static const struct {
+        int heads, kv, hd, pos0, rows, overwrite;
+    } cases[] = {
+        {4, 4, 64, 0, 2, 0},
+        {6, 2, 37, 15, 3, 0}, /* first query has exactly 16 visible keys */
+        {2, 1, 128, TORQ_GQA_LIMIT - 4, 4, 0},
+        /* A second query panel, then a V tail with lengths [0,0,1,1]
+         * in the last four-query tile, then a short final block. */
+        {8, 2, 37, TORQ_GQA_BLOCK - 5, 5, 0},
+        {4, 2, 128, TORQ_GQA_BLOCK + 1 - 6, 6, 0},
+        {4, 2, 128, TORQ_GQA_BLOCK - 1 - 7, 7, 0},
+        {16, 8, 128, 248, 8, 1}, /* Qwen3-0.6B, 4 KiB KV stride */
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); ++i) {
+        struct torq_phase phases[2] = {0};
+        int generated = 0;
+        torq_profile_set(phases, &generated);
+        int failed = check_case(decode, prefill, cases[i].heads, cases[i].kv, cases[i].hd,
+                                cases[i].pos0, cases[i].rows, cases[i].overwrite, max_error);
+        torq_profile_set(NULL, NULL);
+        if (failed)
+            return 1;
+        /* The Qwen3 case fits all 16 queries in one panel per KV head.
+         * The three passes and their single-row references must pack each
+         * selected block exactly three times in total. */
+        if (cases[i].overwrite) {
+            unsigned long panels = 3UL * cases[i].kv;
+            int k_last = cases[i].pos0, v_last = cases[i].pos0 + cases[i].rows - 1;
+            if (phases[0].k_blocks != kt * panels * (1 + k_last / TORQ_GQA_BLOCK) ||
+                phases[0].v_blocks != vp * panels * (1 + v_last / TORQ_GQA_BLOCK)) {
+                printf("TORQ GQA block mismatch K=%lu V=%lu\n",
+                       phases[0].k_blocks, phases[0].v_blocks);
+                return 1;
+            }
+        }
+    }
     CHECK(kuModuleUnload(module));
     return 0;
 }
@@ -131,10 +176,23 @@ int torq_check_gqa(void)
     CHECK(kuInit(0));
     CHECK(kuDeviceGet(&dev, 0));
     CHECK(kuCtxCreate(&ctx, 0, dev));
-    int result = check_module();
+    int result = 0;
+    float max_error = 0;
+    for (int mode = 0; mode < 4; ++mode) {
+        int kt = mode & 1, vp = mode >> 1;
+        float error = 0;
+        torq_gqa_layout(kt, vp);
+        result = check_module(kt, vp, &error);
+        printf("TORQ_GQA_LAYOUT k_transpose=%d v_pack=%d max_error=%g\n", kt, vp, (double)error);
+        if (result)
+            break;
+        if (error > max_error)
+            max_error = error;
+    }
+    torq_gqa_layout(1, 1);
     /* The context owns any allocations left by an early failure. */
     CHECK(kuCtxDestroy(ctx));
     if (!result)
-        puts("TORQ_GQA_OK cases=4 rows=20");
+        printf("TORQ_GQA_OK cases=7 rows=35 layouts=4 max_error=%g\n", (double)max_error);
     return result;
 }

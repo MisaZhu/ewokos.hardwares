@@ -14,6 +14,8 @@ struct torq_phase {
     struct torq_cost q4, q6;
     uint64_t attention_ticks;
     uint64_t qk_ticks, softmax_ticks, pv_ticks;
+    uint64_t k_pack_ticks, v_pack_ticks;
+    unsigned long k_blocks, v_blocks;
     unsigned long attention_calls, attention_rows, attention_batches;
 };
 

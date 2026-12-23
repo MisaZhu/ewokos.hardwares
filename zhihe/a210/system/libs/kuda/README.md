@@ -40,6 +40,13 @@ Eight tokens therefore need two passes over these weights. A single row
 uses the original kernel. The build keeps TORQ-Tile's packing, GEMM driver
 and public interface and leaves the fetched sources untouched.
 
+Q6_K also uses the TORQ-Tile 4×1VL driver. For each 16-weight group,
+the RVV loop loads the low nibbles, high bits and FP32 scales once for
+two to four rows. It centers the codes at zero, accumulates two sets
+of eight products in INT16 and widens to INT32 before combining them.
+The single-row kernel is unchanged. `--q6-stock` restores the library's
+row pairs. `--q6-serial` runs one row at a time within the same GEMM.
+
 The conversion scratch limit is 256 KiB. Suballocations, oversized groups
 and scratch allocation failures keep the per-tile RVV packing path.
 TORQ also caches FP32 scale data for whole prepacked matrices in upload
@@ -97,15 +104,14 @@ two-layer Llama fixture against an independent INT8-activation
 reference. Both commands exercise raw and prepacked GEMM, tails, embedding
 reads and cache invalidation. They compare all 768 logits from three
 single-token steps against one three-token call. Flags select the fixture's
-execution mode. The standalone operator checks always exercise both paths.
-They include extreme activation and weight codes and compare the shared
-and serial paths on complete and partial panels.
+execution mode. The standalone checks exercise all three Q6_K modes,
+including extreme activation and weight codes and partial panels.
 
 ```text
 TORQ_VEC_ADD_OK vec_add count=259 launches=2
 TORQ_GRAPH_OK
 TORQ_QUANT_GEMV_OK formats=2 cases=4 rows=17
-TORQ_GQA_OK cases=4 rows=20
+TORQ_GQA_OK cases=7 rows=35 layouts=4
 TORQ_LLAMA_FIXTURE_OK positions=3 vocab=256
 ```
 
@@ -194,34 +200,55 @@ row `t` uses positions `[0, plen + t)`. A module without this entry keeps
 the per-token launches. Soft-capped attention and prefixes exceeding
 2,048 positions keep the existing dispatch.
 
-TORQ groups up to four queries sharing a KV head. Each key or value vector
-in the common prefix feeds four independent accumulators on full tiles.
-Each query then consumes only its visible part of the diagonal. A 32 KiB
-score buffer belongs to the module and is reused across synchronous
-launches until unload. The final prompt token and decode use single-row
-attention. `--gqa-serial` omits the optional entry and restores the
-per-call scratch allocation. Both modes use TORQ-Tile's RVV exponential.
+For `plen >= 16` and head widths up to 128, TORQ groups up to 16 queries
+per KV head. It stages one block of up to 48 positions at a time.
+
+- Transpose the common K prefix to [feature, position]. TORQ-Tile's
+  8×3VL FP32 SGEMM computes independent positions in adjacent RVV lanes.
+  Each query consumes only its visible entries on the causal diagonal.
+- Pack V as [position, feature] for one head. On Qwen3-0.6B, the inner
+  value loop stride falls from 4 KiB to 512 bytes. It carries partial
+  sums in output order and normalizes once, after the last block.
+
+Each module reuses 32 KiB for scores and up to 32 KiB for queries and one
+shared K/V block. It repacks from the current KV cache on every launch.
+Short prefixes and wider heads use the four-query path. The final prompt
+token and decode use single-row attention without packing. All paths use
+TORQ-Tile's RVV exponential.
+
+Compare the previous four-query baseline, the new defaults and a row-wise
+reference in the same image. The reference omits the optional GQA entry.
 
 ```sh
 /bin/a210-rvv-bench --check
-/bin/a210-rvv-bench /models/model.gguf torq-tile 256+1 --gqa-serial --profile
+/bin/a210-rvv-bench /models/model.gguf torq-tile 256+1 --no-k-transpose --no-v-pack --q6-stock --profile
 /bin/a210-rvv-bench /models/model.gguf torq-tile 256+1 --profile
+/bin/a210-rvv-bench /models/model.gguf torq-tile 256+1 --gqa-serial --q6-serial --profile
 ```
 
-The direct GQA tests compare all outputs against single-row KUDA launches,
-including a 248-token prefix, an irregular head width, short tiles and a
-last-position marker that earlier queries must never see. Check that
-`TORQ_IDS` match before comparing timings on the same hart.
+The direct GQA tests compare all four layouts with single-row KUDA launches
+(absolute tolerance 2e-5). They check a 248-token prefix with in-place K
+and V updates, uneven head widths, block boundaries, 2,048 positions and
+future-token isolation. The transposed dot products change FP32 summation
+order. Check both `TORQ_IDS` on the same hart before comparing timings.
 
 With eight-token batches, each layer uses 32 batched launches for the
 first 255 prompt tokens and one single-row launch for the final token.
 `TORQ_CALLS` reports actual launches in `attention`, total token rows in
 `attention_rows` and multi-row launches in `attention_batches`.
-`TORQ_ATTN` breaks down `attention_ms` into query-key dot products
-(`qk_ms`), normalization (`softmax_ms`) and weighted values (`pv_ms`).
-Setup and counter reads can leave a residual. Use the prefill
-`attention_ms` median for the attention target. Omit `--profile` on
-both commands for throughput measurements.
+`TORQ_KV` reports the layout switches. `TORQ_ATTN` splits `attention_ms`
+into query staging and key transposition (`k_pack_ms`), dot products and
+maxima (`qk_ms`), normalization (`softmax_ms`), value staging (`v_pack_ms`)
+and weighted sums (`pv_ms`). The total includes setup and counter overhead.
+`k_blocks` and `v_blocks` count actual packed blocks and stay zero in decode.
+`TORQ_Q6` counts shared panels and rows. Each three- or four-row panel saves
+one weight pass relative to the stock pairs. Actual DRAM traffic also
+depends on the cache.
+
+Disable K transposition and V packing independently with `--no-k-transpose`
+and `--no-v-pack`. Use `--q6-stock` for the GQA comparison and change only
+the Q6_K switch for the projection comparison. Compare median prefill
+`attention_ms` and `q6k_ms`. Omit `--profile` for throughput measurements.
 
 ### Isolate Q4_K weight sharing and profile both phases
 

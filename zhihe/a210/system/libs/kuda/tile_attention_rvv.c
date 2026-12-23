@@ -6,6 +6,7 @@
 #include <stdint.h>
 
 #include "src/common/tqt_math_rvv.h"
+#include "src/gemm/gemm_f32_f32/sgemm_f32_f32_f32/tqt_sgemm_f32_f32_f32_8x3vl_rvv.h"
 #include "profile.h"
 #include "tile_attention_rvv.h"
 
@@ -173,6 +174,64 @@ static void score_tile(struct query *r, size_t count, const float *keys,
     }
 }
 
+static inline size_t smaller(size_t a, size_t b)
+{
+    return a < b ? a : b;
+}
+
+static void copy_head(float *dst, const float *src, size_t hd)
+{
+    for (size_t i = 0, vl; i < hd; i += vl) {
+        vl = __riscv_vsetvl_e32m4(hd - i);
+        __riscv_vse32_v_f32m4(dst + i, __riscv_vle32_v_f32m4(src + i, vl), vl);
+    }
+}
+
+/* Q [queries,hd] times K [hd,history]. Read one contiguous head from the
+ * public KV cache at a time. The strided stores stay in a small local block.
+ * Each SGEMM lane then accumulates one token without a horizontal dot sum. */
+static void score_blocks(struct query *r, size_t count, const float *keys,
+                         size_t stride, size_t hd, float scale, size_t pitch,
+                         float *q, float *block, struct torq_phase *phase, uint64_t *start)
+{
+    const size_t common = r[0].length;
+    for (size_t j = 0; j < count; ++j)
+        copy_head(q + j * hd, r[j].q, hd);
+    for (size_t pos = 0; pos < common; pos += TORQ_GQA_BLOCK) {
+        size_t n = smaller(TORQ_GQA_BLOCK, common - pos);
+        for (size_t p = 0; p < n; ++p) {
+            const float *src = keys + (pos + p) * stride;
+            for (size_t i = 0, vl; i < hd; i += vl) {
+                vl = __riscv_vsetvl_e32m4(hd - i);
+                vfloat32m4_t row = __riscv_vle32_v_f32m4(src + i, vl);
+                __riscv_vsse32_v_f32m4(block + i * n + p, n * sizeof(float), row, vl);
+            }
+        }
+        if (phase) {
+            ++phase->k_blocks;
+            record_part(start, &phase->k_pack_ticks);
+        }
+        tqt_run_sgemm_f32_f32_f32_8x3vl_rvv(count, n, hd, q, hd, 0, block, n, 0,
+                                              NULL, 0, r[0].scores + pos, pitch, scale, 0.0f);
+        if (phase) record_part(start, &phase->qk_ticks);
+    }
+    for (size_t j = 0; j < count; ++j) {
+        const size_t lanes = __riscv_vsetvl_e32m4(common);
+        vfloat32m4_t maxima = __riscv_vfmv_v_f_f32m4(-FLT_MAX, lanes);
+        for (size_t p = 0, vl; p < common; p += vl) {
+            vl = __riscv_vsetvl_e32m4(common - p);
+            vfloat32m4_t s = __riscv_vle32_v_f32m4(r[j].scores + p, vl);
+            maxima = __riscv_vfmax_vv_f32m4_tu(maxima, maxima, s, vl);
+        }
+        vfloat32m1_t seed = __riscv_vfmv_s_f_f32m1(-FLT_MAX, 1);
+        vfloat32m1_t peak = __riscv_vfredmax_vs_f32m4_f32m1(maxima, seed, lanes);
+        r[j].peak = __riscv_vfmv_f_s_f32m1_f32(peak);
+        /* Only the shared history is rectangular. Do not touch future K. */
+        for (size_t p = common; p < r[j].length; ++p)
+            score(r + j, p, scale * dot(r[j].q, keys + p * stride, hd));
+    }
+}
+
 static inline void finish_values(const struct query *r, const float *v, size_t stride,
                                  size_t common, size_t i, size_t vl, vfloat32m4_t acc)
 {
@@ -183,13 +242,20 @@ static inline void finish_values(const struct query *r, const float *v, size_t s
 }
 
 static inline __attribute__((always_inline))
-void value_tile(const struct query *r, size_t count, const float *v, size_t stride, size_t hd)
+void value_tile(const struct query *r, size_t count, const float *v, size_t stride,
+                size_t hd, int carry)
 {
     const size_t common = r[0].length;
     for (size_t i = 0, vl; i < hd; i += vl) {
         vl = __riscv_vsetvl_e32m4(hd - i);
         vfloat32m4_t a = __riscv_vfmv_v_f_f32m4(0.0f, vl);
         vfloat32m4_t b = a, c = a, d = a;
+        if (carry) {
+            a = __riscv_vle32_v_f32m4(r[0].out + i, vl);
+            if (count > 1) b = __riscv_vle32_v_f32m4(r[1].out + i, vl);
+            if (count > 2) c = __riscv_vle32_v_f32m4(r[2].out + i, vl);
+            if (count > 3) d = __riscv_vle32_v_f32m4(r[3].out + i, vl);
+        }
         for (size_t p = 0; p < common; ++p) {
             vfloat32m4_t value = __riscv_vle32_v_f32m4(v + p * stride + i, vl);
             a = __riscv_vfmacc_vf_f32m4(a, r[0].scores[p], value, vl);
@@ -204,40 +270,95 @@ void value_tile(const struct query *r, size_t count, const float *v, size_t stri
     }
 }
 
+/* Visit V in token order, packing each KV head once per query panel.
+ * Keep unnormalised partial sums in the destination between blocks. */
+static void value_blocks(const struct query *r, size_t count, const float *v,
+                         size_t stride, size_t hd, float *block,
+                         struct torq_phase *phase, uint64_t *start)
+{
+    const size_t history = r[count - 1].length;
+    for (size_t pos = 0; pos < history; pos += TORQ_GQA_BLOCK) {
+        size_t n = smaller(TORQ_GQA_BLOCK, history - pos);
+        for (size_t p = 0; p < n; ++p)
+            copy_head(block + p * hd, v + (pos + p) * stride, hd);
+        if (phase) {
+            ++phase->v_blocks;
+            record_part(start, &phase->v_pack_ticks);
+        }
+        for (size_t j = 0; j < count; j += TORQ_GQA_TILE) {
+            struct query part[TORQ_GQA_TILE];
+            size_t rows = smaller(TORQ_GQA_TILE, count - j);
+            for (size_t t = 0; t < rows; ++t) {
+                const struct query *src = r + j + t;
+                part[t].out = src->out;
+                part[t].scores = src->scores + pos;
+                part[t].length = pos < src->length ? smaller(n, src->length - pos) : 0;
+                part[t].inv_sum = pos + n == history ? src->inv_sum : 1.0f;
+            }
+            if (rows == TORQ_GQA_TILE)
+                value_tile(part, TORQ_GQA_TILE, block, hd, hd, pos != 0);
+            else
+                value_tile(part, rows, block, hd, hd, pos != 0);
+        }
+        if (phase) record_part(start, &phase->pv_ticks);
+    }
+}
+
 void torq_tile_gqa_rows(const float *q, const float *k, const float *v, float *out,
                         int heads, int kv_heads, int hd, int plen, int rows,
-                        float scale, float *scores)
+                        float scale, struct torq_gqa_workspace *work)
 {
     const size_t group = heads / kv_heads, stride = (size_t)kv_heads * hd;
     const size_t queries = group * rows, pitch = plen + rows - 1;
+    const int eligible = plen >= 16 && hd <= TORQ_GQA_HD;
+    const int transpose = eligible && work->transpose_k;
+    const int pack = eligible && work->pack_v;
+    size_t limit = TORQ_GQA_TILE;
+    float *block = NULL;
+    if (transpose || pack) {
+        /* Fit up to 16 queries into the original 32 KiB score budget. */
+        limit = smaller(TORQ_GQA_QUERIES, TORQ_GQA_TILE * TORQ_GQA_LIMIT / pitch);
+        limit -= limit % TORQ_GQA_TILE;
+        block = work->extra + TORQ_GQA_QUERIES * TORQ_GQA_HD;
+    }
     struct torq_phase *phase = torq_profile_current();
     /* Flatten (token, query head within group) so even short batches share
      * a KV head. The scratch footprint is independent of the head count. */
     for (int h = 0; h < kv_heads; ++h) {
         size_t base = (size_t)h * hd;
-        for (size_t first = 0; first < queries; first += TORQ_GQA_TILE) {
-            struct query r[TORQ_GQA_TILE];
-            size_t count = queries - first;
-            if (count > TORQ_GQA_TILE)
-                count = TORQ_GQA_TILE;
+        for (size_t first = 0; first < queries; first += limit) {
+            struct query r[TORQ_GQA_QUERIES];
+            size_t count = smaller(queries - first, limit);
             for (size_t j = 0; j < count; ++j) {
                 size_t token = (first + j) / group;
                 size_t head = h * group + (first + j) % group;
                 size_t offset = (token * heads + head) * hd;
-                r[j] = (struct query){q + offset, scores + j * pitch, out + offset,
+                r[j] = (struct query){q + offset, work->scores + j * pitch, out + offset,
                                       plen + token, -FLT_MAX, 0.0f};
             }
             uint64_t start = phase ? fine_cnt_read() : 0;
-            score_tile(r, count, k + base, stride, hd, scale);
+            if (transpose)
+                score_blocks(r, count, k + base, stride, hd, scale, pitch,
+                             work->extra, block, phase, &start);
+            else
+                for (size_t j = 0; j < count; j += TORQ_GQA_TILE)
+                    score_tile(r + j, smaller(TORQ_GQA_TILE, count - j), k + base, stride, hd, scale);
             if (phase) record_part(&start, &phase->qk_ticks);
             for (size_t j = 0; j < count; ++j)
                 r[j].inv_sum = 1.0f / softmax_weights(r[j].scores, r[j].length, r[j].peak);
             if (phase) record_part(&start, &phase->softmax_ticks);
-            if (count == TORQ_GQA_TILE)
-                value_tile(r, TORQ_GQA_TILE, v + base, stride, hd);
-            else
-                value_tile(r, count, v + base, stride, hd);
-            if (phase) record_part(&start, &phase->pv_ticks);
+            if (pack) {
+                value_blocks(r, count, v + base, stride, hd, block, phase, &start);
+            } else {
+                for (size_t j = 0; j < count; j += TORQ_GQA_TILE) {
+                    size_t n = smaller(TORQ_GQA_TILE, count - j);
+                    if (n == TORQ_GQA_TILE)
+                        value_tile(r + j, TORQ_GQA_TILE, v + base, stride, hd, 0);
+                    else
+                        value_tile(r + j, n, v + base, stride, hd, 0);
+                }
+                if (phase) record_part(&start, &phase->pv_ticks);
+            }
         }
     }
 }

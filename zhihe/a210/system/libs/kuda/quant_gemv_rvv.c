@@ -156,6 +156,7 @@ void torq_configure(int prepack, int cache_scales, int stream_gemv)
     cache_enabled = cache_scales;
     stream_enabled = stream_gemv;
     torq_q4_reset();
+    torq_q6_reset();
     stats = (struct torq_pack_stats){0};
 }
 
