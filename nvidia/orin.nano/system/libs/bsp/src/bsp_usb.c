@@ -1,9 +1,10 @@
 /* Tegra234 XUSB host glue for the Orin Nano devkit.
  *
- * bsp_xusb.c powers the XUSB block via BPMP and brings the USB2-1 pad up
- * (onboard hub -> USB-A ports).  This layer takes the xHCI register file
- * over with HCRST and reuses the shared EwokOS USB enumeration, HID, hub
- * and mass-storage policy.  Polled: no IRQ registration yet.
+ * bsp_xusb.c powers the XUSB block via BPMP and brings USB2/USB3 host PHYs
+ * up (onboard hub on USB2-1/USB3-0 -> USB-A ports).  This layer takes the
+ * xHCI register file over with HCRST and reuses the shared EwokOS USB
+ * enumeration, HID, hub and mass-storage policy.  Polled: no IRQ
+ * registration yet.
  */
 #include <usb/bsp_usb.h>
 #include <bsp/bsp_xusb.h>
@@ -100,10 +101,9 @@ static void port_note_success(int port) {
     _port_backoff_ms[port] = 0;
 }
 
-/* One-shot dump of every root port's PORTSC.  This board routes only the
- * USB2-1 pad (onboard hub -> USB-A); the remaining xHCI root ports are not
- * routed, yet one of them (port 6) reports CCS=1 with nothing attached.  SDHCI
- * PORTSC: bit0 CCS, bit1 PED, bits 13:10 port speed. */
+/* One-shot dump of every root port's PORTSC.  Tegra234 exposes USB3 root
+ * ports first (1..4) and USB2 next (5..8); all four USB2 and USB3 pads are
+ * routed by bsp_xusb.  PORTSC: bit0 CCS, bit1 PED, bits 13:10 port speed. */
 static bool _ports_dumped = false;
 static void dump_root_ports(void) {
     if (_ports_dumped)
@@ -123,6 +123,7 @@ typedef struct {
     bool transport_failed;
     bsp_usb_dev_t* dev;
     uint8_t iface_num;
+    uint8_t lun;
     uint8_t ep_in;
     uint8_t ep_out;
     uint16_t mps_in;
@@ -296,7 +297,10 @@ bsp_usb_dev_t* bsp_usb_device_attach(int root_port, int speed,
     if (xhci_device_attach(&_xhc, hc_port, speed_to_xhci(speed),
             parent_hub != NULL ? &parent_hub->xdev : NULL, hub_port,
             &dev->xdev) != 0) {
-        port_note_failure(root_port);
+        /* A child failure is isolated to the hub port; quarantining the
+         * root port here would tear down a working hub and all siblings. */
+        if (parent_hub == NULL)
+            port_note_failure(root_port);
         klog("bsp_usb: xhci attach failed port=%d speed=%d\n",
                 root_port, speed);
         return NULL;
@@ -334,6 +338,11 @@ int bsp_usb_device_configure_hub(bsp_usb_dev_t* dev, int num_ports) {
 
     if (dev == NULL || !dev->used)
         return -1;
+    if (speed_from_xhci(dev->xdev.speed) >= BSP_USB_SPEED_SUPER) {
+        /* SuperSpeed hubs have no TT; their hub descriptor is 0x2A/12
+         * (already fetched by usbhostd) and must not be queried as 0x29. */
+        return xhci_configure_hub(&dev->xdev, num_ports, 0, false);
+    }
     memset(&dd, 0, sizeof(dd));
     memset(&setup, 0, sizeof(setup));
     setup.bmRequestType = USB_REQTYPE_STD_IN;
@@ -453,14 +462,15 @@ int bsp_usb_ep_clear_halt(bsp_usb_dev_t* dev, uint8_t ep_addr) {
 #define MSC_CBW_TIMEOUT_MS 500u
 /* Device-safe SCSI phases: 256KB READ10 works on this USB2 class; larger
  * WRITE10 phases (>=64KB) wedge the bridge, so writes stay at 32KB.
- * The USBMSC control API batches multiple device phases per IPC request. */
-#define MSC_READ_STEP_SECTORS 512u
-#define MSC_WRITE_STEP_SECTORS 64u
-#define MSC_MAX_READ_SECTORS 2048u
-#define MSC_MAX_WRITE_SECTORS 1024u
-#define MSC_MAX_SECTORS MSC_READ_STEP_SECTORS
+ * The USBMSC control API batches multiple device phases per IPC request.
+ * Limits are in bytes so devices with 2K/4K logical sectors use the same
+ * transfer sizes. */
+#define MSC_READ_STEP_BYTES   (512u * USB_MSC_SECTOR_SIZE)
+#define MSC_WRITE_STEP_BYTES  (64u * USB_MSC_SECTOR_SIZE)
+#define MSC_MAX_READ_BYTES    (2048u * USB_MSC_SECTOR_SIZE)
+#define MSC_MAX_WRITE_BYTES   (1024u * USB_MSC_SECTOR_SIZE)
 #define MSC_DMA_ALIGN 65536u
-static uint8_t _msc_io_buf[MSC_READ_STEP_SECTORS * USB_MSC_SECTOR_SIZE];
+static uint8_t _msc_io_buf[MSC_READ_STEP_BYTES];
 static uint8_t* _msc_dma;
 static uint64_t _msc_dma_phy;
 
@@ -468,7 +478,7 @@ static bool msc_dma_init(void) {
     if (_msc_dma != NULL)
         return true;
     ewokos_addr_t raw = dma_alloc_cached(
-            MSC_MAX_SECTORS * USB_MSC_SECTOR_SIZE + MSC_DMA_ALIGN);
+            MSC_READ_STEP_BYTES + MSC_DMA_ALIGN);
     if (raw == 0)
         return false;
     uint64_t phy = dma_phy_addr(raw);
@@ -583,7 +593,7 @@ static int usb_msc_command(const uint8_t* cdb, uint8_t cdb_len, bool dir_in,
         cbw.dCBWTag = tag;
         cbw.dCBWDataTransferLength = data_len;
         cbw.bmCBWFlags = dir_in ? 0x80u : 0x00u;
-        cbw.bCBWLUN = 0;
+        cbw.bCBWLUN = _msc.lun;
         cbw.bCBWCBLength = cdb_len;
         memcpy(cbw.CBWCB, cdb, cdb_len);
 
@@ -693,16 +703,34 @@ static int msc_attach(bsp_usb_dev_t* dev, uint8_t iface_num,
     }
     _msc.dma = msc_dma_init();
 
-    memset(cdb, 0, sizeof(cdb));
-    cdb[0] = SCSI_OPCODE_INQUIRY;
-    cdb[4] = sizeof(inquiry);
-    memset(inquiry, 0, sizeof(inquiry));
-    if (usb_msc_command(cdb, 6, true, inquiry, 0, sizeof(inquiry)) != 0) {
-        klog("bsp_usb: msc inquiry_failed\n");
-        memset(&_msc, 0, sizeof(_msc));
-        return -1;
-    }
-    {
+    /* Multi-LUN devices (e.g. phones with a virtual CD at LUN0) expose
+     * their usable storage on another LUN; probe every LUN and pick the
+     * largest capacity with a supported logical sector size. */
+    usb_setup_pkt_t setup;
+    memset(&setup, 0, sizeof(setup));
+    setup.bmRequestType = USB_REQTYPE_CLASS_IFACE_IN;
+    setup.bRequest = USB_MSC_REQ_GET_MAX_LUN;
+    setup.wIndex = iface_num;
+    setup.wLength = 1;
+    uint8_t max_lun = 0;
+    if (bsp_usb_control_xfer(dev, &setup, &max_lun, true) < 0)
+        max_lun = 0;
+    if (max_lun > 15)
+        max_lun = 15;
+
+    uint8_t best_lun = 0;
+    uint32_t best_count = 0;
+    uint32_t best_size = 0;
+    for (uint32_t lun = 0; lun <= max_lun; ++lun) {
+        _msc.lun = (uint8_t)lun;
+        memset(cdb, 0, sizeof(cdb));
+        cdb[0] = SCSI_OPCODE_INQUIRY;
+        cdb[4] = sizeof(inquiry);
+        memset(inquiry, 0, sizeof(inquiry));
+        if (usb_msc_command(cdb, 6, true, inquiry, 0, sizeof(inquiry)) != 0) {
+            klog("bsp_usb: msc lun=%u inquiry_failed\n", lun);
+            continue;
+        }
         int ready = -1;
         for (int i = 0; i < 20; ++i) {
             ready = usb_msc_test_unit_ready();
@@ -711,30 +739,41 @@ static int msc_attach(bsp_usb_dev_t* dev, uint8_t iface_num,
             usleep(100000);
         }
         if (ready != 0) {
-            klog("bsp_usb: msc not_ready\n");
-            memset(&_msc, 0, sizeof(_msc));
-            return -1;
+            klog("bsp_usb: msc lun=%u not_ready\n", lun);
+            continue;
+        }
+        memset(cdb, 0, sizeof(cdb));
+        cdb[0] = SCSI_OPCODE_READ_CAPACITY10;
+        memset(capacity, 0, sizeof(capacity));
+        if (usb_msc_command(cdb, 10, true, capacity, 0, sizeof(capacity)) != 0) {
+            klog("bsp_usb: msc lun=%u read_capacity_failed\n", lun);
+            continue;
+        }
+        uint32_t count = be32(capacity) + 1u;
+        uint32_t size = be32(capacity + 4);
+        if (size < USB_MSC_SECTOR_SIZE || size > 4096u ||
+                (size & (size - 1u)) != 0) {
+            klog("bsp_usb: msc lun=%u unsupported_sector_size=%u\n",
+                    lun, size);
+            continue;
+        }
+        if (count > best_count) {
+            best_count = count;
+            best_size = size;
+            best_lun = (uint8_t)lun;
         }
     }
-
-    memset(cdb, 0, sizeof(cdb));
-    cdb[0] = SCSI_OPCODE_READ_CAPACITY10;
-    memset(capacity, 0, sizeof(capacity));
-    if (usb_msc_command(cdb, 10, true, capacity, 0, sizeof(capacity)) != 0) {
-        klog("bsp_usb: msc read_capacity_failed\n");
+    if (best_count == 0) {
+        klog("bsp_usb: msc no usable lun\n");
         memset(&_msc, 0, sizeof(_msc));
         return -1;
     }
-    _msc.sector_count = be32(capacity) + 1u;
-    _msc.sector_size = be32(capacity + 4);
-    if (_msc.sector_size != USB_MSC_SECTOR_SIZE) {
-        klog("bsp_usb: msc unsupported_sector_size=%u\n", _msc.sector_size);
-        memset(&_msc, 0, sizeof(_msc));
-        return -1;
-    }
+    _msc.lun = best_lun;
+    _msc.sector_count = best_count;
+    _msc.sector_size = best_size;
     _msc.ready = true;
-    klog("bsp_usb: msc ready sectors=%u size=%u\n",
-            _msc.sector_count, _msc.sector_size);
+    klog("bsp_usb: msc ready lun=%u sectors=%u size=%u\n",
+            _msc.lun, _msc.sector_count, _msc.sector_size);
     _msc_mount_pending = true;
     return 0;
 }
@@ -761,6 +800,8 @@ static void msc_mount_spawn(void) {
 
 int bsp_usb_msc_probe(bsp_usb_dev_t* dev, const uint8_t* cfg, int cfg_len) {
     const usb_iface_desc_t* msc_iface = NULL;
+    const usb_iface_desc_t* cur_iface = NULL;
+    bool in_msc = false;
     uint8_t ep_in = 0, ep_out = 0;
     uint16_t mps_in = 0, mps_out = 0;
 
@@ -773,22 +814,22 @@ int bsp_usb_msc_probe(bsp_usb_dev_t* dev, const uint8_t* cfg, int cfg_len) {
         if (len < 2 || off + len > cfg_len)
             break;
         if (type == USB_DESC_INTERFACE && len >= sizeof(usb_iface_desc_t)) {
-            const usb_iface_desc_t* iface = (const usb_iface_desc_t*)(cfg + off);
-            if (iface->bInterfaceClass == USB_CLASS_MSC &&
-                    iface->bInterfaceProtocol == USB_MSC_PROTO_BBB &&
-                    (iface->bInterfaceSubClass == USB_MSC_SUBCLASS_SCSI ||
-                     iface->bInterfaceSubClass == USB_MSC_SUBCLASS_UFI)) {
-                if (msc_iface == NULL) {
-                    msc_iface = iface;
-                    ep_in = 0;
-                    ep_out = 0;
-                }
-            }
-            else {
-                msc_iface = NULL;
+            cur_iface = (const usb_iface_desc_t*)(cfg + off);
+            in_msc = cur_iface->bInterfaceClass == USB_CLASS_MSC &&
+                    cur_iface->bInterfaceProtocol == USB_MSC_PROTO_BBB &&
+                    (cur_iface->bInterfaceSubClass == USB_MSC_SUBCLASS_SCSI ||
+                     cur_iface->bInterfaceSubClass == USB_MSC_SUBCLASS_UFI);
+            /* Keep the first BOT interface even when a later UAS interface
+             * (subclass 6 / protocol 0x62) appears in the same config; UAS
+             * capable USB3 drives commonly expose both. */
+            if (in_msc && msc_iface == NULL) {
+                msc_iface = cur_iface;
+                ep_in = 0;
+                ep_out = 0;
             }
         }
-        else if (type == USB_DESC_ENDPOINT && msc_iface != NULL &&
+        else if (type == USB_DESC_ENDPOINT && in_msc &&
+                msc_iface == cur_iface &&
                 len >= sizeof(usb_ep_desc_t)) {
             const usb_ep_desc_t* ep = (const usb_ep_desc_t*)(cfg + off);
             if ((ep->bmAttributes & 0x3u) == USB_ENDPOINT_XFER_BULK) {
@@ -824,14 +865,21 @@ bool bsp_usb_msc_attached(bsp_usb_dev_t* dev) {
     return _msc.claimed && _msc.dev == dev;
 }
 
+static uint32_t msc_sector_size(void) {
+    return _msc.sector_size ? _msc.sector_size : USB_MSC_SECTOR_SIZE;
+}
+
 static int usb_msc_read_sectors(uint32_t sector, uint32_t count, proto_t* out) {
     uint8_t cdb[10];
-    uint32_t len = count * USB_MSC_SECTOR_SIZE;
+    uint32_t ss = msc_sector_size();
+    uint32_t max_count = MSC_MAX_READ_BYTES / ss;
+    uint32_t step = MSC_READ_STEP_BYTES / ss;
     uint8_t* buf = _msc.dma ? _msc_dma : _msc_io_buf;
     uint64_t phy = _msc.dma ? _msc_dma_phy : 0;
 
-    if (count == 0 || len > MSC_MAX_READ_SECTORS * USB_MSC_SECTOR_SIZE)
+    if (count == 0 || count > max_count)
         return -1;
+    uint32_t len = count * ss;
     /* One contiguous data factor with a preallocated reply buffer;
      * the inner SCSI phases stream directly into it. */
     PF->reserve(out, len + 4);
@@ -842,9 +890,8 @@ static int usb_msc_read_sectors(uint32_t sector, uint32_t count, proto_t* out) {
     uint8_t* dst = (uint8_t*)out->data + 4;
     uint32_t left = count;
     while (left > 0) {
-        uint32_t n = left > MSC_READ_STEP_SECTORS ?
-                MSC_READ_STEP_SECTORS : left;
-        uint32_t blen = n * USB_MSC_SECTOR_SIZE;
+        uint32_t n = left > step ? step : left;
+        uint32_t blen = n * ss;
         memset(cdb, 0, sizeof(cdb));
         cdb[0] = SCSI_OPCODE_READ10;
         put_be32(cdb + 2, sector);
@@ -868,15 +915,16 @@ static int usb_msc_write_sectors(uint32_t sector, uint32_t count,
         const void* data, int32_t data_len) {
     uint8_t cdb[10];
     const uint8_t* p = (const uint8_t*)data;
+    uint32_t ss = msc_sector_size();
+    uint32_t max_count = MSC_MAX_WRITE_BYTES / ss;
+    uint32_t step = MSC_WRITE_STEP_BYTES / ss;
 
-    if (count == 0 ||
-            count > MSC_MAX_WRITE_SECTORS ||
-            (uint32_t)data_len < count * USB_MSC_SECTOR_SIZE)
+    if (count == 0 || count > max_count ||
+            (uint32_t)data_len < count * ss)
         return -1;
     while (count > 0) {
-        uint32_t n = count > MSC_WRITE_STEP_SECTORS ?
-                MSC_WRITE_STEP_SECTORS : count;
-        uint32_t blen = n * USB_MSC_SECTOR_SIZE;
+        uint32_t n = count > step ? step : count;
+        uint32_t blen = n * ss;
         memset(cdb, 0, sizeof(cdb));
         cdb[0] = SCSI_OPCODE_WRITE10;
         put_be32(cdb + 2, sector);
@@ -915,17 +963,20 @@ int bsp_usb_msc_cntl(vdevice_t* vdev, int from_pid, int cmd,
     case USBMSC_CMD_AUTOMOUNT:
         bsp_usb_set_msc_auto_mount(proto_read_int(in) != 0);
         return 0;
-    case USBMSC_CMD_INFO:
+    case USBMSC_CMD_INFO: {
+        uint32_t ss = msc_sector_size();
         PF->addi(out, _msc.ready ? 1 : 0);
         PF->addi(out, _msc.sector_count);
         PF->addi(out, _msc.sector_size);
-        PF->addi(out, (int)MSC_MAX_READ_SECTORS);
-        PF->addi(out, (int)MSC_MAX_WRITE_SECTORS);
+        PF->addi(out, (int)(MSC_MAX_READ_BYTES / ss));
+        PF->addi(out, (int)(MSC_MAX_WRITE_BYTES / ss));
         return 0;
+    }
     case USBMSC_CMD_READ: {
         uint32_t sector = (uint32_t)proto_read_int(in);
         uint32_t count = (uint32_t)proto_read_int(in);
-        if (!_msc.ready || count == 0 || count > MSC_MAX_READ_SECTORS ||
+        uint32_t max_count = MSC_MAX_READ_BYTES / msc_sector_size();
+        if (!_msc.ready || count == 0 || count > max_count ||
                 sector + count > _msc.sector_count)
             return -1;
         return usb_msc_read_sectors(sector, count, out);
@@ -935,7 +986,8 @@ int bsp_usb_msc_cntl(vdevice_t* vdev, int from_pid, int cmd,
         uint32_t count = (uint32_t)proto_read_int(in);
         int32_t sz = 0;
         void* data = proto_read(in, &sz);
-        if (!_msc.ready || count == 0 || count > MSC_MAX_WRITE_SECTORS ||
+        uint32_t max_count = MSC_MAX_WRITE_BYTES / msc_sector_size();
+        if (!_msc.ready || count == 0 || count > max_count ||
                 sector + count > _msc.sector_count || data == NULL)
             return -1;
         return usb_msc_write_sectors(sector, count, data, sz);

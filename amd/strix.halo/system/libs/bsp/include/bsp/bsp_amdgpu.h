@@ -16,6 +16,10 @@ uint32_t bsp_amdgpu_rreg(uint32_t reg);
 void bsp_amdgpu_wreg(uint32_t reg, uint32_t v);
 /* PCI BAR0 physical base of the prefetchable VRAM/FB aperture (0 if absent). */
 uint64_t bsp_amdgpu_fb_aperture_base(void);
+/* GPU MC base of VRAM. BIOS may relocate BAR0 (its CPU physical base) above
+ * RAM on large-memory configs; GPU engines/DCN still address VRAM from this
+ * fixed GPU MC base, not from the BAR0 CPU address. */
+#define BSP_AMDGPU_VRAM_MC_BASE 0x8000000000ULL
 /* PCI BAR5 register window and BAR2 doorbell physical bases (0 if absent). */
 uint64_t bsp_amdgpu_regbar_base(void);
 uint64_t bsp_amdgpu_doorbell_base(void);

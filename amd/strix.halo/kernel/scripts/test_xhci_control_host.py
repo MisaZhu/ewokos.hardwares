@@ -25,12 +25,13 @@ def function(name):
 
 CONSTANTS = SOURCE[SOURCE.index("#define XHCI_CAPLENGTH"):
                    SOURCE.index("static inline uint64_t now_ms(")]
-CONSTANTS += re.search(r"^#define XHCI_INT_IN_WEDGE_MS.*$", SOURCE, re.M)[0] + "\n"
-NAMES = ("w64", "arena_take", "arena_free", "ring_push", "ring_doorbell",
+for late_define in ("XHCI_INT_IN_WEDGE_MS", "INT_IN_MIN_EXP"):
+    CONSTANTS += re.search(r"^#define " + late_define + r".*$", SOURCE, re.M)[0] + "\n"
+NAMES = ("xhci_copy16", "xhci_zero", "w64", "arena_take", "arena_free", "ring_push", "ring_doorbell",
          "handle_xfer_event", "hc_check_fatal", "xhci_process_events", "cmd_abort",
          "xhci_cmd", "xhci_port_connected", "xhci_device_detach", "control_device_ready",
          "ep_recover", "xhci_control_submit", "xhci_control_poll",
-         "xhci_control_xfer", "int_in_arm", "xhci_int_in_poll")
+         "xhci_control_xfer", "int_interval", "int_in_arm", "xhci_int_in_poll")
 FUNCTIONS = "\n".join(function(name) for name in NAMES)
 
 HARNESS = r'''
@@ -529,11 +530,33 @@ static void test_hid_and_lifecycle(void) {
     }
 }
 
+static void test_int_in_interval(void) {
+    /* full/low speed bInterval is in ms; floor and FS round-down rules */
+    assert(int_interval(XHCI_SPEED_FULL, 1) == 3);
+    assert(int_interval(XHCI_SPEED_FULL, 2) == 4);
+    assert(int_interval(XHCI_SPEED_FULL, 3) == 4);
+    assert(int_interval(XHCI_SPEED_FULL, 4) == 5);
+    assert(int_interval(XHCI_SPEED_FULL, 8) == 6);
+    assert(int_interval(XHCI_SPEED_FULL, 10) == 6);
+    assert(int_interval(XHCI_SPEED_FULL, 16) == 7);
+    assert(int_interval(XHCI_SPEED_LOW, 10) == 6);
+    /* high/super speed bInterval is 2^(bInterval-1) microframes; clamp 500us
+       and faster to the 1ms floor, honour 1ms and slower */
+    assert(int_interval(XHCI_SPEED_HIGH, 1) == 3);
+    assert(int_interval(XHCI_SPEED_HIGH, 4) == 3);
+    assert(int_interval(XHCI_SPEED_HIGH, 5) == 4);
+    assert(int_interval(XHCI_SPEED_HIGH, 7) == 6);
+    assert(int_interval(XHCI_SPEED_HIGH, 16) == 15);
+    assert(int_interval(XHCI_SPEED_SUPER, 4) == 3);
+    assert(int_interval(XHCI_SPEED_SUPER, 16) == 15);
+}
+
 int main(void) {
     test_success(); test_validation(); test_short_and_wrap(); test_failures();
-    test_sync(); test_hid_and_lifecycle();
+    test_sync(); test_hid_and_lifecycle(); test_int_in_interval();
     printf("PASS: %u fixtures; original submit/poll/sync, rings/events/commands/recovery, "
-           "DMA ownership, poison/late events, HID and arena quarantine (host mocks only)\n", cases);
+           "DMA ownership, poison/late events, HID interval/lifecycle and arena quarantine "
+           "(host mocks only)\n", cases);
     return 0;
 }
 '''.replace("@CONSTANTS@", CONSTANTS).replace("@FUNCTIONS@", FUNCTIONS)

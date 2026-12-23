@@ -1,6 +1,7 @@
 /* Polled AQC113 hw_atl2 and legacy atlantic Ethernet. */
 #include <bsp/bsp_eth.h>
 #include <bsp/x86_pio.h>
+#include <bsp/x86_pci_walk.h>
 #include <stdlib.h>
 #include <stdint.h>
 #include <stdbool.h>
@@ -16,6 +17,55 @@
  * mapping different BARs at one VA clobber each other; keep this distinct
  * from R8125_BAR_VA (0xE0600000). */
 #define AQC_BAR_VA   0x8200600000ULL
+
+/* DMA buffers are uncached dma_alloc() memory; avoid libc rep movsb. */
+static void aqc_copy16(uint8_t *dst, const uint8_t *src, uint32_t bytes) {
+#if defined(__x86_64__)
+    if (bytes >= 16) {
+        const void *s = src;
+        void *d = dst;
+        uint64_t n = bytes >> 4;
+        __asm__ __volatile__(
+            "1:\n\t"
+            "movdqu (%0), %%xmm0\n\t"
+            "movdqu %%xmm0, (%1)\n\t"
+            "add $16, %0\n\t"
+            "add $16, %1\n\t"
+            "dec %2\n\t"
+            "jnz 1b\n\t"
+            : "+r"(s), "+r"(d), "+r"(n)
+            :: "xmm0", "memory");
+        uint32_t tail = bytes & 15u;
+        if (tail)
+            memcpy((uint8_t *)d, (const uint8_t *)s, tail);
+        return;
+    }
+#endif
+    memcpy(dst, src, bytes);
+}
+
+static void aqc_zero(uint8_t *dst, uint32_t bytes) {
+#if defined(__x86_64__)
+    if (bytes >= 16) {
+        void *p = dst;
+        uint64_t n = bytes >> 4;
+        __asm__ __volatile__(
+            "pxor %%xmm0, %%xmm0\n\t"
+            "1:\n\t"
+            "movdqu %%xmm0, (%0)\n\t"
+            "add $16, %0\n\t"
+            "dec %1\n\t"
+            "jnz 1b\n\t"
+            : "+r"(p), "+r"(n)
+            :: "xmm0", "memory");
+        uint32_t tail = bytes & 15u;
+        if (tail)
+            memset((uint8_t *)p, 0, tail);
+        return;
+    }
+#endif
+    memset(dst, 0, bytes);
+}
 
 /* MPI firmware mailbox */
 #define MPI_RPC      0x334
@@ -151,37 +201,40 @@ static int pci_activate(uint8_t bus, uint8_t dev, uint8_t fn) {
     return 0;
 }
 
-static int aqc_find(uint64_t *bar) {
-    for (uint32_t bus = 0; bus < 256; bus++) {
-        for (uint32_t dev = 0; dev < 32; dev++) {
-            for (uint32_t fn = 0; fn < 8; fn++) {
-                uint32_t id = pci_cfg_read32_stable(bus, dev, fn, 0);
-                uint16_t ven = id & 0xFFFF, dev_id = id >> 16;
-                if (ven == 0xFFFF) { if (fn == 0) break; continue; }
-                if (ven != 0x1D6A) continue;
-                bool a2 = dev_id == 0x00C0 || dev_id == 0x04C0 || dev_id == 0x94C0 ||
-                        dev_id == 0x93C0 || dev_id == 0x14C0 || dev_id == 0x12C0 ||
-                        dev_id == 0x34C0 || dev_id == 0x11C0;
-                if (!a2 && dev_id != 0x0001 && dev_id != 0xD100 &&
-                        dev_id != 0xD107 && dev_id != 0xD108 && dev_id != 0x07C0)
-                    continue;
-                _is_a2 = a2;
-                _a2_rates = dev_id == 0x11C0 ? 0x0700 : dev_id == 0x12C0 ? 0x1F00 : 0xFF00;
-                if (pci_activate(bus, dev, fn) != 0)
-                    return -1;
-                uint32_t lo = pci_cfg_read32_stable(bus, dev, fn, 0x10);
-                uint64_t base;
-                if (lo & 1) continue;
-                base = lo & ~0xFu;
-                if ((lo & 0x6) == 0x4) {     /* 64-bit BAR0: high half in BAR1 */
-                    base |= (uint64_t)pci_cfg_read32_stable(bus, dev, fn, 0x14) << 32;
-                }
-                *bar = base;
-                return 0;
-            }
-        }
+typedef struct { uint64_t *bar; } aqc_pci_ctx_t;
+
+static int aqc_pci_match(const x86_pci_dev_t* d, void* p) {
+    if(d->vendor != 0x1D6A)
+        return 0;
+    uint16_t dev_id = d->device;
+    bool a2 = dev_id == 0x00C0 || dev_id == 0x04C0 || dev_id == 0x94C0 ||
+            dev_id == 0x93C0 || dev_id == 0x14C0 || dev_id == 0x12C0 ||
+            dev_id == 0x34C0 || dev_id == 0x11C0;
+    if(!a2 && dev_id != 0x0001 && dev_id != 0xD100 &&
+            dev_id != 0xD107 && dev_id != 0xD108 && dev_id != 0x07C0)
+        return 0;
+    _is_a2 = a2;
+    _a2_rates = dev_id == 0x11C0 ? 0x0700 : dev_id == 0x12C0 ? 0x1F00 : 0xFF00;
+    if(pci_activate(d->bus, d->dev, d->fn) != 0)
+        return -1;
+    uint32_t lo = pci_cfg_read32_stable(d->bus, d->dev, d->fn, 0x10);
+    uint64_t base;
+    if(lo & 1)
+        return 0;
+    base = lo & ~0xFu;
+    if((lo & 0x6) == 0x4) {     /* 64-bit BAR0: high half in BAR1 */
+        base |= (uint64_t)pci_cfg_read32_stable(d->bus, d->dev, d->fn, 0x14) << 32;
     }
-    return -1;
+    aqc_pci_ctx_t* c = (aqc_pci_ctx_t*)p;
+    *c->bar = base;
+    return 1;
+}
+
+static int aqc_find(uint64_t *bar) {
+    aqc_pci_ctx_t c;
+    c.bar = bar;
+    int r = x86_pci_walk(aqc_pci_match, &c);
+    return r == 1 ? 0 : -1;
 }
 
 /* read cnt dwords of firmware memory at addr a via the MIF interface
@@ -217,7 +270,7 @@ static int fw_read_dwords(uint32_t a, uint32_t *p, uint32_t cnt) {
 static uint32_t _art_base, _art_count, _l2_base;
 
 static int a2_fw_read(uint32_t offset, uint32_t *data, uint32_t words) {
-    for (uint32_t i = 0; i < 1000; i++) {
+    for (uint32_t i = 0; i < 10000; i++) {
         uint32_t before = rd32(0x13000);
         if ((before & 0xFFFF) == (before >> 16)) {
             for (uint32_t j = 0; j < words; j++)
@@ -226,7 +279,7 @@ static int a2_fw_read(uint32_t offset, uint32_t *data, uint32_t words) {
             if (after == before)
                 return 0;
         }
-        usleep(1000);
+        usleep(100);
     }
     return -1;
 }
@@ -234,11 +287,12 @@ static int a2_fw_read(uint32_t offset, uint32_t *data, uint32_t words) {
 static int a2_fw_ack(uint32_t timeout_ms) {
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     wr32_bit(0xE00, 1, 0, 1);
-    for (uint32_t i = 0; i <= timeout_ms; i++) {
+    uint32_t loops = timeout_ms * 10u;
+    for (uint32_t i = 0; i <= loops; i++) {
         if (!(rd32(0xE04) & 1))
             return 0;
-        if (i < timeout_ms)
-            usleep(1000);
+        if (i < loops)
+            usleep(100);
     }
     klog("aqc113: firmware shared-buffer timeout\n");
     return -1;
@@ -248,20 +302,20 @@ static int a2_fw_reset(void) {
     wr32(0xF08, 1);
     wr32(0x3040, 1);
     bool started = false;
-    for (uint32_t i = 0; i <= 200; i++) {
+    for (uint32_t i = 0; i <= 2000; i++) {
         uint32_t status = rd32(0x3040);
         if (status != UINT32_MAX && (status & (1u << 24))) {
             started = true;
             break;
         }
-        if (i < 200)
-            usleep(1000);
+        if (i < 2000)
+            usleep(100);
     }
     if (!started) {
         klog("aqc113: boot loader did not start\n");
         return -1;
     }
-    for (uint32_t i = 0; i <= 2000; i++) {
+    for (uint32_t i = 0; i <= 20000; i++) {
         uint32_t status = rd32(0x3040);
         uint32_t host_request = rd32(0xF00) & 1;
         if ((status & 0xB8000000u) || host_request) {
@@ -271,8 +325,8 @@ static int a2_fw_reset(void) {
             }
             return 0;
         }
-        if (i < 2000)
-            usleep(1000);
+        if (i < 20000)
+            usleep(100);
     }
     klog("aqc113: firmware reboot timeout\n");
     return -1;
@@ -473,7 +527,7 @@ int aqc113_init(void) {
     uint32_t bump = (uint32_t)(0u - (uint32_t)raw_pa) & 4095u;
     _dma = raw + bump;
     _dma_pa = raw_pa + bump;
-    memset(_dma, 0, 0x40000);
+    aqc_zero(_dma, 0x40000);
     _tx_desc = (aqc_txd_t *)(uintptr_t)_dma;                 /* 0x0000 */
     _rx_desc = (aqc_rxd_t *)(uintptr_t)(_dma + 0x1000);      /* 0x1000 */
     for (int i = 0; i < TX_RING; i++) {
@@ -593,7 +647,7 @@ void aqc113_poll(void) {
                 len >= 14 && len <= RX_MAX_FRAME) {
             int slot = (_rxq_head + _rxq_count) % RXQ_SLOTS;
             uint32_t flen = len;
-            memcpy(_rxq[slot].data, _rx_buf[_rx_cur], flen);
+            aqc_copy16(_rxq[slot].data, _rx_buf[_rx_cur], flen);
             _rxq[slot].len = (uint16_t)flen;
             _rxq_count++;
         }
@@ -655,7 +709,7 @@ int aqc113_write(const void *buf, uint32_t size) {
     if (!_present || !buf || size == 0 || size > TX_BUF_SIZE) return 0;
     int d = _tx_cur;
     if (aqc113_tx_inflight() >= (TX_RING - 1)) return 0;
-    memcpy(_tx_buf[d], buf, size);
+    aqc_copy16(_tx_buf[d], buf, size);
     _tx_desc[d].buf_addr = _tx_phys[d];
     _tx_desc[d].ctl2 = TXD_CTL2_LEN & ((uint32_t)size << 14);
     _tx_desc[d].ctl = TXD_DESC_TYPE_TXD | (TXD_CTL_BLEN & ((uint32_t)size << 4)) |

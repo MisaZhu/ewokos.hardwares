@@ -837,11 +837,30 @@ static void test_v4_v5_high_bounds(void) {
     }
     munmap(boundary,0x40000); reset_kernel();
 }
+static void test_high_memory_64gb(void) {
+    const uint64_t top=UINT64_C(64)*1024*1024*1024;
+    reset_kernel();
+    allocation->memmap_count=3; allocation->memmap_dsize=48;
+    x86_efi_memdesc_t d[3]; memset(d,0,sizeof(d));
+    /* Unsorted + overlapping descriptors: loaders/data below4GB, top usable run
+       62GB..64GB, then the low conventional run 1MB..4GB which absorbs d[0]. */
+    d[0].Type=2; d[0].PhysicalStart=0x200000; d[0].NumberOfPages=0x100;
+    d[1].Type=7; d[1].PhysicalStart=UINT64_C(0xF80000000); d[1].NumberOfPages=0x80000;
+    d[2].Type=7; d[2].PhysicalStart=0x100000; d[2].NumberOfPages=0xfff00;
+    for(unsigned i=0;i<3;++i) memcpy(bytes+0x100+i*48,&d[i],40);
+    x86_parse_bootinfo();
+    CHECK(x86_mem_run_count==2);
+    CHECK(x86_mem_runs[0].start==0x100000 && x86_mem_runs[0].end==UINT64_C(0x100000000));
+    CHECK(x86_mem_runs[1].start==UINT64_C(0xF80000000) && x86_mem_runs[1].end==top);
+    CHECK(_sys_info.total_phy_mem_size==top);
+    CHECK(_sys_info.total_phy_mem_size>UINT64_C(16)*1024*1024*1024);
+}
 int main(void) {
     bytes=low_mapping(0x18000000,X86_BOOTINFO_BUFFER_BYTES); allocation=(x86_bootinfo_t *)bytes;
     table_unavailable(1); table_unavailable(2); /* Real zero-initialized BSS. */
     test_valid_and_copy(); test_bad_mcfg(); test_madt_setter(); test_prefix_and_bounds();
     test_v5_kernel_copy(); test_v5_kernel_rejection(); test_v4_v5_high_bounds();
+    test_high_memory_64gb();
     __asan_unpoison_memory_region(bytes,X86_BOOTINFO_BUFFER_BYTES); munmap(bytes,X86_BOOTINFO_BUFFER_BYTES);
     printf("Kernel: %u checks, %u failures (real bodies + full shared parser)\n",checks,failures);
     return failures?1:0;

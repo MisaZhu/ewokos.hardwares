@@ -184,17 +184,40 @@ static uint32_t x86_mem_run_count;
 static x86_mem_run_t x86_firmware_ram[X86_MEM_RUNS_MAX];
 static uint32_t x86_firmware_ram_count;
 
-static void x86_firmware_ram_add(uint64_t start, uint64_t end) {
+/* Insert [start,end) keeping runs sorted and coalescing touching/overlapping
+ * entries. UEFI normally hands a sorted map, but overlapping or out-of-order
+ * descriptors must still leave each physical range listed exactly once so the
+ * direct map and free list never see duplicate pages. A non-touching gap is a
+ * genuine firmware hole and is preserved. */
+static void x86_mem_run_insert(x86_mem_run_t *runs, uint32_t *count,
+        uint64_t start, uint64_t end) {
     if (start >= end) return;
-    if (x86_firmware_ram_count != 0) {
-        x86_mem_run_t *last = &x86_firmware_ram[x86_firmware_ram_count - 1];
-        if (start >= last->start && start <= last->end) {
-            if (end > last->end) last->end = end;
-            return;
-        }
+    uint32_t n = *count;
+    uint32_t i = 0;
+    while (i < n && runs[i].end < start) i++;
+    uint32_t j = i;
+    while (j < n && runs[j].start <= end) {
+        if (runs[j].start < start) start = runs[j].start;
+        if (runs[j].end > end) end = runs[j].end;
+        j++;
     }
-    if (x86_firmware_ram_count == X86_MEM_RUNS_MAX) return;
-    x86_firmware_ram[x86_firmware_ram_count++] = (x86_mem_run_t){start, end};
+    if (j == i) {
+        if (n >= X86_MEM_RUNS_MAX) return;
+        for (uint32_t k = n; k > i; k--) runs[k] = runs[k - 1];
+        runs[i] = (x86_mem_run_t){start, end};
+        *count = n + 1;
+        return;
+    }
+    runs[i] = (x86_mem_run_t){start, end};
+    uint32_t removed = (j - i) - 1;
+    if (removed != 0) {
+        for (uint32_t k = j; k < n; k++) runs[k - removed] = runs[k];
+        *count = n - removed;
+    }
+}
+
+static void x86_firmware_ram_add(uint64_t start, uint64_t end) {
+    x86_mem_run_insert(x86_firmware_ram, &x86_firmware_ram_count, start, end);
 }
 
 int32_t x86_physical_ram_check(uint64_t address, uint64_t bytes) {
@@ -207,28 +230,10 @@ int32_t x86_physical_ram_check(uint64_t address, uint64_t bytes) {
 }
 
 static void x86_mem_run_add(uint64_t start, uint64_t end) {
-    if (start >= end) {
-        return;
-    }
-    /* The firmware map is address-sorted and splits RAM into many small
-     * descriptors (cache attributes, reclaimable pages); fold the ones that
-     * touch so the table stays a handful of real runs. A gap is a genuine
-     * firmware hole and must NOT be folded in. */
-    if (x86_mem_run_count > 0) {
-        x86_mem_run_t *last = &x86_mem_runs[x86_mem_run_count - 1];
-        if (start >= last->start && start <= last->end) {
-            if (end > last->end) {
-                last->end = end;
-            }
-            return;
-        }
-    }
-    if (x86_mem_run_count >= X86_MEM_RUNS_MAX) {
-        return;
-    }
-    x86_mem_runs[x86_mem_run_count].start = start;
-    x86_mem_runs[x86_mem_run_count].end = end;
-    x86_mem_run_count++;
+    /* The firmware map splits RAM into many small descriptors (cache
+     * attributes, reclaimable pages); fold the ones that touch so the table
+     * stays a handful of real runs. */
+    x86_mem_run_insert(x86_mem_runs, &x86_mem_run_count, start, end);
 }
 
 static int32_t x86_bios_e820_memory(uint64_t *usable_out) {

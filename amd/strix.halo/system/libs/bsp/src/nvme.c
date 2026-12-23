@@ -8,6 +8,7 @@
 
 #include <bsp/bsp_nvme.h>
 #include <bsp/x86_pio.h>
+#include <bsp/x86_pci_walk.h>
 #include <sd/sd.h>
 #include <unistd.h>
 #include <stdlib.h>
@@ -25,6 +26,37 @@
 
 static int32_t bsp_nvme_controller_init(void);
 static int nvme_rw_segments(const bsp_nvme_sg_t *segs, uint32_t nseg, bool write);
+
+/* Queue/identify buffers live in uncached dma_alloc() memory; libc memset
+   in the 4KB..1MiB band is byte-wise rep stosb (~7MB/s there), so use
+   16-byte SSE stores for bulk fill. */
+static void nvme_fill(uint8_t *dst, uint32_t bytes, uint8_t val) {
+#if defined(__x86_64__)
+    if (bytes >= 16) {
+        uint64_t w = val;
+        w |= w << 8;
+        w |= w << 16;
+        w |= w << 32;
+        void *p = dst;
+        uint64_t n = bytes >> 4;
+        __asm__ __volatile__(
+            "movq %0, %%xmm0\n\t"
+            "punpcklqdq %%xmm0, %%xmm0\n\t"
+            "1:\n\t"
+            "movdqu %%xmm0, (%1)\n\t"
+            "add $16, %1\n\t"
+            "dec %2\n\t"
+            "jnz 1b\n\t"
+            : "+r"(w), "+r"(p), "+r"(n)
+            :: "xmm0", "memory");
+        uint32_t tail = bytes & 15u;
+        if (tail)
+            memset((uint8_t *)p, val, tail);
+        return;
+    }
+#endif
+    memset(dst, val, bytes);
+}
 
 static uint32_t pci_cfg_read32(uint8_t bus, uint8_t dev, uint8_t func, uint8_t offset) {
     return x86_pci_read32(bus, dev, func, offset);
@@ -70,7 +102,9 @@ static void pci_cfg_write16(uint8_t bus, uint8_t dev, uint8_t func, uint8_t offs
 #define ACQ_SIZE  4    /* admin CQ: 4 entries */
 #define IOQ_SIZE  64     /* IO SQ/CQ: 64 entries (one 4K SQ page) */
 #define IO_BATCH_MAX 32  /* commands in flight per doorbell */
-#define BOUNCE_PAGES 32  /* bounce pages for virtual-buffer read/write */
+#define BOUNCE_PAGES 1024 /* bounce pages for virtual-buffer read/write */
+#define PRP_PAGES_MAX 32 /* data pages per command when MDTS allows */
+#define PRP_LIST_STRIDE 256 /* bytes reserved per command's PRP list */
 
 /* admin 命令码 */
 /* Per-command/CQE traces: bring-up aid, off for anything but a debugging
@@ -136,6 +170,7 @@ typedef struct {
 
     uint64_t nsze;           /* namespace 大小(块) */
     uint8_t  lba_shift;
+    uint32_t xfer_pages;     /* PRP-list pages per IO command (MDTS-capped) */
     bool     ready;
 } nvme_state_t;
 
@@ -151,7 +186,7 @@ static pthread_mutex_t _nv_io_lock = PTHREAD_MUTEX_INITIALIZER;
  * completions finish without yielding; only stall into usleep for a slow
  * device or QEMU TCG (where completions need the vCPU to yield). */
 #define NVME_POLL_TIMEOUT_NS 5000000000ULL
-#define NVME_POLL_BUSY_NS    200000ULL
+#define NVME_POLL_BUSY_NS    4000000ULL
 #define NVME_POLL_SLEEP_US   500
 
 static uint64_t nvme_now_ns(void) {
@@ -209,6 +244,8 @@ static int nvme_poll_yield(nvme_poll_t* p) {
  * misread every IO. */
 #define DATA_OFF  (qmem_page * 5)
 #define DATA_SIZE 4096
+#define PRP_OFF   (qmem_page * 6)
+#define PRP_AREA_SIZE (IO_BATCH_MAX * PRP_LIST_STRIDE)
 static uint32_t qmem_page = 4096;
 
 /* BAR0 映射 VA: 用户地址空间(< 0x80000000)内的空闲位置 */
@@ -417,6 +454,26 @@ int bsp_nvme_init(void) {
                  NULL, bsp_nvme_flush);
 }
 
+typedef struct { uint32_t *lo; uint32_t *hi; } nvme_pci_ctx_t;
+
+static int nvme_pci_match(const x86_pci_dev_t* d, void* p) {
+    if(d->vendor == 0xffffu)
+        return 0;
+    uint32_t cls = pci_cfg_read32_stable(d->bus, d->dev, d->fn, 8);
+    if((cls >> 16) != 0x0108)
+        return 0;
+    uint32_t lo = pci_cfg_read32_stable(d->bus, d->dev, d->fn, 0x10);
+    if(lo == 0xFFFFFFFFu || (lo & 0x1u) != 0)
+        return 0;
+    uint16_t cmd = pci_cfg_read16(d->bus, d->dev, d->fn, 0x04);
+    pci_cfg_write16(d->bus, d->dev, d->fn, 0x04, (uint16_t)(cmd | 0x0006));
+    nvme_pci_ctx_t* c = (nvme_pci_ctx_t*)p;
+    *c->lo = lo;
+    *c->hi = ((lo & 0x6) == 0x4) ?
+            pci_cfg_read32_stable(d->bus, d->dev, d->fn, 0x14) : 0;
+    return 1;
+}
+
 static int32_t bsp_nvme_controller_init(void) {
     uint64_t cap;
     uint16_t st;
@@ -428,31 +485,8 @@ static int32_t bsp_nvme_controller_init(void) {
 
     uint32_t bar_lo = 0, bar_hi = 0;
     for (int pass = 0; pass < 4 && bar_lo == 0; pass++) {
-        for (uint32_t bus = 0; bus < 256 && bar_lo == 0; bus++) {
-            for (uint32_t dev = 0; dev < 32 && bar_lo == 0; dev++) {
-                for (uint32_t fn = 0; fn < 8 && bar_lo == 0; fn++) {
-                    if ((pci_cfg_read32_stable(bus, dev, fn, 0) & 0xFFFF) == 0xFFFF) {
-                        if (fn == 0) {
-                            break;
-                        }
-                        continue;
-                    }
-                    uint32_t cls = pci_cfg_read32_stable(bus, dev, fn, 8);
-                    if ((cls >> 16) != 0x0108) {
-                        continue;
-                    }
-                    uint32_t lo = pci_cfg_read32_stable(bus, dev, fn, 0x10);
-                    if (lo == 0xFFFFFFFFu || (lo & 0x1u) != 0) {
-                        continue;   /* clobbered read or an I/O BAR: retry */
-                    }
-                    uint16_t cmd = pci_cfg_read16(bus, dev, fn, 0x04);
-                    pci_cfg_write16(bus, dev, fn, 0x04, (uint16_t)(cmd | 0x0006));
-                    bar_lo = lo;
-                    bar_hi = ((bar_lo & 0x6) == 0x4) ?
-                            pci_cfg_read32_stable(bus, dev, fn, 0x14) : 0;
-                }
-            }
-        }
+        nvme_pci_ctx_t c = { &bar_lo, &bar_hi };
+        x86_pci_walk(nvme_pci_match, &c);
     }
     if (bar_lo == 0) {
         klog("nvme: no NVMe controller found\n");
@@ -482,7 +516,7 @@ static int32_t bsp_nvme_controller_init(void) {
     /* dma 池起始物理不保证页对齐(如 0x6c1640), 而 NVMe 要求队列按
      * MPS 页对齐 — 在分配内部向上对齐, VA/PHY 线性偏移保持一致 */
     /* Reserve a full MPS page for the physical-alignment bump. */
-    uint32_t qmem_size = qmem_page * 6 + DATA_SIZE;
+    uint32_t qmem_size = qmem_page * 6 + PRP_AREA_SIZE + qmem_page;
     uint8_t *raw = (uint8_t *)dma_alloc(qmem_size);
     if (raw == NULL) {
         klog("nvme: dma alloc failed\n");
@@ -492,7 +526,7 @@ static int32_t bsp_nvme_controller_init(void) {
     uint32_t bump = (uint32_t)((0 - (uint32_t)(raw_phys & (qmem_page - 1))) & (qmem_page - 1));
     _nv.qmem = raw + bump;
     _nv.qmem_phys = raw_phys + bump;
-    memset(_nv.qmem, 0, qmem_size - bump);
+    nvme_fill((uint8_t *)_nv.qmem, qmem_size - bump, 0);
     klog("nvme: qmem va=%p phys=%llx page=%u\n", _nv.qmem,
          (unsigned long long)_nv.qmem_phys, qmem_page);
     _nv.asq = (nvme_cmd_t *)(_nv.qmem + ASQ_OFF);
@@ -563,7 +597,21 @@ static int32_t bsp_nvme_controller_init(void) {
             klog("nvme: identify ctrl failed st=%x\n", st);
             return -1;
         }
-        klog("nvme: identify ctrl ok\n");
+        {
+            /* MDTS @byte 77: max transfer = 2^MDTS * page_size (0 = no limit). */
+            uint8_t mdts = ((uint8_t *)(_nv.qmem + IDBUF_OFF))[77];
+            uint32_t pages = PRP_PAGES_MAX;
+            if(mdts != 0) {
+                uint32_t lim = (mdts >= 31) ? PRP_PAGES_MAX : (1u << mdts);
+                if(lim < pages)
+                    pages = lim;
+            }
+            if(pages == 0)
+                pages = 1;
+            _nv.xfer_pages = pages;
+            klog("nvme: identify ctrl ok mdts=%u xfer_pages=%u\n",
+                 (unsigned)mdts, (unsigned)pages);
+        }
     }
 
     /* ---- IDENTIFY namespace 1 (CNS=0): NSZE/LBAF ---- */
@@ -576,7 +624,7 @@ static int32_t bsp_nvme_controller_init(void) {
         c.nsid = 1;
         c.prp1 = _nv.qmem_phys + IDBUF_OFF;
         c.cdw10 = 0;
-        memset(id, 0xAA, 4096);
+        nvme_fill((uint8_t *)id, 4096, 0xAA);
         __asm__ volatile("mfence" ::: "memory");
         st = 0;
         if (admin_submit(&c, &st) != 0) {
@@ -677,20 +725,12 @@ static int32_t nvme_rw_virt(uint64_t start_lba, void *buf, uint32_t count,
             memcpy(_nv.bounce, p, (size_t)bytes);
             __asm__ volatile("mfence" ::: "memory");
         }
-        bsp_nvme_sg_t segs[BOUNCE_PAGES];
-        uint32_t nseg = 0;
-        uint32_t left = secs;
-        uint64_t lba = start_lba;
-        for (uint32_t i = 0; i < BOUNCE_PAGES && left != 0; i++) {
-            uint32_t n = left > max_chunk ? max_chunk : left;
-            segs[nseg].start_lba = lba;
-            segs[nseg].buf_phys = _nv.bounce_phys + (uint64_t)i * qmem_page;
-            segs[nseg].bytes = (uint64_t)n << _nv.lba_shift;
-            nseg++;
-            lba += n;
-            left -= n;
-        }
-        if (nvme_rw_segments(segs, nseg, write) != (int32_t)bytes) {
+        bsp_nvme_sg_t seg = {
+            .start_lba = start_lba,
+            .buf_phys = _nv.bounce_phys,
+            .bytes = (uint64_t)bytes,
+        };
+        if (nvme_rw_segments(&seg, 1, write) != (int32_t)bytes) {
             rc = -1;
             break;
         }
@@ -782,7 +822,7 @@ int32_t bsp_nvme_get_temp_mc(void) {
         return -1;
     }
     uint8_t *buf = _nv.qmem + IDBUF_OFF;
-    memset(buf, 0, 512);
+    nvme_fill(buf, 512, 0);
     nvme_cmd_t c;
     memset(&c, 0, sizeof(c));
     c.opcode = NVME_ADM_GET_LOG_PAGE;
@@ -860,8 +900,11 @@ static int io_wait_batch(const uint16_t *cids, uint32_t n) {
     return -1;
 }
 
-/* Queue up to IO_BATCH_MAX single-page chunks per doorbell, preserving the
- * caller's segment order while keeping the SQ/CQ pipeline non-empty. */
+/* Queue up to IO_BATCH_MAX commands per doorbell, preserving the caller's
+ * segment order while keeping the SQ/CQ pipeline non-empty.  Commands may
+ * carry multiple pages via PRP1/PRP2/PRP-list up to MDTS, so a 4KiB-page
+ * bounce window (or a caller zero-copy DMA range) turns into large transfers
+ * instead of one 4KiB command per page. */
 static int nvme_rw_segments(const bsp_nvme_sg_t *segs, uint32_t nseg, bool write) {
     if (!_nv.ready || segs == NULL || nseg == 0)
         return -1;
@@ -869,6 +912,10 @@ static int nvme_rw_segments(const bsp_nvme_sg_t *segs, uint32_t nseg, bool write
     uint32_t max_chunk = qmem_page >> _nv.lba_shift;
     if (max_chunk == 0)
         return -1;
+    uint32_t xfer_pages = _nv.xfer_pages;
+    if(xfer_pages == 0 || xfer_pages > PRP_PAGES_MAX)
+        xfer_pages = PRP_PAGES_MAX;
+    uint32_t max_cmd_blocks = max_chunk * xfer_pages;
     uint64_t total = 0;
     for (uint32_t i = 0; i < nseg; i++) {
         if ((segs[i].bytes % block) != 0 || segs[i].bytes == 0 ||
@@ -891,13 +938,28 @@ static int nvme_rw_segments(const bsp_nvme_sg_t *segs, uint32_t nseg, bool write
         uint16_t cids[IO_BATCH_MAX];
         uint32_t nbatch = 0;
         while (nbatch < IO_BATCH_MAX && seg < nseg) {
-            uint32_t n = blocks_left > max_chunk ? max_chunk : (uint32_t)blocks_left;
+            uint32_t n = blocks_left > max_cmd_blocks ? max_cmd_blocks
+                                                      : (uint32_t)blocks_left;
+            uint32_t pages = (n + max_chunk - 1) / max_chunk;
             nvme_cmd_t c;
             memset(&c, 0, sizeof(c));
             c.opcode = write ? NVME_IO_WRITE : NVME_IO_READ;
             c.cid = next_cid++;
             c.nsid = 1;
             c.prp1 = phys;
+            if(pages > 1) {
+                if(pages == 2) {
+                    c.prp2 = phys + qmem_page;
+                } else {
+                    uint64_t list_phys = _nv.qmem_phys + PRP_OFF +
+                            (uint64_t)nbatch * PRP_LIST_STRIDE;
+                    uint64_t *list = (uint64_t *)(_nv.qmem + PRP_OFF +
+                            (size_t)nbatch * PRP_LIST_STRIDE);
+                    for(uint32_t i = 0; i < pages - 1; i++)
+                        list[i] = phys + (uint64_t)(i + 1) * qmem_page;
+                    c.prp2 = list_phys;
+                }
+            }
             c.cdw10 = (uint32_t)lba;
             c.cdw11 = (uint32_t)(lba >> 32);
             c.cdw12 = n - 1;
@@ -968,4 +1030,11 @@ int32_t bsp_nvme_write_phys(uint64_t start_lba, const void* buf,
 
 uint32_t bsp_nvme_caps(void) {
     return _nv.ready ? (BSP_NVME_CAP_PHYS | BSP_NVME_CAP_SG) : 0;
+}
+
+/* sdfsd write chunk cap: 4MB lets one ext3_write call fill the NVMe write
+ * pipeline (32 x 128KB commands) instead of the shared 32KB default, keeping
+ * the filesystem lock fair while letting file writes approach the block rate. */
+uint32_t bsp_sdfsd_write_chunk(void) {
+    return 4u * 1024u * 1024u;
 }

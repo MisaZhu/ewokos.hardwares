@@ -26,6 +26,7 @@
 #include <bsp/uhci.h>
 #include <bsp/xhci.h>
 #include <bsp/x86_pio.h>
+#include <bsp/x86_pci_walk.h>
 #include <stdlib.h>
 #include <stdint.h>
 #include <stdbool.h>
@@ -281,133 +282,119 @@ static int speed_from_xhci(int speed) {
 static uint8_t _xhci_claimed[BSP_USB_NUM_XHC][3];
 static int _xhci_nclaimed;
 
-static int xhci_scan_pass(int found) {
-    for (uint16_t bus = 0; bus < 256 && found < BSP_USB_NUM_XHC; ++bus) {
-        for (uint8_t dev = 0; dev < 32 && found < BSP_USB_NUM_XHC; ++dev) {
-            for (uint8_t func = 0; func < 8 && found < BSP_USB_NUM_XHC; ++func) {
-                uint16_t vendor;
-                uint32_t class_reg;
-                uint8_t class_code;
-                uint8_t subclass;
-                uint8_t prog_if;
-                uint32_t bar_lo;
-                uint64_t bar;
-                uint16_t cmd;
-                ewokos_addr_t va;
+typedef struct { int *found; } xhci_scan_ctx_t;
 
-                vendor = 0xFFFF;
-                for (int t = 0; t < 4; t++) {
-                    vendor = (uint16_t)(xhci_pci_cfg_read32_stable(
-                            (uint8_t)bus, dev, func, 0x00) & 0xFFFFu);
-                    if (vendor != 0xFFFF) {
-                        break;
-                    }
-                }
-                if (vendor == 0xFFFF) {
-                    if (func == 0) {
-                        break;
-                    }
-                    continue;
-                }
+static int xhci_pci_match(const x86_pci_dev_t* d, void* p) {
+    xhci_scan_ctx_t* c = (xhci_scan_ctx_t*)p;
+    int *found = c->found;
+    uint8_t bus = d->bus, dev = d->dev, func = d->fn;
+    uint32_t class_reg;
+    uint8_t class_code;
+    uint8_t subclass;
+    uint8_t prog_if;
+    uint32_t bar_lo;
+    uint64_t bar;
+    uint16_t cmd;
+    ewokos_addr_t va;
 
-                class_reg = xhci_pci_cfg_read32_stable((uint8_t)bus, dev, func, 0x08);
-                class_code = (uint8_t)(class_reg >> 24);
-                subclass = (uint8_t)(class_reg >> 16);
-                prog_if = (uint8_t)(class_reg >> 8);
-                if (class_code != PCI_CLASS_SERIAL_BUS ||
-                        subclass != PCI_SUBCLASS_USB ||
-                        prog_if != PCI_PROGIF_XHCI) {
-                    continue;
-                }
+    if (*found >= BSP_USB_NUM_XHC) {
+        return 1;
+    }
+    class_reg = xhci_pci_cfg_read32_stable(bus, dev, func, 0x08);
+    class_code = (uint8_t)(class_reg >> 24);
+    subclass = (uint8_t)(class_reg >> 16);
+    prog_if = (uint8_t)(class_reg >> 8);
+    if (class_code != PCI_CLASS_SERIAL_BUS ||
+            subclass != PCI_SUBCLASS_USB ||
+            prog_if != PCI_PROGIF_XHCI) {
+        return 0;
+    }
 
-                /* already claimed by an earlier pass */
-                {
-                    int dup = 0;
-                    for (int i = 0; i < _xhci_nclaimed; i++) {
-                        if (_xhci_claimed[i][0] == (uint8_t)bus &&
-                                _xhci_claimed[i][1] == dev &&
-                                _xhci_claimed[i][2] == func) {
-                            dup = 1;
-                            break;
-                        }
-                    }
-                    if (dup) {
-                        continue;
-                    }
-                }
-
-                bar_lo = 0xFFFFFFFFu;
-                for (int t = 0; t < 4; t++) {
-                    bar_lo = xhci_pci_cfg_read32_stable((uint8_t)bus, dev, func, 0x10);
-                    if (bar_lo != 0xFFFFFFFFu) {
-                        break;
-                    }
-                }
-                klog("bsp_usb: xhci %02x:%02x.%x bar_lo=%08x\n", bus, dev, func, bar_lo);
-                if ((bar_lo & 0x1u) != 0) {
-                    continue;
-                }
-                if ((bar_lo & ~0xFu) == 0) {
-                    /* firmware left the BAR unassigned: size it and hand out a
-                       free MMIO window so the controller can be brought up */
-                    uint32_t save = bar_lo;
-                    uint32_t sz_mask;
-                    uint64_t base;
-                    xhci_pci_cfg_write32((uint8_t)bus, dev, func, 0x10, 0xFFFFFFFFu);
-                    sz_mask = xhci_pci_cfg_read32_stable((uint8_t)bus, dev, func, 0x10);
-                    xhci_pci_cfg_write32((uint8_t)bus, dev, func, 0x10, save);
-                    sz_mask &= ~0xFu;
-                    if (sz_mask == 0 || sz_mask == 0xFFFFFFF0u) {
-                        continue;
-                    }
-                    uint32_t sz = (~sz_mask) + 1u;
-                    base = XHCI_BAR_MMIO_BASE + (uint64_t)found * sz;
-                    base = (base + sz - 1) & ~((uint64_t)sz - 1);
-                    xhci_pci_cfg_write32_verified((uint8_t)bus, dev, func, 0x10,
-                            (uint32_t)base | (save & 0xFu));
-                    if ((save & 0x6u) == 0x4u) {
-                        xhci_pci_cfg_write32_verified((uint8_t)bus, dev, func, 0x14,
-                                (uint32_t)(base >> 32));
-                    }
-                    bar_lo = xhci_pci_cfg_read32_stable((uint8_t)bus, dev, func, 0x10);
-                    klog("bsp_usb: xhci bar assigned base=%llx bar_lo=%08x\n",
-                            (unsigned long long)base, bar_lo);
-                    if ((bar_lo & ~0xFu) == 0) {
-                        continue;
-                    }
-                }
-                bar = bar_lo & ~0xFu;
-                if ((bar_lo & 0x6u) == 0x4u) { /* 64-bit BAR: high half follows */
-                    bar |= (uint64_t)(xhci_pci_cfg_read32_stable((uint8_t)bus, dev, func, 0x14)
-                            & ~0xFu) << 32;
-                }
-
-                cmd = xhci_pci_cfg_read16((uint8_t)bus, dev, func, 0x04);
-                cmd |= PCI_CMD_MEM_ENABLE | PCI_CMD_BUS_MASTER;
-                xhci_pci_cfg_write16((uint8_t)bus, dev, func, 0x04, cmd);
-
-                va = XHCI_BAR_VA_BASE + (uint32_t)found * XHCI_BAR_MAP_SIZE;
-                if (syscall3(SYS_MEM_MAP_NOCACHE, va, (ewokos_addr_t)bar,
-                        XHCI_BAR_MAP_SIZE) != va) {
-                    klog("bsp_usb: xhci %02x:%02x.%x map bar %llx failed\n",
-                            bus, dev, func, (unsigned long long)bar);
-                    continue;
-                }
-                klog("bsp_usb: xhci found %02x:%02x.%x bar=%llx va=%lx\n",
-                        bus, dev, func, (unsigned long long)bar, (unsigned long)va);
-                if (xhci_init(&_xhcs[found], found, va) == 0) {
-                    _xhci_claimed[_xhci_nclaimed][0] = (uint8_t)bus;
-                    _xhci_claimed[_xhci_nclaimed][1] = dev;
-                    _xhci_claimed[_xhci_nclaimed][2] = func;
-                    _xhci_nclaimed++;
-                    found++;
-                }
-                else {
-                    klog("bsp_usb: xhci_init failed %02x:%02x.%x\n", bus, dev, func);
-                }
+    /* already claimed by an earlier pass */
+    {
+        int dup = 0;
+        for (int i = 0; i < _xhci_nclaimed; i++) {
+            if (_xhci_claimed[i][0] == bus &&
+                    _xhci_claimed[i][1] == dev &&
+                    _xhci_claimed[i][2] == func) {
+                dup = 1;
+                break;
             }
         }
+        if (dup) {
+            return 0;
+        }
     }
+
+    bar_lo = xhci_pci_cfg_read32_stable(bus, dev, func, 0x10);
+    klog("bsp_usb: xhci %02x:%02x.%x bar_lo=%08x\n", bus, dev, func, bar_lo);
+    if ((bar_lo & 0x1u) != 0) {
+        return 0;
+    }
+    if ((bar_lo & ~0xFu) == 0) {
+        /* firmware left the BAR unassigned: size it and hand out a
+           free MMIO window so the controller can be brought up */
+        uint32_t save = bar_lo;
+        uint32_t sz_mask;
+        uint64_t base;
+        xhci_pci_cfg_write32(bus, dev, func, 0x10, 0xFFFFFFFFu);
+        sz_mask = xhci_pci_cfg_read32_stable(bus, dev, func, 0x10);
+        xhci_pci_cfg_write32(bus, dev, func, 0x10, save);
+        sz_mask &= ~0xFu;
+        if (sz_mask == 0 || sz_mask == 0xFFFFFFF0u) {
+            return 0;
+        }
+        uint32_t sz = (~sz_mask) + 1u;
+        base = XHCI_BAR_MMIO_BASE + (uint64_t)(*found) * sz;
+        base = (base + sz - 1) & ~((uint64_t)sz - 1);
+        xhci_pci_cfg_write32_verified(bus, dev, func, 0x10,
+                (uint32_t)base | (save & 0xFu));
+        if ((save & 0x6u) == 0x4u) {
+            xhci_pci_cfg_write32_verified(bus, dev, func, 0x14,
+                    (uint32_t)(base >> 32));
+        }
+        bar_lo = xhci_pci_cfg_read32_stable(bus, dev, func, 0x10);
+        klog("bsp_usb: xhci bar assigned base=%llx bar_lo=%08x\n",
+                (unsigned long long)base, bar_lo);
+        if ((bar_lo & ~0xFu) == 0) {
+            return 0;
+        }
+    }
+    bar = bar_lo & ~0xFu;
+    if ((bar_lo & 0x6u) == 0x4u) { /* 64-bit BAR: high half follows */
+        bar |= (uint64_t)(xhci_pci_cfg_read32_stable(bus, dev, func, 0x14)
+                & ~0xFu) << 32;
+    }
+
+    cmd = xhci_pci_cfg_read16(bus, dev, func, 0x04);
+    cmd |= PCI_CMD_MEM_ENABLE | PCI_CMD_BUS_MASTER;
+    xhci_pci_cfg_write16(bus, dev, func, 0x04, cmd);
+
+    va = XHCI_BAR_VA_BASE + (uint32_t)(*found) * XHCI_BAR_MAP_SIZE;
+    if (syscall3(SYS_MEM_MAP_NOCACHE, va, (ewokos_addr_t)bar,
+            XHCI_BAR_MAP_SIZE) != va) {
+        klog("bsp_usb: xhci %02x:%02x.%x map bar %llx failed\n",
+                bus, dev, func, (unsigned long long)bar);
+        return 0;
+    }
+    klog("bsp_usb: xhci found %02x:%02x.%x bar=%llx va=%lx\n",
+            bus, dev, func, (unsigned long long)bar, (unsigned long)va);
+    if (xhci_init(&_xhcs[*found], *found, va) == 0) {
+        _xhci_claimed[_xhci_nclaimed][0] = bus;
+        _xhci_claimed[_xhci_nclaimed][1] = dev;
+        _xhci_claimed[_xhci_nclaimed][2] = func;
+        _xhci_nclaimed++;
+        (*found)++;
+        return (*found) >= BSP_USB_NUM_XHC ? 1 : 0;
+    }
+    klog("bsp_usb: xhci_init failed %02x:%02x.%x\n", bus, dev, func);
+    return 0;
+}
+
+static int xhci_scan_pass(int found) {
+    xhci_scan_ctx_t c;
+    c.found = &found;
+    x86_pci_walk(xhci_pci_match, &c);
     return found;
 }
 

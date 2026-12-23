@@ -1,9 +1,10 @@
 /* Tegra234 XUSB host glue for the Orin Nano devkit.
  *
- * bsp_xusb.c powers the XUSB block via BPMP and brings the USB2-1 pad up
- * (onboard hub -> USB-A ports).  This layer takes the xHCI register file
- * over with HCRST and reuses the shared EwokOS USB enumeration, HID, hub
- * and mass-storage policy.  Polled: no IRQ registration yet.
+ * bsp_xusb.c powers the XUSB block via BPMP and brings USB2/USB3 host PHYs
+ * up (onboard hub on USB2-1/USB3-0 -> USB-A ports).  This layer takes the
+ * xHCI register file over with HCRST and reuses the shared EwokOS USB
+ * enumeration, HID, hub and mass-storage policy.  Polled: no IRQ
+ * registration yet.
  */
 #include <usb/bsp_usb.h>
 #include <bsp/bsp_xusb.h>
@@ -98,10 +99,9 @@ static void port_note_success(int port) {
     _port_backoff_ms[port] = 0;
 }
 
-/* One-shot dump of every root port's PORTSC.  This board routes only the
- * USB2-1 pad (onboard hub -> USB-A); the remaining xHCI root ports are not
- * routed, yet one of them (port 6) reports CCS=1 with nothing attached.  SDHCI
- * PORTSC: bit0 CCS, bit1 PED, bits 13:10 port speed. */
+/* One-shot dump of every root port's PORTSC.  Tegra234 exposes USB3 root
+ * ports first (1..4) and USB2 next (5..8); all four USB2 and USB3 pads are
+ * routed by bsp_xusb.  PORTSC: bit0 CCS, bit1 PED, bits 13:10 port speed. */
 static bool _ports_dumped = false;
 static void dump_root_ports(void) {
     if (_ports_dumped)
@@ -293,7 +293,10 @@ bsp_usb_dev_t* bsp_usb_device_attach(int root_port, int speed,
     if (xhci_device_attach(&_xhc, hc_port, speed_to_xhci(speed),
             parent_hub != NULL ? &parent_hub->xdev : NULL, hub_port,
             &dev->xdev) != 0) {
-        port_note_failure(root_port);
+        /* A child failure is isolated to the hub port; quarantining the
+         * root port here would tear down a working hub and all siblings. */
+        if (parent_hub == NULL)
+            port_note_failure(root_port);
         klog("bsp_usb: xhci attach failed port=%d speed=%d\n",
                 root_port, speed);
         return NULL;
@@ -331,6 +334,11 @@ int bsp_usb_device_configure_hub(bsp_usb_dev_t* dev, int num_ports) {
 
     if (dev == NULL || !dev->used)
         return -1;
+    if (speed_from_xhci(dev->xdev.speed) >= BSP_USB_SPEED_SUPER) {
+        /* SuperSpeed hubs have no TT; their hub descriptor is 0x2A/12
+         * (already fetched by usbhostd) and must not be queried as 0x29. */
+        return xhci_configure_hub(&dev->xdev, num_ports, 0, false);
+    }
     memset(&dd, 0, sizeof(dd));
     memset(&setup, 0, sizeof(setup));
     setup.bmRequestType = USB_REQTYPE_STD_IN;
@@ -729,6 +737,8 @@ static void msc_mount_spawn(void) {
 
 int bsp_usb_msc_probe(bsp_usb_dev_t* dev, const uint8_t* cfg, int cfg_len) {
     const usb_iface_desc_t* msc_iface = NULL;
+    const usb_iface_desc_t* cur_iface = NULL;
+    bool in_msc = false;
     uint8_t ep_in = 0, ep_out = 0;
     uint16_t mps_in = 0, mps_out = 0;
 
@@ -741,22 +751,22 @@ int bsp_usb_msc_probe(bsp_usb_dev_t* dev, const uint8_t* cfg, int cfg_len) {
         if (len < 2 || off + len > cfg_len)
             break;
         if (type == USB_DESC_INTERFACE && len >= sizeof(usb_iface_desc_t)) {
-            const usb_iface_desc_t* iface = (const usb_iface_desc_t*)(cfg + off);
-            if (iface->bInterfaceClass == USB_CLASS_MSC &&
-                    iface->bInterfaceProtocol == USB_MSC_PROTO_BBB &&
-                    (iface->bInterfaceSubClass == USB_MSC_SUBCLASS_SCSI ||
-                     iface->bInterfaceSubClass == USB_MSC_SUBCLASS_UFI)) {
-                if (msc_iface == NULL) {
-                    msc_iface = iface;
-                    ep_in = 0;
-                    ep_out = 0;
-                }
-            }
-            else {
-                msc_iface = NULL;
+            cur_iface = (const usb_iface_desc_t*)(cfg + off);
+            in_msc = cur_iface->bInterfaceClass == USB_CLASS_MSC &&
+                    cur_iface->bInterfaceProtocol == USB_MSC_PROTO_BBB &&
+                    (cur_iface->bInterfaceSubClass == USB_MSC_SUBCLASS_SCSI ||
+                     cur_iface->bInterfaceSubClass == USB_MSC_SUBCLASS_UFI);
+            /* Keep the first BOT interface even when a later UAS interface
+             * (subclass 6 / protocol 0x62) appears in the same config; UAS
+             * capable USB3 drives commonly expose both. */
+            if (in_msc && msc_iface == NULL) {
+                msc_iface = cur_iface;
+                ep_in = 0;
+                ep_out = 0;
             }
         }
-        else if (type == USB_DESC_ENDPOINT && msc_iface != NULL &&
+        else if (type == USB_DESC_ENDPOINT && in_msc &&
+                msc_iface == cur_iface &&
                 len >= sizeof(usb_ep_desc_t)) {
             const usb_ep_desc_t* ep = (const usb_ep_desc_t*)(cfg + off);
             if ((ep->bmAttributes & 0x3u) == USB_ENDPOINT_XFER_BULK) {

@@ -1,6 +1,7 @@
 /* EC-backed power status device /dev/power0: valid, AC online, battery %. */
 #include <bsp/x86_pio.h>
 #include <ewoksys/vdevice.h>
+#include <ewoksys/kernel_tic.h>
 #include <stdint.h>
 #include <string.h>
 #include <unistd.h>
@@ -42,28 +43,38 @@ static uint16_t ec_le16(uint8_t lo_addr, uint8_t hi_addr) {
         return 0;
     return (uint16_t)((uint16_t)lo | ((uint16_t)hi << 8));
 }
+#define POWER_CACHE_MS 50u
+static uint64_t _cache_ms;
+static int _cache_ok;
+static uint8_t _cache_data[3];
+
 static int power_read(vdevice_t *dev, int fd, int from_pid, fsinfo_t *info,
         void *buf, int size, off_t offset, void *p) {
     (void)dev; (void)fd; (void)from_pid; (void)info; (void)offset; (void)p;
     if(size < 3)
         return 0;
-    uint8_t ecwr = 0;
-    int ok = ec_read_ram(0x80, &ecwr) == 0;
-    int ac = ok && (ecwr & 0x01u);
-    int present = ok && (ecwr & 0x02u);
-    int percent = 0;
-    if(present) {
-        uint16_t full = ec_le16(0x88, 0x89);
-        uint16_t rem = ec_le16(0x8f, 0x90);
-        if(full > 0) {
-            uint32_t p = ((uint32_t)rem * 100u) / full;
-            percent = p > 100u ? 100 : (int)p;
+    uint64_t now = kernel_tic_ms(0);
+    if(!_cache_ok || now - _cache_ms >= POWER_CACHE_MS) {
+        uint8_t ecwr = 0;
+        int ok = ec_read_ram(0x80, &ecwr) == 0;
+        int ac = ok && (ecwr & 0x01u);
+        int present = ok && (ecwr & 0x02u);
+        int percent = 0;
+        if(present) {
+            uint16_t full = ec_le16(0x88, 0x89);
+            uint16_t rem = ec_le16(0x8f, 0x90);
+            if(full > 0) {
+                uint32_t p = ((uint32_t)rem * 100u) / full;
+                percent = p > 100u ? 100 : (int)p;
+            }
         }
+        _cache_data[0] = present ? 1 : 0;
+        _cache_data[1] = ac ? 1 : 0;
+        _cache_data[2] = (uint8_t)percent;
+        _cache_ms = now;
+        _cache_ok = 1;
     }
-    uint8_t *data = (uint8_t *)buf;
-    data[0] = present ? 1 : 0;
-    data[1] = ac ? 1 : 0;
-    data[2] = (uint8_t)percent;
+    memcpy(buf, _cache_data, 3);
     return 3;
 }
 int main(int argc, char** argv) {

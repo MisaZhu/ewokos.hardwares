@@ -1,5 +1,6 @@
 /* ACP PDM DMIC capture service exposing the /dev/sound0 capture protocol. */
 #include <bsp/x86_pio.h>
+#include <bsp/x86_pci_walk.h>
 #include <ewoksys/syscall.h>
 #include <ewoksys/mmio.h>
 #include <ewoksys/dma.h>
@@ -9,6 +10,29 @@
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
+
+static void dmic_zero(uint8_t *dst, uint32_t bytes) {
+#if defined(__x86_64__)
+    if (bytes >= 16) {
+        void *p = dst;
+        uint64_t n = bytes >> 4;
+        __asm__ __volatile__(
+            "pxor %%xmm0, %%xmm0\n\t"
+            "1:\n\t"
+            "movdqu %%xmm0, (%0)\n\t"
+            "add $16, %0\n\t"
+            "dec %1\n\t"
+            "jnz 1b\n\t"
+            : "+r"(p), "+r"(n)
+            :: "xmm0", "memory");
+        uint32_t tail = bytes & 15u;
+        if (tail)
+            memset((uint8_t *)p, 0, tail);
+        return;
+    }
+#endif
+    memset(dst, 0, bytes);
+}
 
 #define ACP_BAR_VA   0x8200D20000ULL
 #define ACP_BAR_SIZE 0x40000u
@@ -62,26 +86,22 @@ static int pci_prepare(uint8_t bus, uint8_t dev, uint8_t fn) {
     }
     return 0;
 }
+typedef struct { uint64_t *bar; } acp_pci_ctx_t;
+
+static int acp_pci_match(const x86_pci_dev_t* d, void* p) {
+    if(d->vendor != 0x1022u || d->device != 0x15e2u)
+        return 0;
+    acp_pci_ctx_t* c = (acp_pci_ctx_t*)p;
+    _rev = (uint8_t)(x86_pci_read32(d->bus, d->dev, d->fn, 8) & 0xffu);
+    pci_prepare(d->bus, d->dev, d->fn);
+    *c->bar = x86_pci_read32(d->bus, d->dev, d->fn, 0x10) & ~0xfu;
+    return 1;
+}
+
 static int find_acp(uint64_t *bar) {
-    for(uint32_t bus = 0; bus < 256; bus++) {
-        for(uint8_t dev = 0; dev < 32; dev++) {
-            for(uint8_t fn = 0; fn < 8; fn++) {
-                uint32_t id = x86_pci_read32((uint8_t)bus, dev, fn, 0);
-                if((id & 0xffffu) == 0xffffu) {
-                    if(fn == 0)
-                        break;
-                    continue;
-                }
-                if((id & 0xffffu) != 0x1022u || (id >> 16) != 0x15e2u)
-                    continue;
-                _rev = (uint8_t)(x86_pci_read32((uint8_t)bus, dev, fn, 8) & 0xffu);
-                pci_prepare((uint8_t)bus, dev, fn);
-                *bar = x86_pci_read32((uint8_t)bus, dev, fn, 0x10) & ~0xfu;
-                return 0;
-            }
-        }
-    }
-    return -1;
+    acp_pci_ctx_t c;
+    c.bar = bar;
+    return x86_pci_walk(acp_pci_match, &c) == 1 ? 0 : -1;
 }
 static uint32_t rd32(uint32_t off) {
     return *(volatile uint32_t *)(_r + off);
@@ -164,7 +184,7 @@ static int dmic_init(void) {
     uint32_t bump = (uint32_t)(0u - (uint32_t)pa) & 4095u;
     _ring = raw + bump;
     _ring_pa = pa + bump;
-    memset(_ring, 0, RING_SIZE);
+    dmic_zero(_ring, RING_SIZE);
     config_pte(_ring_pa, RING_SIZE);
     _ready = 1;
     slog("dmicd: ready bar=%08x%08x rev=%02x ring=%08x size=%u clk=%08x\n",
@@ -181,7 +201,7 @@ static int dmic_start(void) {
         slog("dmicd: acp reinit failed\n");
         return -1;
     }
-    memset(_ring, 0, RING_SIZE);
+    dmic_zero(_ring, RING_SIZE);
     config_pte(_ring_pa, RING_SIZE);
     wr32(0x2c60, 7);
     wr32(0x2c5c, rd32(0x2c5c) | 0x18u);
@@ -198,10 +218,10 @@ static int dmic_start(void) {
         slog("dmicd: dma enable timeout\n");
         return -1;
     }
-    for(int i = 0; i < 100; i++) {
+    for(int i = 0; i < 2000; i++) {
         if(rd32(0x2c1c) != 0)
             break;
-        usleep(1000);
+        usleep(50);
     }
     _produced = RING_SIZE;
     _consumed = 0;
@@ -222,10 +242,79 @@ static void dmic_stop(void) {
 /* ACP PDM silence is 0x80000000; convert unsigned midpoint to signed 16-bit. */
 static void convert_s16(uint8_t *out, uint32_t off, uint32_t bytes) {
     uint32_t samples = bytes / 2u;
-    for(uint32_t i = 0; i < samples; i++) {
-        uint32_t pos = (off + i * 4u) % RING_SIZE;
+    uint32_t pos = off % RING_SIZE;
+    uint32_t done = 0;
+    if ((pos & 3u) == 0) {
+        while (done < samples) {
+            uint32_t run = (RING_SIZE - pos) / 4u;
+            if (run > samples - done)
+                run = samples - done;
+            uint32_t i = 0;
+#if defined(__x86_64__)
+            if (run >= 4u) {
+                static const uint32_t bias[4] __attribute__((aligned(16))) =
+                        { 32768u, 32768u, 32768u, 32768u };
+                const void *b = bias;
+                if (run >= 8u) {
+                    const void *s = _ring + pos;
+                    void *d = out + done * 2u;
+                    uint64_t n = run >> 3;
+                    __asm__ __volatile__(
+                        "movdqa (%3), %%xmm4\n\t"
+                        "1:\n\t"
+                        "movdqu (%0), %%xmm0\n\t"
+                        "movdqu 16(%0), %%xmm1\n\t"
+                        "psrld $16, %%xmm0\n\t"
+                        "psrld $16, %%xmm1\n\t"
+                        "psubd %%xmm4, %%xmm0\n\t"
+                        "psubd %%xmm4, %%xmm1\n\t"
+                        "packssdw %%xmm0, %%xmm0\n\t"
+                        "packssdw %%xmm1, %%xmm1\n\t"
+                        "movq %%xmm0, (%1)\n\t"
+                        "movq %%xmm1, 8(%1)\n\t"
+                        "add $32, %0\n\t"
+                        "add $16, %1\n\t"
+                        "dec %2\n\t"
+                        "jnz 1b\n\t"
+                        : "+r"(s), "+r"(d), "+r"(n)
+                        : "r"(b)
+                        : "xmm0", "xmm1", "xmm4", "memory");
+                    i = run & ~7u;
+                }
+                if (run - i >= 4u) {
+                    const void *s = _ring + pos + i * 4u;
+                    void *d = out + (done + i) * 2u;
+                    uint64_t n = 1;
+                    __asm__ __volatile__(
+                        "movdqa (%3), %%xmm1\n\t"
+                        "movdqu (%0), %%xmm0\n\t"
+                        "psrld $16, %%xmm0\n\t"
+                        "psubd %%xmm1, %%xmm0\n\t"
+                        "packssdw %%xmm0, %%xmm0\n\t"
+                        "movq %%xmm0, (%1)\n\t"
+                        : "+r"(s), "+r"(d), "+r"(n)
+                        : "r"(b)
+                        : "xmm0", "xmm1", "memory");
+                    i += 4u;
+                }
+            }
+#endif
+            const volatile uint32_t *src =
+                    (const volatile uint32_t *)(_ring + pos + i * 4u);
+            for (uint32_t j = 0; j < run - i; ++j) {
+                uint32_t w = src[j];
+                uint16_t s = (uint16_t)((w ^ 0x80000000u) >> 16);
+                memcpy(out + (done + i + j) * 2u, &s, 2);
+            }
+            done += run;
+            pos = 0;
+        }
+        return;
+    }
+    for (uint32_t i = 0; i < samples; i++) {
+        uint32_t p = (off + i * 4u) % RING_SIZE;
         uint32_t w;
-        memcpy(&w, _ring + pos, 4);
+        memcpy(&w, _ring + p, 4);
         int16_t s = (int16_t)((w ^ 0x80000000u) >> 16);
         memcpy(out + i * 2u, &s, 2);
     }

@@ -26,6 +26,7 @@
 
 #include <bsp/bsp_eth.h>
 #include <bsp/x86_pio.h>
+#include <bsp/x86_pci_walk.h>
 #include <ewoksys/dma.h>
 #include <ewoksys/proc.h>
 
@@ -36,6 +37,32 @@
 
 #define RTL8139_VENDOR 0x10EC
 #define RTL8139_DEVICE 0x8139
+
+/* DMA ring buffers are uncached dma_alloc() memory; avoid libc rep movsb. */
+static void rtl_copy16(uint8_t *dst, const uint8_t *src, uint32_t bytes) {
+#if defined(__x86_64__)
+    if (bytes >= 16) {
+        const void *s = src;
+        void *d = dst;
+        uint64_t n = bytes >> 4;
+        __asm__ __volatile__(
+            "1:\n\t"
+            "movdqu (%0), %%xmm0\n\t"
+            "movdqu %%xmm0, (%1)\n\t"
+            "add $16, %0\n\t"
+            "add $16, %1\n\t"
+            "dec %2\n\t"
+            "jnz 1b\n\t"
+            : "+r"(s), "+r"(d), "+r"(n)
+            :: "xmm0", "memory");
+        uint32_t tail = bytes & 15u;
+        if (tail)
+            memcpy((uint8_t *)d, (const uint8_t *)s, tail);
+        return;
+    }
+#endif
+    memcpy(dst, src, bytes);
+}
 
 /* register offsets (I/O space, BAR0) */
 #define REG_MAC0      0x00
@@ -120,40 +147,28 @@ static void pci_cfg_write16(uint8_t bus, uint8_t dev, uint8_t func, uint8_t offs
     x86_pci_write16(bus, dev, func, offset, value);
 }
 
-static int rtl8139_find(uint16_t *io_base) {
-    for (uint32_t bus = 0; bus < 256; ++bus) {
-        for (uint8_t dev = 0; dev < 32; ++dev) {
-            for (uint8_t func = 0; func < 8; ++func) {
-                uint32_t id = pci_cfg_read32(bus, dev, func, 0x00);
-                uint16_t vendor = (uint16_t)(id & 0xFFFFu);
-                uint16_t device = (uint16_t)((id >> 16) & 0xFFFFu);
-                uint16_t cmd;
-                uint32_t bar0;
+typedef struct { uint16_t *io_base; } rtl8139_pci_ctx_t;
 
-                if (vendor == 0xFFFFu) {
-                    if (func == 0) {
-                        break;
-                    }
-                    continue;
-                }
-                if (vendor != RTL8139_VENDOR || device != RTL8139_DEVICE) {
-                    continue;
-                }
-
-                cmd = pci_cfg_read16(bus, dev, func, 0x04);
-                cmd |= (PCI_CMD_IO_ENABLE | PCI_CMD_MEM_ENABLE | PCI_CMD_BUS_MASTER);
-                pci_cfg_write16(bus, dev, func, 0x04, cmd);
-
-                bar0 = pci_cfg_read32(bus, dev, func, 0x10);
-                if ((bar0 & 0x1u) == 0) {   /* BAR0 must be I/O space */
-                    continue;
-                }
-                *io_base = (uint16_t)(bar0 & ~0x3u);
-                return 0;
-            }
-        }
+static int rtl8139_pci_match(const x86_pci_dev_t* d, void* p) {
+    if (d->vendor != RTL8139_VENDOR || d->device != RTL8139_DEVICE) {
+        return 0;
     }
-    return -1;
+    uint16_t cmd = pci_cfg_read16(d->bus, d->dev, d->fn, 0x04);
+    cmd |= (PCI_CMD_IO_ENABLE | PCI_CMD_MEM_ENABLE | PCI_CMD_BUS_MASTER);
+    pci_cfg_write16(d->bus, d->dev, d->fn, 0x04, cmd);
+    uint32_t bar0 = pci_cfg_read32(d->bus, d->dev, d->fn, 0x10);
+    if ((bar0 & 0x1u) == 0) {   /* BAR0 must be I/O space */
+        return 0;
+    }
+    rtl8139_pci_ctx_t* c = (rtl8139_pci_ctx_t*)p;
+    *c->io_base = (uint16_t)(bar0 & ~0x3u);
+    return 1;
+}
+
+static int rtl8139_find(uint16_t *io_base) {
+    rtl8139_pci_ctx_t c;
+    c.io_base = io_base;
+    return x86_pci_walk(rtl8139_pci_match, &c) == 1 ? 0 : -1;
 }
 
 /* ---------------- rx ring access (handles wraparound) ---------------- */
@@ -360,7 +375,7 @@ static int rtl8139_write(const void *buf, uint32_t size) {
         return 0;   /* descriptor still busy: netd parks on VFS_EVT_WR */
     }
 
-    memcpy(_tx_buf[d], buf, size);
+    rtl_copy16(_tx_buf[d], buf, size);
     /* The 8139 appends the CRC but not padding, so a frame below ETH_ZLEN
      * (ARP 42B, DHCP discover) would leave the wire shorter than the 802.3
      * minimum. 8139too zero-pads to ETH_ZLEN in software and hands the padded
@@ -413,6 +428,20 @@ int bsp_eth_init(const char *backend) {
     }
     return -1;
 }
+uint16_t bsp_eth_irq_devid(void) {
+    if (_eth_backend == 1) return r8125_irq_devid();
+    return 0;
+}
+
+uint32_t bsp_eth_irq_ack(void) {
+    if (_eth_backend == 1) return r8125_irq_ack();
+    return 0;
+}
+
+void bsp_eth_irq_enable(int enable) {
+    if (_eth_backend == 1) r8125_irq_enable(enable);
+}
+
 int bsp_eth_read_mac(uint8_t mac[6]) {
     if (_eth_backend == 2) return aqc113_read_mac(mac);
     return _eth_backend == 1 ? r8125_read_mac(mac) : rtl8139_read_mac(mac);

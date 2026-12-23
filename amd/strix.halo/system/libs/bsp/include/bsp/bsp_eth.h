@@ -37,6 +37,12 @@ int  bsp_eth_read(void *buf, uint32_t size);
 /* Queue one raw Ethernet frame for transmission. Returns size, 0 if busy. */
 int  bsp_eth_write(const void *buf, uint32_t size);
 
+/* Optional MSI-X RX interrupt hooks. devid is 0 when the active backend is
+ * polled-only; a valid devid means the backend can ack/enable its RX IRQ. */
+uint16_t bsp_eth_irq_devid(void);
+uint32_t bsp_eth_irq_ack(void);
+void     bsp_eth_irq_enable(int enable);
+
 /* RTL8125/8168 (r8169-family) backend, selected by bsp_eth_init when no
  * rtl8139 is present.  Untested on hardware; PHY firmware may be needed. */
 int  r8125_init(void);
@@ -46,6 +52,9 @@ int  r8125_pending_rx(void);
 int  r8125_can_write(void);
 int  r8125_read(void *buf, uint32_t size);
 int  r8125_write(const void *buf, uint32_t size);
+uint16_t r8125_irq_devid(void);
+uint32_t r8125_irq_ack(void);
+void     r8125_irq_enable(int enable);
 
 /* Aquantia AQC113 (atlantic) 10G backend, selected by bsp_eth_init when no
  * rtl8139/RTL8125 is present.  Untested on hardware (no QEMU model). */

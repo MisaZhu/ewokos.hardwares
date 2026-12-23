@@ -13,6 +13,7 @@
  * bsp_eth.c). */
 #include <bsp/bsp_eth.h>
 #include <bsp/x86_pio.h>
+#include <bsp/x86_pci_walk.h>
 #include <stdlib.h>
 #include <stdint.h>
 #include <stdbool.h>
@@ -27,6 +28,33 @@
 #include <ewoksys/klog.h>
 
 #define R8125_BAR_VA   0x8200200000ULL
+
+/* DMA ring buffers use uncached dma_alloc() memory; libc memcpy's
+   rep movsb path is ~16x slower there than 16-byte SSE stores. */
+static void r8125_copy(uint8_t *dst, const uint8_t *src, uint32_t bytes) {
+#if defined(__x86_64__)
+    if (bytes >= 16) {
+        const void *s = src;
+        void *d = dst;
+        uint64_t n = bytes >> 4;
+        __asm__ __volatile__(
+            "1:\n\t"
+            "movdqu (%0), %%xmm0\n\t"
+            "movdqu %%xmm0, (%1)\n\t"
+            "add $16, %0\n\t"
+            "add $16, %1\n\t"
+            "dec %2\n\t"
+            "jnz 1b\n\t"
+            : "+r"(s), "+r"(d), "+r"(n)
+            :: "xmm0", "memory");
+        uint32_t tail = bytes & 15u;
+        if (tail)
+            memcpy((uint8_t *)d, (const uint8_t *)s, tail);
+        return;
+    }
+#endif
+    memcpy(dst, src, bytes);
+}
 
 /* This board exposes no COM1, so SYS_KPRINT (klog) is invisible; slog lands in
  * /dev/log, which is the only channel that reaches the operator here. */
@@ -135,6 +163,7 @@ typedef struct { uint32_t opts1, opts2; uint64_t addr; } r8125_desc_t;
 
 static volatile uint8_t *_regs;
 static bool _present;
+static uint8_t _pci_bus, _pci_dev, _pci_fn;
 static uint8_t _mac[6];
 
 static volatile r8125_desc_t *_tx_desc;
@@ -180,37 +209,38 @@ static uint32_t pci_cfg_read32_stable(uint8_t bus, uint8_t dev, uint8_t func,
     return pci_cfg_read32(bus, dev, func, off);
 }
 
-static int r8125_find(uint64_t *bar) {
-    uint32_t bus, dev, fn;
-    for (bus = 0; bus < 256; bus++) {
-        for (dev = 0; dev < 32; dev++) {
-            for (fn = 0; fn < 8; fn++) {
-                uint32_t id = pci_cfg_read32_stable((uint8_t)bus, (uint8_t)dev,
-                        (uint8_t)fn, 0);
-                uint16_t ven = id & 0xFFFF, dev_id = id >> 16;
-                if (ven == 0xFFFF) { if (fn == 0) break; continue; }
-                if (ven != 0x10EC) continue;
-                /* 8125-only register map (TxPoll 0x90, IntrMask 0x38): the
-                 * 8168/8169 use TxPoll 0x38 / IntrMask 0x3c and a different
-                 * RxConfig, so do not claim them here. */
-                if (dev_id != 0x8125)
-                    continue;
-                pci_cfg_write16(bus, dev, fn, 0x04,
-                        pci_cfg_read32(bus, dev, fn, 0x04) | 0x0006);
-                /* BAR2 = MMIO (BAR0 is I/O on these chips) */
-                uint32_t lo = pci_cfg_read32_stable((uint8_t)bus, (uint8_t)dev,
-                        (uint8_t)fn, 0x18);
-                if (lo & 1) continue;
-                *bar = lo & ~0xFu;
-                if ((lo & 0x6) == 0x4) {     /* 64-bit BAR2: high half in BAR3 */
-                    *bar |= (uint64_t)(pci_cfg_read32_stable((uint8_t)bus,
-                            (uint8_t)dev, (uint8_t)fn, 0x1c) & ~0xFu) << 32;
-                }
-                return 0;
-            }
-        }
+typedef struct { uint64_t *bar; } r8125_pci_ctx_t;
+
+static int r8125_pci_match(const x86_pci_dev_t* d, void* p) {
+    if(d->vendor != 0x10EC)
+        return 0;
+    /* 8125-only register map (TxPoll 0x90, IntrMask 0x38): the
+     * 8168/8169 use TxPoll 0x38 / IntrMask 0x3c and a different
+     * RxConfig, so do not claim them here. */
+    if(d->device != 0x8125)
+        return 0;
+    _pci_bus = d->bus;
+    _pci_dev = d->dev;
+    _pci_fn = d->fn;
+    pci_cfg_write16(d->bus, d->dev, d->fn, 0x04,
+            (uint16_t)(pci_cfg_read32(d->bus, d->dev, d->fn, 0x04) | 0x0006));
+    /* BAR2 = MMIO (BAR0 is I/O on these chips) */
+    uint32_t lo = pci_cfg_read32_stable(d->bus, d->dev, d->fn, 0x18);
+    if(lo & 1)
+        return 0;
+    r8125_pci_ctx_t* c = (r8125_pci_ctx_t*)p;
+    *c->bar = lo & ~0xFu;
+    if((lo & 0x6) == 0x4) {     /* 64-bit BAR2: high half in BAR3 */
+        *c->bar |= (uint64_t)(pci_cfg_read32_stable(d->bus, d->dev,
+                d->fn, 0x1c) & ~0xFu) << 32;
     }
-    return -1;
+    return 1;
+}
+
+static int r8125_find(uint64_t *bar) {
+    r8125_pci_ctx_t c;
+    c.bar = bar;
+    return x86_pci_walk(r8125_pci_match, &c) == 1 ? 0 : -1;
 }
 
 /* ---- minimal PHY bring-up -------------------------------------------------
@@ -1030,6 +1060,28 @@ int r8125_init(void) {
     return 0;
 }
 
+uint16_t r8125_irq_devid(void) {
+    if(!_present) return 0;
+    return (uint16_t)(((uint16_t)_pci_bus << 8) |
+            ((uint16_t)_pci_dev << 3) | _pci_fn);
+}
+
+uint32_t r8125_irq_ack(void) {
+    if(!_present) return 0;
+    uint32_t st = rd32(INTR_STAT_8125);
+    if(st != 0)
+        wr32(INTR_STAT_8125, st);
+    return st;
+}
+
+void r8125_irq_enable(int enable) {
+    if(!_present) return;
+    wr32(INTR_MASK_8125, 0);
+    wr32(INTR_STAT_8125, 0xFFFFFFFFu);
+    if(enable)
+        wr32(INTR_MASK_8125, 0x00000023u); /* RxOK | RxErr | LinkChg */
+}
+
 int r8125_read_mac(uint8_t mac[6]) {
     if (!_present) return -1;
     memcpy(mac, _mac, 6);
@@ -1122,7 +1174,7 @@ void r8125_poll(void) {
                 len >= 18 && len <= RX_MAX_FRAME + 4) {
             int slot = (_rxq_head + _rxq_count) % RXQ_SLOTS;
             uint32_t flen = len - 4;   /* strip CRC */
-            memcpy(_rxq[slot].data, _rx_buf[_rx_cur], flen);
+            r8125_copy(_rxq[slot].data, _rx_buf[_rx_cur], flen);
             _rxq[slot].len = (uint16_t)flen;
             _rxq_count++;
             _rx_pkts++;
@@ -1199,7 +1251,7 @@ int r8125_write(const void *buf, uint32_t size) {
         _tx_full_cnt++;
         return 0;
     }
-    memcpy(_tx_buf[d], buf, size);
+    r8125_copy(_tx_buf[d], buf, size);
     _tx_desc[d].addr = _tx_phys[d];
     _tx_desc[d].opts2 = 0;
     /* rtl8169_tx_map(): the last descriptor must carry RingEnd or the chip

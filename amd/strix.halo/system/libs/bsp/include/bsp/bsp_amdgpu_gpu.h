@@ -75,6 +75,7 @@ typedef struct {
  * bsp_amdgpu_gpu_wait_staged() waits for the last submitted dispatch. */
 int32_t bsp_amdgpu_gpu_launch_staged(const bsp_amdgpu_gpu_launch_t* d,
         uint32_t flags);
+int32_t bsp_amdgpu_gpu_fence_staged(void);
 int32_t bsp_amdgpu_gpu_submit_staged(void);
 int32_t bsp_amdgpu_gpu_wait_staged(void);
 

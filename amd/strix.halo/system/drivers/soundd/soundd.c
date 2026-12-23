@@ -1,11 +1,13 @@
 /* Polled HDA PCM playback daemon exposing the EwokOS /dev/sound0 protocol. */
 #include <bsp/x86_pio.h>
+#include <bsp/x86_pci_walk.h>
 #include <bsp/bsp_amdgpu.h>
 #include <bsp/bsp_cs35l41.h>
 #include <ewoksys/syscall.h>
 #include <ewoksys/mmio.h>
 #include <ewoksys/dma.h>
 #include <ewoksys/vdevice.h>
+#include <ewoksys/kernel_tic.h>
 #include <ewoksys/klog.h>
 #include <ewoksys/interrupt.h>
 #include <x86_msix.h>
@@ -14,8 +16,57 @@
 #include <stdint.h>
 #include <string.h>
 #include <unistd.h>
+#include <fcntl.h>
 
 #define HDA_BAR_SIZE 0x4000u
+
+static void sound_copy(uint8_t *dst, const uint8_t *src, uint32_t bytes) {
+#if defined(__x86_64__)
+    if (bytes >= 16) {
+        const void *s = src;
+        void *d = dst;
+        uint64_t n = bytes >> 4;
+        __asm__ __volatile__(
+            "1:\n\t"
+            "movdqu (%0), %%xmm0\n\t"
+            "movdqu %%xmm0, (%1)\n\t"
+            "add $16, %0\n\t"
+            "add $16, %1\n\t"
+            "dec %2\n\t"
+            "jnz 1b\n\t"
+            : "+r"(s), "+r"(d), "+r"(n)
+            :: "xmm0", "memory");
+        uint32_t tail = bytes & 15u;
+        if (tail)
+            memcpy((uint8_t *)d, (const uint8_t *)s, tail);
+        return;
+    }
+#endif
+    memcpy(dst, src, bytes);
+}
+
+static void sound_zero(uint8_t *dst, uint32_t bytes) {
+#if defined(__x86_64__)
+    if (bytes >= 16) {
+        void *p = dst;
+        uint64_t n = bytes >> 4;
+        __asm__ __volatile__(
+            "pxor %%xmm0, %%xmm0\n\t"
+            "1:\n\t"
+            "movdqu %%xmm0, (%0)\n\t"
+            "add $16, %0\n\t"
+            "dec %1\n\t"
+            "jnz 1b\n\t"
+            : "+r"(p), "+r"(n)
+            :: "xmm0", "memory");
+        uint32_t tail = bytes & 15u;
+        if (tail)
+            memset((uint8_t *)p, 0, tail);
+        return;
+    }
+#endif
+    memset(dst, 0, bytes);
+}
 #define HDA_VA_ALC 0x8200D00000ULL
 #define HDA_VA_HDMI 0x8200D10000ULL
 #define HDA_GCAP 0x00
@@ -84,11 +135,19 @@ static int _hw_ok;
 static int _running;
 static int _cap_running;
 static int _prepared;
+static int _codec_ready;
+static uint16_t _codec_fmt;
+static int _cap_codec_ready;
+static uint16_t _cap_codec_fmt;
 static struct pcm_config _cfg;
 static uint16_t _fmt;
 static uint64_t _written;
+static uint32_t _ring_dirty;
+static int _ring_clean;
 static uint64_t _consumed;
 static uint64_t _cap_written;
+static uint32_t _cap_dirty;
+static int _cap_clean;
 static uint64_t _cap_read;
 static uint32_t _cap_last_lpib;
 static uint32_t _last_lpib;
@@ -126,39 +185,42 @@ static void wr32(volatile uint8_t *r, uint32_t off, uint32_t v) {
     *(volatile uint32_t *)(uintptr_t)(r + off) = v;
 }
 
-static int pci_find_hda(uint16_t vendor, uint16_t device,
-        uint8_t *ob, uint8_t *od, uint8_t *of, uint64_t *bar) {
-    for(uint32_t bus = 0; bus < 256; bus++) {
-        for(uint32_t dev = 0; dev < 32; dev++) {
-            for(uint32_t fn = 0; fn < 8; fn++) {
-                uint32_t id = x86_pci_read32((uint8_t)bus, (uint8_t)dev,
-                        (uint8_t)fn, 0);
-                if((uint16_t)id == 0xffffu) {
-                    if(fn == 0)
-                        break;
-                    continue;
-                }
-                if((uint16_t)id != vendor || (uint16_t)(id >> 16) != device)
-                    continue;
-                uint32_t cmd = x86_pci_read32((uint8_t)bus, (uint8_t)dev,
-                        (uint8_t)fn, 4);
-                x86_pci_write16((uint8_t)bus, (uint8_t)dev, (uint8_t)fn, 4,
-                        (uint16_t)(cmd | 0x0406u));
-                uint32_t lo = x86_pci_read32((uint8_t)bus, (uint8_t)dev,
-                        (uint8_t)fn, 0x10);
-                if(lo & 1u)
-                    return -1;
-                *ob = (uint8_t)bus;
-                *od = (uint8_t)dev;
-                *of = (uint8_t)fn;
-                *bar = lo & ~0xfu;
-                return 0;
-            }
-        }
-    }
-    return -1;
+typedef struct {
+    uint16_t vendor;
+    uint16_t device;
+    uint8_t *ob;
+    uint8_t *od;
+    uint8_t *of;
+    uint64_t *bar;
+} hda_pci_ctx_t;
+
+static int hda_pci_match(const x86_pci_dev_t* d, void* p) {
+    hda_pci_ctx_t* c = (hda_pci_ctx_t*)p;
+    if(d->vendor != c->vendor || d->device != c->device)
+        return 0;
+    uint32_t cmd = x86_pci_read32(d->bus, d->dev, d->fn, 4);
+    x86_pci_write16(d->bus, d->dev, d->fn, 4, (uint16_t)(cmd | 0x0406u));
+    uint32_t lo = x86_pci_read32(d->bus, d->dev, d->fn, 0x10);
+    if(lo & 1u)
+        return -1;
+    *c->ob = d->bus;
+    *c->od = d->dev;
+    *c->of = d->fn;
+    *c->bar = lo & ~0xfu;
+    return 2;
 }
 
+static int pci_find_hda(uint16_t vendor, uint16_t device,
+        uint8_t *ob, uint8_t *od, uint8_t *of, uint64_t *bar) {
+    hda_pci_ctx_t c;
+    c.vendor = vendor;
+    c.device = device;
+    c.ob = ob;
+    c.od = od;
+    c.of = of;
+    c.bar = bar;
+    return x86_pci_walk(hda_pci_match, &c) == 2 ? 0 : -1;
+}
 static int hda_reset(volatile uint8_t *r) {
     uint32_t g = rd32(r, HDA_GCTL);
     wr32(r, HDA_GCTL, g & ~HDA_GCTL_CRST);
@@ -221,7 +283,7 @@ static int hda_corb_init(void) {
         _corb_pa = pa + bump;
         _rirb_buf = _corb_buf + 2048u;
     }
-    memset(_corb_buf, 0, 4096);
+    sound_zero(_corb_buf, 4096);
     _corb_wp = 0;
     _corb_rp = 0;
     _rirb_wp = 0;
@@ -328,7 +390,7 @@ static int hda_rate_bits(int rate) {
 }
 
 static void fill_bdl(uint8_t *bdl, ewokos_addr_t ring_pa) {
-    memset(bdl, 0, 256);
+    sound_zero(bdl, 256);
     for(uint32_t i = 0; i < BDL_ENTRIES; i++) {
         uint8_t *e = bdl + i * 16u;
         ewokos_addr_t a = ring_pa + i * BDL_CHUNK;
@@ -887,7 +949,14 @@ static int stream_prepare(void) {
             break;
         usleep(100);
     }
-    memset(_ring, 0, RING_SIZE);
+    if(!_ring_clean) {
+        sound_zero(_ring, RING_SIZE);
+        _ring_clean = 1;
+    }
+    else if(_ring_dirty > 0) {
+        sound_zero(_ring, _ring_dirty);
+    }
+    _ring_dirty = 0;
     c = rd32(_regs, sd + 0x00u);
     c &= ~((0x0fu << 20) | 0x1eu | 0x02u | 0x01u);
     c |= (_stream_tag & 0x0fu) << 20;
@@ -897,8 +966,12 @@ static int stream_prepare(void) {
     wr16(_regs, sd + 0x0cu, BDL_ENTRIES - 1u);
     wr32(_regs, sd + 0x18u, (uint32_t)_bdl_pa);
     wr32(_regs, sd + 0x1cu, (uint32_t)(_bdl_pa >> 32));
-    if(configure_codec() != 0)
-        return -1;
+    if(!_codec_ready || _codec_fmt != _fmt) {
+        if(configure_codec() != 0)
+            return -1;
+        _codec_fmt = _fmt;
+        _codec_ready = 1;
+    }
     _written = 0;
     _consumed = 0;
     _last_lpib = 0;
@@ -924,6 +997,15 @@ static int stream_prepare(void) {
 static void capture_stop(void) {
     if(!_hw_ok || _hdmi)
         return;
+    if(_cap_running) {
+        update_cap_pos();
+        uint32_t d = _cap_written >= RING_SIZE ?
+                RING_SIZE : (uint32_t)_cap_written + 4096u;
+        if(d > RING_SIZE)
+            d = RING_SIZE;
+        if(d > _cap_dirty)
+            _cap_dirty = d;
+    }
     uint32_t c = rd32(_regs, _cap_sd_base + 0x00u);
     wr32(_regs, _cap_sd_base + 0x00u, c & ~0x02u);
     hda_verb(0x0706u, 0x08, 0);
@@ -951,7 +1033,14 @@ static int capture_prepare(void) {
             break;
         usleep(100);
     }
-    memset(_cap_ring, 0, RING_SIZE);
+    if(!_cap_clean) {
+        sound_zero(_cap_ring, RING_SIZE);
+        _cap_clean = 1;
+    }
+    else if(_cap_dirty > 0) {
+        sound_zero(_cap_ring, _cap_dirty);
+    }
+    _cap_dirty = 0;
     _cap_written = 0;
     _cap_read = 0;
     _cap_last_lpib = 0;
@@ -964,16 +1053,21 @@ static int capture_prepare(void) {
     wr16(_regs, sd + 0x0cu, BDL_ENTRIES - 1u);
     wr32(_regs, sd + 0x18u, (uint32_t)_cap_bdl_pa);
     wr32(_regs, sd + 0x1cu, (uint32_t)(_cap_bdl_pa >> 32));
-    hda_verb(0x0705u, 0x01, 0);
-    hda_verb(0x0705u, 0x08, 0);
-    hda_verb(0x0705u, 0x23, 0);
-    hda_verb(0x0705u, 0x12, 0);
-    hda_verb(0x0707u, 0x12, 0x20);
-    for(uint32_t i = 0; i < 4; i++)
-        hda_verb((uint16_t)(0x0370u | i), 0x23, 0x80);
-    hda_verb(0x0374u, 0x23, 0x00);
-    hda_verb(0x0370u, 0x08, 0x17);
-    hda_verb16(0x0200u, 0x08, _fmt);
+    if(!_cap_codec_ready || _cap_codec_fmt != _fmt) {
+        hda_verb(0x0705u, 0x01, 0);
+        hda_verb(0x0705u, 0x08, 0);
+        hda_verb(0x0705u, 0x23, 0);
+        hda_verb(0x0705u, 0x12, 0);
+        hda_verb(0x0707u, 0x12, 0x20);
+        for(uint32_t i = 0; i < 4; i++)
+            hda_verb((uint16_t)(0x0370u | i), 0x23, 0x80);
+        hda_verb(0x0374u, 0x23, 0x00);
+        hda_verb(0x0370u, 0x08, 0x17);
+        hda_verb16(0x0200u, 0x08, _fmt);
+        _cap_codec_fmt = _fmt;
+        _cap_codec_ready = 1;
+    }
+    /* capture_stop releases the stream id; restore it before every start */
     hda_verb(0x0706u, 0x08, (uint8_t)(_cap_tag << 4));
     __sync_synchronize();
     wr32(_regs, sd + 0x00u, rd32(_regs, sd + 0x00u) | 0x02u);
@@ -989,8 +1083,12 @@ static int capture_snapshot(proto_t *out) {
     uint32_t start = lpib >= CAP_SNAPSHOT_SIZE ?
             lpib - CAP_SNAPSHOT_SIZE : 0;
     uint8_t tmp[CAP_SNAPSHOT_SIZE];
-    for(uint32_t i = 0; i < CAP_SNAPSHOT_SIZE; i++)
-        tmp[i] = _cap_ring[(start + i) & (RING_SIZE - 1u)];
+    uint32_t first = CAP_SNAPSHOT_SIZE;
+    if(start + first > RING_SIZE)
+        first = RING_SIZE - start;
+    sound_copy(tmp, _cap_ring + start, first);
+    if(first < CAP_SNAPSHOT_SIZE)
+        sound_copy(tmp + first, _cap_ring, CAP_SNAPSHOT_SIZE - first);
     PF->init(out)->addi(out, _cap_running);
     PF->addi(out, (int32_t)lpib);
     PF->add(out, tmp, (int32_t)CAP_SNAPSHOT_SIZE);
@@ -1016,14 +1114,15 @@ static int sound_write(vdevice_t *dev, int fd, int from_pid, fsinfo_t *info,
     uint32_t chunk = (uint32_t)n;
     if(off + chunk > RING_SIZE)
         chunk = RING_SIZE - off;
-    memcpy(_ring + off, buf, chunk);
+    sound_copy(_ring + off, buf, chunk);
     if(chunk < (uint32_t)n)
-        memcpy(_ring, (const uint8_t *)buf + chunk, (uint32_t)n - chunk);
+        sound_copy(_ring, (const uint8_t *)buf + chunk, (uint32_t)n - chunk);
     _written += (uint64_t)n;
+    if(_written >= RING_SIZE)
+        _ring_dirty = RING_SIZE;
+    else if((uint32_t)_written > _ring_dirty)
+        _ring_dirty = (uint32_t)_written;
     __sync_synchronize();
-    slog("soundd: write %d/%d written=%llu lpib=%u\n", n, size,
-            (unsigned long long)_written,
-            (unsigned)(rd32(_regs, _sd_base + 0x04u) & (RING_SIZE - 1u)));
     return n;
 }
 
@@ -1043,9 +1142,9 @@ static int sound_read(vdevice_t *dev, int fd, int from_pid, fsinfo_t *info,
     uint32_t chunk = (uint32_t)n;
     if(off + chunk > RING_SIZE)
         chunk = RING_SIZE - off;
-    memcpy(buf, _cap_ring + off, chunk);
+    sound_copy(buf, _cap_ring + off, chunk);
     if(chunk < (uint32_t)n)
-        memcpy((uint8_t *)buf + chunk, _cap_ring, (uint32_t)n - chunk);
+        sound_copy((uint8_t *)buf + chunk, _cap_ring, (uint32_t)n - chunk);
     _cap_read += (uint64_t)n;
     return n;
 }
@@ -1136,6 +1235,20 @@ static int sound_close(vdevice_t *dev, int fd, int from_pid, ewokos_addr_t node,
 int main(int argc, char **argv) {
     const char *mnt = argc > 1 ? argv[1] : "/dev/sound0";
     _hdmi = argc > 2 && strcmp(argv[2], "hdmi") == 0;
+    /* Resolve the optional CS35L41 firmware paths in the normal startup
+       context: the first VFS open from inside a device IPC handler costs
+       hundreds of ms even when the file is absent. */
+    {
+        const char *fws[2] = {
+            "/usr/lib/firmware/cirrus/cs35l41-dsp1-spk-prot.wmfw",
+            "/usr/lib/firmware/cirrus/cs35l41-dsp1-spk-prot.bin"
+        };
+        for(int i = 0; i < 2; i++) {
+            int fd = open(fws[i], O_RDONLY);
+            if(fd >= 0)
+                close(fd);
+        }
+    }
     memset(&_cfg, 0, sizeof(_cfg));
     _fmt = 0x0011u;
     vdevice_t dev;

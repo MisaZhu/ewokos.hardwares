@@ -21,6 +21,37 @@ static void blt16(uint32_t* src, uint16_t* dst, uint32_t w, uint32_t h) {
     }
 }
 
+/* Framebuffer writes are uncached on this board; libc memcpy uses rep movsb
+   for large copies, which runs ~16x slower against the scan-out mapping than
+   16-byte SSE stores (695ms vs 42ms for a 4K frame). Keep a local streaming
+   copy for the scan-out. */
+static void fb_copy32(uint8_t* dst, const uint8_t* src, size_t bytes) {
+#if defined(__x86_64__)
+    const void* s = src;
+    void* d = dst;
+    uint64_t n = bytes >> 4;
+    if (n) {
+        __asm__ __volatile__(
+            "1:\n\t"
+            "movdqu (%0), %%xmm0\n\t"
+            "movdqu %%xmm0, (%1)\n\t"
+            "add $16, %0\n\t"
+            "add $16, %1\n\t"
+            "dec %2\n\t"
+            "jnz 1b\n\t"
+            : "+r"(s), "+r"(d), "+r"(n)
+            :: "xmm0", "memory");
+    }
+    size_t tail = bytes & 15u;
+    const uint8_t* ss = (const uint8_t*)s;
+    uint8_t* dd = (uint8_t*)d;
+    while (tail--)
+        *dd++ = *ss++;
+#else
+    memcpy(dst, src, bytes);
+#endif
+}
+
 static uint32_t blt32(const disp_info_t* fbinfo, const graph_t* g) {
     uint32_t bytes_per_pixel = fbinfo->depth / 8;
     uint8_t* dst = (uint8_t*)(uintptr_t)(fbinfo->pointer +
@@ -31,14 +62,14 @@ static uint32_t blt32(const disp_info_t* fbinfo, const graph_t* g) {
     uint32_t total_bytes = (uint32_t)g->h * row_bytes;
 
     if (fbinfo->pitch == row_bytes) {
-        memcpy(dst, src, total_bytes);
+        fb_copy32(dst, (const uint8_t*)src, total_bytes);
         return total_bytes;
     }
 
     for (int32_t y = 0; y < g->h; ++y) {
         uint8_t* dst_row = dst + y * fbinfo->pitch;
         const uint8_t* src_row = (const uint8_t*)(src + y * g->w);
-        memcpy(dst_row, src_row, row_bytes);
+        fb_copy32(dst_row, src_row, row_bytes);
     }
     return total_bytes;
 }

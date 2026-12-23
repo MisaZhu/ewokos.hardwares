@@ -95,7 +95,7 @@ static int32_t ensure_scratch(void) {
 	uint64_t vg = bsp_amdgpu_gpu_map_phys((uint64_t)vp, SCRATCH_VOUT_BYTES);
 	if(vg == 0)
 		return -1;
-	ewokos_addr_t uv = dma_alloc(SCRATCH_UNIF_BYTES);
+	ewokos_addr_t uv = dma_alloc_cached(SCRATCH_UNIF_BYTES);
 	if(uv == 0) {
 		bsp_amdgpu_gpu_unmap_phys(vg);
 		return -1;
@@ -115,6 +115,19 @@ static int32_t ensure_scratch(void) {
 	_unif_cpu = (uint8_t*)(uintptr_t)uv;
 	_scratch_ready = 1;
 	return 0;
+}
+
+static void unif_writeback(void) {
+#if defined(__x86_64__)
+	unsigned long a = ((unsigned long)(uintptr_t)_unif_cpu) & ~63ul;
+	unsigned long e = (((unsigned long)(uintptr_t)_unif_cpu) +
+			GFX1151_MAX_UNIF_DWORDS * 4u + 63ul) & ~63ul;
+	while(a < e) {
+		__asm__ __volatile__("clflush (%0)" :: "r"((void*)a) : "memory");
+		a += 64ul;
+	}
+	__asm__ __volatile__("mfence" ::: "memory");
+#endif
 }
 
 int32_t bsp_g3d_init(void) {
@@ -185,6 +198,7 @@ static int32_t draw_fullscreen(const g3d_prog_t* p,
 			n = GFX1151_MAX_UNIF_DWORDS;
 		memcpy(_unif_cpu, unif, (size_t)n * 4u);
 	}
+	unif_writeback();
 	pgl_karg_t K;
 	memset(&K, 0, sizeof(K));
 	K.bufs[0] = out_gva;
@@ -231,9 +245,12 @@ static int32_t draw_geom(const g3d_prog_t* p,
 		uint32_t nverts, ewokos_addr_t pos_phy, ewokos_addr_t col_phy,
 		int32_t rb_swap, ewokos_addr_t z_phy, uint32_t z_stride,
 		uint8_t first_frame, uint32_t clear_rgba,
-		const void* unif, uint32_t num_uniforms, const void* ctex_ptr) {
+		const void* unif, uint32_t num_uniforms, const void* ctex_ptr,
+		const void* ext_ptr) {
 	const g2d_pgl_ctex_t* ctex = (const g2d_pgl_ctex_t*)ctex_ptr;
+	const g2d_pgl_ext_t* ext = (const g2d_pgl_ext_t*)ext_ptr;
 	(void)z_stride;
+	(void)rb_swap;
 	if(fb_phy == 0 || w <= 0 || h <= 0 || stride < (uint32_t)w * 4u)
 		return G2D_ERR_FAILED;
 	if(nverts < 3u || nverts > GFX1151_MAX_VERTS || (nverts % 3u) != 0u)
@@ -262,15 +279,7 @@ static int32_t draw_geom(const g3d_prog_t* p,
 	uint32_t tex_st[4] = {0, 0, 0, 0}, tex_filt[4] = {0, 0, 0, 0};
 	uint32_t tex_flag[4] = {0, 0, 0, 0};
 	int32_t ret = G2D_ERR_FAILED;
-	if(first_frame) {
-		uint32_t c = clear_rgba;
-		uint32_t px = (c & 0xFF000000u) | ((c & 0x000000FFu) << 16) |
-				(c & 0x0000FF00u) | ((c & 0x00FF0000u) >> 16);
-		(void)rb_swap;
-		bsp_amdgpu_gpu_fill_phys((uint64_t)fb_phy, (uint32_t)fb_bytes, px);
-		if(z_phy != 0)
-			bsp_amdgpu_gpu_fill_phys((uint64_t)z_phy, (uint32_t)w * 4u * (uint32_t)h, 0xFFFFFFFFu);
-	}
+
 	fb_gva = bsp_amdgpu_gpu_map_phys((uint64_t)fb_phy, (uint32_t)fb_bytes);
 	if(fb_gva == 0)
 		goto out;
@@ -329,64 +338,126 @@ static int32_t draw_geom(const g3d_prog_t* p,
 			n = GFX1151_MAX_UNIF_DWORDS;
 		memcpy(_unif_cpu, unif, (size_t)n * 4u);
 	}
+	unif_writeback();
 	uint32_t split = p->split_dwords;
 	if(split > GFX1151_MAX_UNIF_DWORDS)
 		split = GFX1151_MAX_UNIF_DWORDS;
-	pgl_karg_t K;
-	memset(&K, 0, sizeof(K));
+	pgl_karg_t Kx __attribute__((aligned(16)));
+	pgl_karg_t Kr __attribute__((aligned(16)));
+	memset(&Kx, 0, sizeof(Kx));
 	if(kind == 5u) {
-		K.bufs[0] = _vout_gva;
-		K.bufs[1] = pos_gva;
+		Kx.bufs[0] = _vout_gva;
+		Kx.bufs[1] = pos_gva;
 	} else {
-		K.bufs[0] = _vout_gva;
+		Kx.bufs[0] = _vout_gva;
 		if(kind == 1u || kind == 3u) {
-			K.bufs[1] = pos_gva;
-			K.bufs[2] = col_gva;
+			Kx.bufs[1] = pos_gva;
+			Kx.bufs[2] = col_gva;
 			if(kind == 3u)
-				K.bufs[3] = tex0_gva;
+				Kx.bufs[3] = tex0_gva;
 		} else {
-			K.bufs[1] = pos_gva;
+			Kx.bufs[1] = pos_gva;
 		}
 	}
-	K.unif = _unif_gva;
+	Kx.unif = _unif_gva;
 	uint32_t xl = p->xform_local[0] ? p->xform_local[0] : 8u;
 	uint32_t xly = p->xform_local[1] ? p->xform_local[1] : 8u;
 	uint32_t xthreads = xl * xly * (p->xform_local[2] ? p->xform_local[2] : 1u);
 	if(xthreads == 0u) xthreads = 64u;
 	uint32_t gx = (nverts + xthreads - 1u) / xthreads;
-	int32_t rc = bsp_amdgpu_gpu_launch_lsize(p->xform_code, p->xform_words,
-			p->xform_rsrc[0], p->xform_rsrc[1], p->xform_rsrc[2],
-			xl, xly, p->xform_local[2] ? p->xform_local[2] : 1u,
-			gx, 1u, 1u, &K, sizeof(K));
-	if(rc != 0) {
-		ret = rc_to_g2d(rc);
-		goto out;
-	}
-	memset(&K, 0, sizeof(K));
-	K.bufs[0] = fb_gva;
-	K.bufs[1] = _vout_gva;
-	K.bufs[2] = z_gva;
+
+	memset(&Kr, 0, sizeof(Kr));
+	Kr.bufs[0] = fb_gva;
+	Kr.bufs[1] = _vout_gva;
+	Kr.bufs[2] = z_gva;
 	if(kind == 5u) {
 		for(uint32_t i = 0; i < 4u; i++) {
-			K.bufs[3u + i] = tex_gva[i];
-			K.tex_w[i] = tex_w[i];
-			K.tex_h[i] = tex_h[i];
-			K.tex_stride[i] = tex_st[i];
-			K.tex_filter[i] = tex_filt[i];
-			K.tex_flags[i] = tex_flag[i];
+			Kr.bufs[3u + i] = tex_gva[i];
+			Kr.tex_w[i] = tex_w[i];
+			Kr.tex_h[i] = tex_h[i];
+			Kr.tex_stride[i] = tex_st[i];
+			Kr.tex_filter[i] = tex_filt[i];
+			Kr.tex_flags[i] = tex_flag[i];
 		}
 	} else if(kind == 2u || kind == 4u) {
-		K.bufs[3] = tex0_gva;
+		Kr.bufs[3] = tex0_gva;
 	}
-	K.unif = _unif_gva + (uint64_t)split * 4ULL;
+	Kr.unif = _unif_gva + (uint64_t)split * 4ULL;
 	uint32_t ntris = nverts / 3u;
-	uint32_t rgx = (p->geom_tpw == 256u) ? ((ntris + 255u) / 256u) : ntris;
-	rc = bsp_amdgpu_gpu_launch_lsize(p->main_code, p->main_words,
-			p->main_rsrc[0], p->main_rsrc[1], p->main_rsrc[2],
-			p->main_local[0] ? p->main_local[0] : 8u,
-			p->main_local[1] ? p->main_local[1] : 8u,
-			p->main_local[2] ? p->main_local[2] : 1u,
-			rgx, 1u, 1u, &K, sizeof(K));
+	uint32_t rgx, rgy = 1u;
+	if(p->geom_tpw == 32u) {
+		/* 32x32-pixel screen-tile raster: one workgroup per tile.  The
+		 * client passes the scissor rectangle in ext->dispatch_*; launch
+		 * only the 32-pixel-aligned tile rows/cols that cover it. */
+		int32_t dx = 0, dy = 0, dw = w, dh = h;
+		if(ext != NULL && ext->dispatch_w > 0 && ext->dispatch_h > 0) {
+			dx = ext->dispatch_x; dy = ext->dispatch_y;
+			dw = ext->dispatch_w; dh = ext->dispatch_h;
+			if(dx < 0) { dw += dx; dx = 0; }
+			if(dy < 0) { dh += dy; dy = 0; }
+			if(dx + dw > w) dw = w - dx;
+			if(dy + dh > h) dh = h - dy;
+		}
+		if(dw <= 0 || dh <= 0) {
+			dx = 0; dy = 0; dw = w; dh = h;
+		}
+		uint32_t gx0 = (uint32_t)dx / 32u;
+		uint32_t gx1 = ((uint32_t)(dx + dw) + 31u) / 32u;
+		uint32_t gy0 = (uint32_t)dy / 32u;
+		uint32_t gy1 = ((uint32_t)(dy + dh) + 31u) / 32u;
+		rgx = gx1 > gx0 ? gx1 - gx0 : 1u;
+		rgy = gy1 > gy0 ? gy1 - gy0 : 1u;
+	} else if(p->geom_tpw == 256u) {
+		rgx = (ntris + 255u) / 256u;
+	} else {
+		rgx = ntris;
+	}
+
+	(void)clear_rgba;
+	bsp_amdgpu_gpu_launch_t ops[2];
+	memset(ops, 0, sizeof(ops));
+	ops[0].code = p->xform_code;
+	ops[0].code_words = p->xform_words;
+	ops[0].rsrc1 = p->xform_rsrc[0];
+	ops[0].rsrc2 = p->xform_rsrc[1];
+	ops[0].rsrc3 = p->xform_rsrc[2];
+	ops[0].local_x = xl; ops[0].local_y = xly;
+	ops[0].local_z = p->xform_local[2] ? p->xform_local[2] : 1u;
+	ops[0].groups_x = gx; ops[0].groups_y = 1u; ops[0].groups_z = 1u;
+	ops[0].karg = &Kx;
+	ops[0].karg_bytes = sizeof(Kx);
+	ops[1].code = p->main_code;
+	ops[1].code_words = p->main_words;
+	ops[1].rsrc1 = p->main_rsrc[0];
+	ops[1].rsrc2 = p->main_rsrc[1];
+	ops[1].rsrc3 = p->main_rsrc[2];
+	ops[1].local_x = p->main_local[0] ? p->main_local[0] : 8u;
+	ops[1].local_y = p->main_local[1] ? p->main_local[1] : 8u;
+	ops[1].local_z = p->main_local[2] ? p->main_local[2] : 1u;
+	ops[1].groups_x = rgx; ops[1].groups_y = rgy; ops[1].groups_z = 1u;
+	ops[1].karg = &Kr;
+	ops[1].karg_bytes = sizeof(Kr);
+	int32_t rc = 0;
+	if(first_frame && ext != NULL && (ext->color_mask & G2D_PGL_EXT_MASK_FILL_FB) != 0u) {
+		uint32_t c = clear_rgba;
+		uint32_t px = (c & 0xFF000000u) | ((c & 0x000000FFu) << 16) |
+				(c & 0x0000FF00u) | ((c & 0x00FF0000u) >> 16);
+		rc = bsp_amdgpu_gpu_fill_phys((uint64_t)fb_phy, (uint32_t)fb_bytes, px);
+	}
+	if(rc == 0 && first_frame && z_phy != 0 && z_bytes >= 4u)
+		rc = bsp_amdgpu_gpu_fill_phys((uint64_t)z_phy, (uint32_t)z_bytes, 0xFFFFFFFFu);
+	if(rc == 0)
+		rc = bsp_amdgpu_gpu_launch_lsize(ops[0].code, ops[0].code_words,
+				ops[0].rsrc1, ops[0].rsrc2, ops[0].rsrc3,
+				ops[0].local_x, ops[0].local_y, ops[0].local_z,
+				ops[0].groups_x, ops[0].groups_y, ops[0].groups_z,
+				ops[0].karg, ops[0].karg_bytes);
+	if(rc == 0)
+		rc = bsp_amdgpu_gpu_launch_lsize(ops[1].code, ops[1].code_words,
+				ops[1].rsrc1, ops[1].rsrc2, ops[1].rsrc3,
+				ops[1].local_x, ops[1].local_y, ops[1].local_z,
+				ops[1].groups_x, ops[1].groups_y, ops[1].groups_z,
+				ops[1].karg, ops[1].karg_bytes);
 	ret = rc_to_g2d(rc);
 out:
 	for(uint32_t i = 0; i < 4u; i++)
@@ -424,7 +495,7 @@ int32_t bsp_g3d_draw(ewokos_addr_t fb_phy, int32_t w, int32_t h, uint32_t stride
 	if(p->geom_kind != 0) {
 		rc = draw_geom(p, fb_phy, w, h, stride, nverts, pos_phy, col_phy,
 				rb_swap, z_phy, z_stride, first_frame, clear_rgba,
-				unif, num_uniforms, ctex);
+				unif, num_uniforms, ctex, ext);
 	} else {
 		rc = draw_fullscreen(p, fb_phy, w, h, stride, prog_handle,
 				unif, num_uniforms, ctex);
