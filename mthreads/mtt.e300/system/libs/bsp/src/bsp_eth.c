@@ -18,8 +18,10 @@
 #define GEM_NCFGR          0x0004
 #define GEM_NSR            0x0008
 #define GEM_DMACFG         0x0010
+#define GEM_TSR            0x0014
 #define GEM_RBQP           0x0018
 #define GEM_TBQP           0x001c
+#define GEM_ISR            0x0024
 #define GEM_MAN            0x0034
 #define GEM_SA1B           0x0088
 #define GEM_SA1T           0x008c
@@ -30,6 +32,7 @@
 #define NCR_TE             (1u << 3)
 #define NCR_MPE            (1u << 4)
 #define NCR_TSTART         (1u << 9)
+#define NCR_THALT          (1u << 10)
 
 #define NCFGR_SPD          (1u << 0)
 #define NCFGR_FD           (1u << 1)
@@ -39,6 +42,9 @@
 #define NCFGR_CLK_MASK     (7u << 18)
 #define NCFGR_DBW_MASK     (3u << 21)
 #define NCFGR_DBW64        (1u << 21)
+#define TSR_TGO            (1u << 3)
+#define TSR_BEX            (1u << 4)
+#define TSR_UND            (1u << 6)
 
 #define DMACFG_ADDR64      (1u << 30)
 #define DMACFG_RXBS_2048   ((2048u / 64u) << 16)
@@ -58,10 +64,10 @@
 #define RX_CTRL_EOF        (1u << 15)
 #define RX_CTRL_LEN_MASK   0x0fffu
 
-#define ETH_RING_SIZE      128u
+#define ETH_RING_SIZE      256u
 #define ETH_BUF_SIZE       2048u
 #define ETH_DESC_SIZE      16u
-#define ETH_RXQ_SIZE       256u
+#define ETH_RXQ_SIZE       2048u
 #define ETH_FRAME_SLOT     1536u
 
 #define PHY_ADDR           0u
@@ -97,7 +103,7 @@ static int _link_generation;
 static bool _rx_cached;
 static bool _tx_cached;
 
-#define dma_barrier() __asm__ volatile("dmb sy" ::: "memory")
+#define dma_barrier() __asm__ volatile("dsb sy" ::: "memory")
 
 static inline uint32_t gem_rd(uint32_t off) {
     return get32((ewokos_addr_t)(uintptr_t)(_gem + off));
@@ -270,6 +276,18 @@ static void gem_recycle_rx(uint32_t i) {
     dma_barrier();
 }
 
+static void gem_tx_ring_reset(void) {
+    for (uint32_t i = 0; i < ETH_RING_SIZE; i++) {
+        volatile uint32_t* dw = (volatile uint32_t*)(uintptr_t)
+                (_tx_desc + i * ETH_DESC_SIZE);
+        dw[0] = 0;
+        dw[2] = 0;
+        dw[3] = 0;
+        dw[1] = TX_DESC_USED | (i == ETH_RING_SIZE - 1 ? TX_DESC_WRAP : 0);
+    }
+    dma_barrier();
+}
+
 void bsp_eth_poll(void) {
     if (!_present)
         return;
@@ -325,9 +343,46 @@ int bsp_eth_read(void *buf, uint32_t size) {
     return (int)len;
 }
 
+static void gem_halt_tx(void) {
+    uint32_t ncr = gem_rd(GEM_NCR);
+    gem_wr(GEM_NCR, ncr | NCR_THALT);
+    for (uint32_t i = 0; i < 100000; i++) {
+        if (!(gem_rd(GEM_TSR) & TSR_TGO))
+            return;
+    }
+    gem_wr(GEM_NCR, ncr & ~(NCR_TE | NCR_THALT));
+}
+
 int bsp_eth_write(const void *buf, uint32_t size) {
     if (!_present || buf == NULL || size == 0 || size > 1518)
         return 0;
+    uint32_t ncr = gem_rd(GEM_NCR);
+    uint32_t tsr = gem_rd(GEM_TSR);
+    if (!(ncr & NCR_TE) || (tsr & (TSR_BEX | TSR_UND))) {
+        if (_tx_errors < 16) {
+            const uint8_t* p = (const uint8_t*)buf;
+            uint32_t et = 0, proto = 0, sp = 0, dp = 0;
+            if (size >= 14) {
+                et = ((uint32_t)p[12] << 8) | p[13];
+                if (et == 0x0800 && size >= 38) {
+                    proto = p[23];
+                    sp = ((uint32_t)p[34] << 8) | p[35];
+                    dp = ((uint32_t)p[36] << 8) | p[37];
+                }
+            }
+            klog("e300 eth: reset ncr=%08x tsr=%08x idx=%u sz=%u et=%04x pr=%u %u>%u\n",
+                    ncr, tsr, _tx_idx, size, et, proto, sp, dp);
+        }
+        gem_halt_tx();
+        gem_wr(GEM_NCR, NCR_MPE | NCR_RE);
+        gem_tx_ring_reset();
+        gem_wr(GEM_TSR, 0xffffffffu);
+        gem_wr(GEM_TBQPH, (uint32_t)(_tx_desc_phys >> 32));
+        gem_wr(GEM_TBQP, (uint32_t)_tx_desc_phys);
+        _tx_idx = 0;
+        _tx_errors++;
+        gem_wr(GEM_NCR, NCR_MPE | NCR_RE | NCR_TE);
+    }
     uint32_t i = _tx_idx;
     uint32_t next = (i + 1) % ETH_RING_SIZE;
     if (next == i)
@@ -387,9 +442,50 @@ void bsp_eth_stats(char *buf, uint32_t size) {
         snprintf(buf, size, "not present\n");
         return;
     }
+    uint16_t live_bmsr = 0;
+    (void)gem_mdio_read(PHY_ADDR, PHY_BMSR, &live_bmsr);
+    uint32_t i = _tx_idx;
+    uint32_t dctrl = 0, daddr_lo = 0, daddr_hi = 0;
+    if (_tx_desc != NULL) {
+        dctrl = *tx_desc_w(i, 1);
+        daddr_lo = *tx_desc_w(i, 0);
+        daddr_hi = *tx_desc_w(i, 2);
+    }
+    uint32_t tbqp_hi = gem_rd(GEM_TBQPH);
+    uint32_t tbqp_lo = gem_rd(GEM_TBQP);
+    uint64_t tbqp = ((uint64_t)tbqp_hi << 32) | (tbqp_lo & ~0xfu);
+    uint32_t hw_idx = 0;
+    if (tbqp >= _tx_desc_phys && tbqp < _tx_desc_phys + ETH_RING_SIZE * ETH_DESC_SIZE)
+        hw_idx = (uint32_t)((tbqp - _tx_desc_phys) / ETH_DESC_SIZE);
+    uint32_t hctrl = 0, haddr_lo = 0, haddr_hi = 0;
+    if (_tx_desc != NULL && hw_idx < ETH_RING_SIZE) {
+        hctrl = *tx_desc_w(hw_idx, 1);
+        haddr_lo = *tx_desc_w(hw_idx, 0);
+        haddr_hi = *tx_desc_w(hw_idx, 2);
+    }
+    volatile uint32_t* smmu = (volatile uint32_t*)(uintptr_t)
+            ((uint8_t*)_gem - GEM_OFF + 0x1000000u);
+    uint32_t smmu_cr0 = smmu[0x20 / 4];
+    uint32_t smmu_cr0ack = smmu[0x24 / 4];
+    uint32_t smmu_gbpa = smmu[0x44 / 4];
+    uint32_t strtab_lo = smmu[0x80 / 4];
+    uint32_t strtab_hi = smmu[0x84 / 4];
     snprintf(buf, size,
-            "phy=%04x:%04x bmsr=%04x link=%u\n"
-            "rx=%u tx=%u dropped=%u rxe=%u txe=%u queued=%u\n",
-            _phy_id1, _phy_id2, _bmsr, _link_up, _rx_packets,
-            _tx_packets, _rx_dropped, _rx_errors, _tx_errors, _rxq_count);
+            "phy=%04x:%04x bmsr=%04x live=%04x link=%u\n"
+            "rx=%u tx=%u dropped=%u rxe=%u txe=%u queued=%u\n"
+            "ncr=%08x nsr=%08x tsr=%08x isr=%08x tbqp=%08x/%08x\n"
+            "txi=%u dctrl=%08x daddr=%08x/%08x\n"
+            "txd=%08x/%08x txb=%08x/%08x hwi=%u hctrl=%08x haddr=%08x/%08x\n"
+            "smmu=%08x/%08x gbpa=%08x strtab=%08x/%08x dmacfg=%08x ncfgr=%08x\n",
+            _phy_id1, _phy_id2, _bmsr, live_bmsr, _link_up,
+            _rx_packets, _tx_packets, _rx_dropped, _rx_errors, _tx_errors,
+            _rxq_count,
+            gem_rd(GEM_NCR), gem_rd(GEM_NSR), gem_rd(GEM_TSR), gem_rd(GEM_ISR),
+            tbqp_hi, tbqp_lo,
+            i, dctrl, daddr_hi, daddr_lo,
+            (uint32_t)(_tx_desc_phys >> 32), (uint32_t)_tx_desc_phys,
+            (uint32_t)(_tx_buf_phys >> 32), (uint32_t)_tx_buf_phys,
+            hw_idx, hctrl, haddr_hi, haddr_lo,
+            smmu_cr0, smmu_cr0ack, smmu_gbpa, strtab_hi, strtab_lo,
+            gem_rd(GEM_DMACFG), gem_rd(GEM_NCFGR));
 }

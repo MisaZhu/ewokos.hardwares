@@ -15,4 +15,11 @@ LDFLAGS += -L $(SDK_DIR)/lib
 CFLAGS += -I include -I $(SDK_DIR)/include -I $(MAKEINC_DIR)/../include
 CXXFLAGS += -I include -I $(SDK_DIR)/include -I $(MAKEINC_DIR)/../include
 
-export BSP_LFLAGS = -lbsp
+export BSP_LFLAGS = -lbsp -lz
+
+# portablegl GPU offload on the M1000 GPU: fixed geometry kernels map onto the
+# captured MUSA pgl_m1 job bundle (precompiled kernels only, no GLSL compiler).
+export PGL_G3D=yes
+export PGL_G3D_FRONTEND=no
+PGL_G3D_COMPILER_DIR := $(dir $(abspath $(lastword $(MAKEFILE_LIST))))libs/m1compiler
+export PGL_G3D_COMPILER_DIR

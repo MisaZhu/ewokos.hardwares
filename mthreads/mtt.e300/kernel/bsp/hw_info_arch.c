@@ -178,6 +178,12 @@ void kalloc_arch(void) {
         ex[j + 1] = key;
     }
 
+    printf("[EXCL] base=0x%llx top=0x%llx n=%u\n",
+            (unsigned long long)base, (unsigned long long)top, n);
+    for (uint32_t i = 0; i < n; i++)
+        printf("[EXCL%u] 0x%llx..0x%llx\n", i,
+                (unsigned long long)ex[i].base,
+                (unsigned long long)ex[i].top);
     ewokos_addr_t cur = base;
     for (uint32_t i = 0; i < n; i++) {
         if (ex[i].top <= cur || ex[i].base >= top)

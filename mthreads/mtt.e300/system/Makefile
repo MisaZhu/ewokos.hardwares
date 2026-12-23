@@ -12,15 +12,40 @@ EWOKOS_ROOT_DIR = $(ewokos)
 BUILD_DIR = $(SYS_ROOT_DIR)/build_$(ARCH)/$(HW)
 TARGET_DIR = $(BUILD_DIR)/rootfs
 
-# Console-only bring-up image: shared system/basic (core/vfsd/init/shell +
-# ramfs+timer daemons) plus this machine's libbsp and the 16550 uartd.
-all: basic
+# Full self-root xwin desktop image: shared system/basic (core/vfsd/init/shell +
+# ramfs+timer daemons), this machine's libbsp/uartd, GUI/g2dd stack and the
+# shared xwin desktop (xserverd + misa WM + desktop apps).
+all: x
 	@echo "all done."
 
 include $(SYS_ROOT_DIR)/platform/make.inc
 
-basic: basic_sys
+basic: gui_sys
 	@$(MAKE) final
+
+x: x_sys
+	@$(MAKE) final
+
+x_sys: gui_sys
+	$(MAKE) -C $(SYS_ROOT_DIR)/xwin
+	@mkdir -p $(TARGET_DIR)/etc/x
+	@cp -p etc/xwin/init.rd $(TARGET_DIR)/etc/init.rd
+	@cp -p etc/xwin/x/xinit.rd $(TARGET_DIR)/etc/x/xinit.rd
+	@cp -p etc/xwin/x/x.json $(TARGET_DIR)/etc/x/x.json
+
+gui_sys: basic_sys
+	$(MAKE) -C $(SYS_ROOT_DIR)/gui/libs
+	$(MAKE) -C $(SYS_ROOT_DIR)/gui/drivers/g2dd
+	$(MAKE) -C $(SYS_ROOT_DIR)/gui/drivers/displaymand
+	$(MAKE) -C $(SYS_ROOT_DIR)/gui/drivers/fontd
+	$(MAKE) -C $(SYS_ROOT_DIR)/gui/drivers/consoled
+	$(MAKE) -C $(SYS_ROOT_DIR)/gui/bin/load_font
+	$(MAKE) -C drivers/fbdisplayd
+	@mkdir -p $(TARGET_DIR)/usr/system/fonts $(TARGET_DIR)/usr/system/icons
+	@cp -p $(SYS_ROOT_DIR)/gui/usr/system/fonts/system.ttf $(TARGET_DIR)/usr/system/fonts/
+	@cp -p $(SYS_ROOT_DIR)/gui/usr/system/icons/cpu.png $(TARGET_DIR)/usr/system/icons/
+	@cp -p $(SYS_ROOT_DIR)/gui/etc/console.json $(TARGET_DIR)/etc/
+	@cp -Rp etc/gui/. $(TARGET_DIR)/etc/
 
 platform_headers:
 	@mkdir -p $(BUILD_DIR)/include
@@ -50,4 +75,4 @@ clean:
 	rm -rf $(BUILD_DIR)
 	rm -rf build_$(ARCH)
 
-.PHONY: all basic basic_sys platform_headers clean
+.PHONY: all basic x x_sys gui_sys basic_sys platform_headers clean

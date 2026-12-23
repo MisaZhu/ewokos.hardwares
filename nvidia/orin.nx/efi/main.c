@@ -21,8 +21,8 @@
 /* Must match machines/nvidia/orin.nano/kernel/config.mk, mkos.lds.S and
  * bsp/hw_arch.h. */
 #define ORIN_RAM_BASE        0x80000000ULL
-#define ORIN_KERNEL_PHYS     0x80080000ULL
-#define ORIN_BOOTINFO_PHYS   0x80070000ULL
+#define ORIN_KERNEL_PHYS     0x90080000ULL
+#define ORIN_BOOTINFO_PHYS   0x90070000ULL
 #define ORIN_KERNEL_RESERVE  (16ULL * 1024 * 1024)
 #define ORIN_BOOTINFO_SIZE   0x10000ULL
 #define ORIN_USABLE_LIMIT    (8ULL * 1024 * 1024 * 1024)
@@ -522,12 +522,30 @@ static int mpidr_in_list(const uint64_t* list, uint32_t count, uint64_t mpidr) {
     return 0;
 }
 
-/* Fallback layouts for the two known Tegra234 modules, used only when the
- * firmware DTB parse does not produce a complete table. */
+/* Tegra234 CPU affinities have Aff0 == 0, Aff1 in 0..3 (core in cluster)
+ * and Aff2 in 0..2 (cluster).  CPU node indexes are not affinities: a
+ * sequential cpu@0..cpu@7 numbering would put 1..7 in Aff0 and must not be
+ * accepted as an MPIDR table. */
+static int mpidr_shape_ok(uint64_t m) {
+    if (m & ~0xFFFFFFULL)
+        return 0;
+    if ((m & 0xFFULL) != 0)
+        return 0;
+    if (((m >> 8) & 0xFFULL) > 3)
+        return 0;
+    if (((m >> 16) & 0xFFULL) > 2)
+        return 0;
+    return 1;
+}
+
+/* Fallback layouts for the two board-verified Tegra234 modules, used only
+ * when the firmware DTB does not yield a complete table.  Orin Nano is
+ * cluster0's four cores plus cluster1 cores 2..3; Orin NX 16GB is clusters
+ * 1 and 2 (boot core 0x10000). */
 static const uint64_t g_orin_nano_mpidr[6] = {
     0x0ULL, 0x100ULL, 0x200ULL, 0x300ULL, 0x10200ULL, 0x10300ULL,
 };
-static const uint64_t g_orin_nx_mpidr[8] = {
+static const uint64_t g_orin_nx_hi_mpidr[8] = {
     0x10000ULL, 0x10100ULL, 0x10200ULL, 0x10300ULL,
     0x20000ULL, 0x20100ULL, 0x20200ULL, 0x20300ULL,
 };
@@ -2062,14 +2080,14 @@ uint64_t efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE* SystemTable) {
         uint64_t dtb_mpidr[ORIN_MAX_CORES];
         uint32_t dtb_n = fdt_cores(dtb_addr, dtb_mpidr, ORIN_MAX_CORES);
         int nx_layout = str_has_nx(board_model) || boot_mpidr >= 0x10000ULL;
-        const uint64_t* known = nx_layout ? g_orin_nx_mpidr :
+        const uint64_t* known = nx_layout ? g_orin_nx_hi_mpidr :
                 g_orin_nano_mpidr;
         uint32_t known_n = nx_layout ? 8u : 6u;
-        int use_dtb = (dtb_n == known_n &&
+        int use_dtb = (dtb_n > 0 &&
                 mpidr_in_list(dtb_mpidr, dtb_n, boot_mpidr));
         if (use_dtb) {
             for (uint32_t i = 0; i < dtb_n && use_dtb; i++) {
-                if (!mpidr_in_list(known, known_n, dtb_mpidr[i]))
+                if (!mpidr_shape_ok(dtb_mpidr[i]))
                     use_dtb = 0;
                 for (uint32_t j = 0; j < i; j++)
                     if (dtb_mpidr[j] == dtb_mpidr[i])

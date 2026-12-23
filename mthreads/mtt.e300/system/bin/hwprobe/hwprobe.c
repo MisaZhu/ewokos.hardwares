@@ -12,6 +12,7 @@
 #include <bsp/bsp_pca9555.h>
 #include <bsp/bsp_qspi.h>
 #include <bsp/bsp_gpio.h>
+#include <bsp/bsp_gpu.h>
 
 #define SDHCI_BASE_OFF 0x738200u
 #define XHCI_CONFIG 0x38u
@@ -19,6 +20,42 @@
 #define REG16(off) (*(volatile uint16_t*)(_mmio_base + (off)))
 #define WREG32(off, v) put32(_mmio_base + (off), (v))
 #define WREG16(off, v) (*(volatile uint16_t*)(_mmio_base + (off)) = (v))
+
+
+static void probe_gpu(void) {
+    const char* fw = "/etc/firmware/mthreads/mtfw-gen2_1.bin";
+    int r = bsp_gpu_init(fw);
+    const bsp_gpu_diag_t* d = bsp_gpu_diag();
+    printf("GPU init=%d stage=%u err=%d fwsize=%u\n",
+            r, d->stage, d->err, d->fw_size);
+    printf("GPU regs=%08x %08x %08x %08x daa=%08x misc=%08x\n",
+            d->cfg_regs[0], d->cfg_regs[1], d->cfg_regs[2], d->cfg_regs[3],
+            d->daa_reg, d->misc_reg);
+    printf("GPU dma fwif=%llx init=%llx core=%llx item=%llx\n",
+            (unsigned long long)d->fwif_pa,
+            (unsigned long long)d->init_pa,
+            (unsigned long long)d->coremem_pa,
+            (unsigned long long)d->item_pa);
+    printf("GPU mtext=%llx pt=%llx fwva=%08x mmu=%08x/%08x\n",
+            (unsigned long long)d->mtext_pa,
+            (unsigned long long)d->mmu_pt_pa,
+            d->fw_meta_addr, d->mmu_root_lo, d->mmu_root_hi);
+    printf("GPU fwstatus=%08x bootstage=%08x\n", d->fw_status, d->boot_stage);
+    if (r != 0)
+        return;
+    int n = bsp_gpu_submit_nop(1000);
+    d = bsp_gpu_diag();
+    printf("GPU nop rc=%d respval=%u token=%llx rd=%u wr=%u\n", n,
+            d->resp_value, (unsigned long long)d->resp_token,
+            d->resp_rd_idx, d->resp_wr_idx);
+    if (n == 0) {
+        int g = bsp_gpu_submit_gpu_nop(1000);
+        d = bsp_gpu_diag();
+        printf("GPU gpu_nop rc=%d respval=%u token=%llx rd=%u wr=%u\n", g,
+                d->resp_value, (unsigned long long)d->resp_token,
+                d->resp_rd_idx, d->resp_wr_idx);
+    }
+}
 
 static void dump_mmio(void) {
     printf("GEM NCR=%08x NCFGR=%08x NSR=%08x DMACFG=%08x\n",
@@ -413,6 +450,10 @@ int main(int argc, char** argv) {
     }
     if (argc > 1 && strcmp(argv[1], "gpioprobe") == 0) {
         probe_gpio();
+        return 0;
+    }
+    if (argc > 1 && strcmp(argv[1], "gpuprobe") == 0) {
+        probe_gpu();
         return 0;
     }
     printf("\nhwprobe: mmio=%llx\n", (unsigned long long)_mmio_base);
