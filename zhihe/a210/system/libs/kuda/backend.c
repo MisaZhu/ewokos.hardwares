@@ -23,6 +23,12 @@ struct span {
 
 static struct span *spans;
 static unsigned long launches[TOQR_OP_COUNT];
+static int enable_gqa_rows = 1;
+
+void torq_gqa_enable(int enabled)
+{
+    enable_gqa_rows = enabled;
+}
 
 static struct torq_phase *profile;
 static const int *generated;
@@ -220,6 +226,7 @@ static const struct operator_abi operators[TOQR_OP_COUNT] = {
     [TORQ_PREPACK]    = {"k3_prepack",           4, {8, 4, 4, 4}},
     [TORQ_Q4_GEMM]    = {"q4k_gemm",             6, {8, 8, 8, 4, 4, 4}},
     [TORQ_Q6_GEMM]    = {"q6k_gemm",             6, {8, 8, 8, 4, 4, 4}},
+    [TORQ_GQA_ROWS]   = {"attention_prefill_gqa_rows", 10, {8, 8, 8, 8, 4, 4, 4, 4, 4, 4}},
 };
 
 static void describe(struct kuda_kernel_info *kernel, const struct operator_abi *op)
@@ -241,14 +248,28 @@ static CUresult load_image(CUmodule mod, const void *image, size_t length)
     size_t count;
     if (length == sizeof(module_image) - 1 && !memcmp(image, module_image, length))
         count = 1;
-    else if (length == sizeof(TOQR_LLAMA_TILE) - 1 && !memcmp(image, TOQR_LLAMA_TILE, length))
-        count = TOQR_OP_COUNT;
-    else
+    else if (length == sizeof(TOQR_LLAMA_TILE) - 1 && !memcmp(image, TOQR_LLAMA_TILE, length)) {
+        /* A module's synchronous launches share one score tile, including
+         * graph replay. Hide the optional symbol for the serial control. */
+        count = enable_gqa_rows ? TOQR_OP_COUNT : TORQ_GQA_ROWS;
+        if (enable_gqa_rows) {
+            mod->be_priv = malloc(TORQ_GQA_TILE * TORQ_GQA_LIMIT * sizeof(float));
+            if (!mod->be_priv)
+                return KUDA_ERROR_OUT_OF_MEMORY;
+        }
+    } else
         return KUDA_ERROR_INVALID_IMAGE;
 
     for (size_t i = 0; i < count; ++i)
         describe(&mod->kernels[i], &operators[i]);
     mod->nkernels = count;
+    return KUDA_SUCCESS;
+}
+
+static CUresult unload_image(CUmodule mod)
+{
+    free(mod->be_priv);
+    mod->be_priv = NULL;
     return KUDA_SUCCESS;
 }
 
@@ -484,8 +505,10 @@ static CUresult launch_rope(CUcontext ctx, enum toqr_op op,
                          pairs, op != TOQR_ROPE) ? KUDA_SUCCESS : KUDA_ERROR_OUT_OF_MEMORY;
 }
 
-static CUresult launch_gqa(CUcontext ctx, const uint8_t *args, uint64_t threads)
+static CUresult launch_gqa(CUcontext ctx, CUmodule mod, const struct kuda_launch_cfg *cfg,
+                           int batch)
 {
+    const uint8_t *args = cfg->params;
     CUdeviceptr q = read_ptr(args, 0), k = read_ptr(args, 8);
     CUdeviceptr v = read_ptr(args, 16), out = read_ptr(args, 24);
     int heads = read_int(args, 32), kv_heads = read_int(args, 36);
@@ -493,10 +516,20 @@ static CUresult launch_gqa(CUcontext ctx, const uint8_t *args, uint64_t threads)
     if (heads <= 0 || kv_heads <= 0 || heads % kv_heads || hd <= 0 ||
         plen <= 0 || plen > maxpos)
         return KUDA_ERROR_INVALID_VALUE;
-    size_t per_token = (size_t)kv_heads * hd;
-    if ((size_t)plen > SIZE_MAX / per_token)
+    size_t rows = 1;
+    if (batch) {
+        if (cfg->block[0] != 64 || cfg->grid[0] % heads || !mod->be_priv)
+            return KUDA_ERROR_INVALID_VALUE;
+        rows = cfg->grid[0] / heads;
+        if (rows < 2 || rows - 1 > (size_t)(maxpos - plen) ||
+            rows - 1 + plen > TORQ_GQA_LIMIT)
+            return KUDA_ERROR_INVALID_VALUE;
+    }
+    size_t positions = plen + rows - 1;
+    size_t per_token = (size_t)kv_heads * hd, qd = (size_t)heads * hd;
+    if (positions > SIZE_MAX / per_token || rows > SIZE_MAX / qd)
         return KUDA_ERROR_INVALID_VALUE;
-    size_t kv = (size_t)plen * per_token, query = (size_t)heads * hd;
+    size_t kv = positions * per_token, query = rows * qd;
     if (!float_span(ctx, q, query) || !float_span(ctx, out, query) ||
         !float_span(ctx, k, kv) || !float_span(ctx, v, kv))
         return KUDA_ERROR_INVALID_VALUE;
@@ -505,16 +538,31 @@ static CUresult launch_gqa(CUcontext ctx, const uint8_t *args, uint64_t threads)
         overlaps(out, bytes, v, kv_bytes))
         return KUDA_ERROR_INVALID_VALUE;
 
-    int active = threads < (uint64_t)heads ? (int)threads : heads;
+    float scale = read_float(args, 52);
+    float *scratch = plen <= TORQ_GQA_LIMIT ? mod->be_priv : NULL;
     struct torq_phase *phase = torq_profile_current();
     uint64_t start = phase ? fine_cnt_read() : 0;
-    int ok = toqr_tile_attention_gqa(input(q), input(k), input(v), output(out),
-                                     heads, active, kv_heads, hd, plen, read_float(args, 52));
+    if (batch) {
+        torq_tile_gqa_rows(input(q), input(k), input(v), output(out),
+                           heads, kv_heads, hd, plen, (int)rows, scale, scratch);
+    } else {
+        uint64_t threads = (uint64_t)cfg->grid[0] * cfg->block[0];
+        int active = threads < (uint64_t)heads ? (int)threads : heads;
+        float *scores = scratch ? scratch : malloc((size_t)plen * sizeof(float));
+        if (!scores)
+            return KUDA_ERROR_OUT_OF_MEMORY;
+        toqr_tile_attention_gqa(input(q), input(k), input(v), output(out),
+                                heads, active, kv_heads, hd, plen, scale, scores);
+        if (!scratch)
+            free(scores);
+    }
     if (phase) {
         phase->attention_ticks += fine_cnt_read() - start;
         ++phase->attention_calls;
+        phase->attention_rows += rows;
+        phase->attention_batches += batch;
     }
-    return ok ? KUDA_SUCCESS : KUDA_ERROR_OUT_OF_MEMORY;
+    return KUDA_SUCCESS;
 }
 
 static CUresult launch(CUcontext ctx, CUfunction f, const struct kuda_launch_cfg *cfg)
@@ -557,7 +605,8 @@ static CUresult launch(CUcontext ctx, CUfunction f, const struct kuda_launch_cfg
         result = launch_rope(ctx, op, cfg->params, threads);
         break;
     case TOQR_GQA:
-        result = launch_gqa(ctx, cfg->params, threads);
+    case TORQ_GQA_ROWS:
+        result = launch_gqa(ctx, f->mod, cfg, op == TORQ_GQA_ROWS);
         break;
     default:
         return KUDA_ERROR_NOT_SUPPORTED;
@@ -611,6 +660,7 @@ const struct kuda_backend *kuda_backend_bsp(void)
     ops.device_total_mem = total_memory;
     ops.mem_info = memory_info;
     ops.module_load_image = load_image;
+    ops.module_unload = unload_image;
     ops.module_load = refuse_sim_module;
     ops.mem_alloc = alloc_span;
     ops.mem_free = free_span;

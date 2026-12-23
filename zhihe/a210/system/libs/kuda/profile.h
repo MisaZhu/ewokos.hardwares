@@ -13,7 +13,8 @@ struct torq_cost {
 struct torq_phase {
     struct torq_cost q4, q6;
     uint64_t attention_ticks;
-    unsigned long attention_calls;
+    uint64_t qk_ticks, softmax_ticks, pv_ticks;
+    unsigned long attention_calls, attention_rows, attention_batches;
 };
 
 /* The A210 backend runs all launches synchronously on the calling thread. */

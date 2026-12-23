@@ -11,6 +11,7 @@
 #include "profile.h"
 
 int toqr_check_quant_gemv(void);
+int torq_check_gqa(void);
 
 struct dispatch_counts {
     unsigned long count[TOQR_OP_COUNT];
@@ -41,7 +42,7 @@ static unsigned long total_calls(struct dispatch_counts calls)
 }
 
 struct options {
-    int prepack, gemm, cache, stream, shared_q4, profile;
+    int prepack, gemm, cache, stream, shared_q4, profile, gqa_rows;
 };
 
 static llm_engine *bench_load(const char *path, int context, struct options opts, double *load_ms)
@@ -49,6 +50,7 @@ static llm_engine *bench_load(const char *path, int context, struct options opts
     /* Reset counters here so standalone GEMV checks do not affect the model. */
     torq_configure(opts.prepack, opts.cache, opts.stream);
     torq_q4_enable(opts.shared_q4);
+    torq_gqa_enable(opts.gqa_rows);
     if (setenv("LLM_PB", "8", 1) || setenv("LLM_MX", opts.gemm ? "1" : "0", 1))
         return NULL;
     struct timespec start, end;
@@ -65,6 +67,8 @@ static struct torq_pack_stats report_pack(struct options opts, double load_ms,
 {
     struct torq_pack_stats s = torq_pack_stats();
     struct torq_q4_stats q4 = torq_q4_stats();
+    printf("TORQ_GQA enabled=%d batched=%lu single=%lu\n",
+           opts.gqa_rows, calls.count[TORQ_GQA_ROWS], calls.count[TOQR_GQA]);
     printf("TORQ_Q4 shared=%d panels=%lu panel_rows=%lu saved_passes=%lu\n",
            opts.shared_q4, q4.panels, q4.rows, q4.rows - q4.panels);
     printf("TORQ_PACK enabled=%d load_ms=%.3f prepack_us=%lu matrices=%lu "
@@ -89,10 +93,13 @@ static void report_phase(const char *name, const struct torq_phase *p, uint32_t 
            name, (a->ticks - a->scale_ticks) * ms, (b->ticks - b->scale_ticks) * ms,
            p->attention_ticks * ms, (a->scale_ticks + b->scale_ticks) * ms,
            a->scale_ticks * ms, b->scale_ticks * ms);
+    printf("TORQ_ATTN phase=%s qk_ms=%.6f softmax_ms=%.6f pv_ms=%.6f\n",
+           name, p->qk_ticks * ms, p->softmax_ticks * ms, p->pv_ticks * ms);
     printf("TORQ_CALLS phase=%s q4_gemm=%lu q4_gemv=%lu q6_gemm=%lu q6_gemv=%lu "
-           "attention=%lu q4_scale_tiles=%lu q6_scale_tiles=%lu\n",
+           "attention=%lu attention_rows=%lu attention_batches=%lu "
+           "q4_scale_tiles=%lu q6_scale_tiles=%lu\n",
            name, a->gemm, a->gemv, b->gemm, b->gemv, p->attention_calls,
-           a->scale_tiles, b->scale_tiles);
+           p->attention_rows, p->attention_batches, a->scale_tiles, b->scale_tiles);
 }
 
 /* Deterministic libllm fixture. Golden logits use GGUF dequantization
@@ -161,6 +168,11 @@ static int check_fixture(struct options opts)
         ? s.matrices && s.prepacked_tiles && !s.online_tiles &&
           s.reused_tiles == passes * s.prepacked_tiles
         : !s.matrices && !s.prepacked_tiles && !s.reused_tiles && s.online_tiles;
+    if (calls.count[TORQ_GQA_ROWS] != (opts.gqa_rows ? 2 : 0) ||
+        calls.count[TOQR_GQA] != (opts.gqa_rows ? 6 : 12)) {
+        puts("TORQ fixture GQA dispatch mismatch");
+        ok = 0;
+    }
     if (!packing_ok || s.scale_expansions + s.scale_hits != visits ||
         (opts.cache ? (!s.scale_bytes || s.scale_hits != visits) : (s.scale_bytes || s.scale_hits)) ||
         calls.count[TORQ_Q4_GEMM] != (opts.gemm ? 10 : 0) ||
@@ -184,7 +196,7 @@ static int check_fixture(struct options opts)
 
 int main(int argc, char **argv)
 {
-    struct options opts = {1, 1, 1, 1, 1, 0};
+    struct options opts = {1, 1, 1, 1, 1, 0, 1};
     while (argc > 1) {
         const char *arg = argv[argc - 1];
         if (!strcmp(arg, "--no-prepack"))
@@ -197,6 +209,8 @@ int main(int argc, char **argv)
             opts.stream = 0;
         else if (!strcmp(arg, "--q4-serial"))
             opts.shared_q4 = 0;
+        else if (!strcmp(arg, "--gqa-serial"))
+            opts.gqa_rows = 0;
         else if (!strcmp(arg, "--profile"))
             opts.profile = 1;
         else
@@ -214,12 +228,12 @@ int main(int argc, char **argv)
         return 1;
     }
     if (argc == 2 && !strcmp(argv[1], "--check") && !opts.profile)
-        return toqr_check_quant_gemv() || check_fixture(opts);
+        return toqr_check_quant_gemv() || torq_check_gqa() || check_fixture(opts);
     if ((argc != 3 && argc != 4) || (strcmp(argv[2], "torq-tile") && strcmp(argv[2], "rvv"))) {
         puts("usage: a210-rvv-bench model.gguf torq-tile [2-96 tokens | 256+1] [options]");
         puts("       a210-rvv-bench --check [options]");
         puts("options: --no-gemm --no-scale-cache --no-gemv-stream --no-prepack");
-        puts("         --q4-serial --profile (generation only)");
+        puts("         --q4-serial --gqa-serial --profile (generation only)");
         return 1;
     }
     enum { max_tokens = 96, prompt_len = 256 };
@@ -282,7 +296,8 @@ int main(int argc, char **argv)
     report_pack(opts, load_ms, calls);
     if (rc || nids != tokens || stats.gen_tokens != tokens || !stats.decode_steps ||
         (fixed && (stats.prompt_tokens != prompt_len || stats.prompt_cached ||
-                   stats.decode_steps != 1 || (opts.gemm &&
+                   stats.decode_steps != 1 || (opts.gqa_rows && !calls.count[TORQ_GQA_ROWS]) ||
+                   (opts.gemm &&
                    !calls.count[TORQ_Q4_GEMM] && !calls.count[TORQ_Q6_GEMM]))) ||
         stats.prefill_ms <= 0 || stats.decode_ms <= 0 || !calls.count[TOQR_ADD]) {
         printf("TORQ bench incomplete rc=%d tokens=%d tile_launches=%lu q4k=%lu q6k=%lu\n",

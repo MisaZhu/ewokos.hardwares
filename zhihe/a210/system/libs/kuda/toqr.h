@@ -14,7 +14,9 @@ enum toqr_op {
     TOQR_ADD, TOQR_MUL, TOQR_SILU, TOQR_RMS, TOQR_FP32_GEMV,
     TOQR_Q4_GEMV, TOQR_Q6_GEMV, TOQR_Q4_ROW, TOQR_Q6_ROW,
     TOQR_ROPE, TOQR_NEOX, TOQR_NEOX_SCALE, TOQR_GQA, TORQ_PREPACK,
-    TORQ_Q4_GEMM, TORQ_Q6_GEMM, TOQR_OP_COUNT
+    TORQ_Q4_GEMM, TORQ_Q6_GEMM,
+    /* Keep last so the serial control can omit this optional entry. */
+    TORQ_GQA_ROWS, TOQR_OP_COUNT
 };
 
 enum { TOQR_K_BLOCK = 256, TOQR_Q4_K_BYTES = 144, TOQR_Q6_K_BYTES = 210 };
@@ -22,6 +24,7 @@ enum { TOQR_K_BLOCK = 256, TOQR_Q4_K_BYTES = 144, TOQR_Q6_K_BYTES = 210 };
 int toqr_rvv_available(void);
 int torq_current_hart(unsigned long *hart);
 unsigned long toqr_launches(enum toqr_op op);
+void torq_gqa_enable(int enabled);
 
 struct torq_q4_stats {
     unsigned long panels, rows;

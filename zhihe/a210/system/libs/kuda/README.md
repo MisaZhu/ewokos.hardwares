@@ -14,7 +14,7 @@ libllm → kuLaunchKernel → TORQ → TORQ-Tile and RVV operators → A210 CPU
 | --- | --- |
 | Q4_K and Q6_K projections and logits | TORQ-Tile INT8 × INT4/INT6 RVV microkernels |
 | FP32 matrix-vector products, residual add, multiply and SiLU | TORQ-Tile FP32 RVV microkernels |
-| GQA | RVV dot products and value accumulation, with TORQ-Tile vector exponential for softmax |
+| GQA | Causal RVV prefill sharing keys and values across queries, single-row decode and TORQ-Tile vector exponential for softmax |
 | RMSNorm, RoPE and Q4_K/Q6_K embedding lookup | RVV kernels for libllm's tensor layouts |
 
 After uploading the model, libllm calls `k3_prepack` for fixed weights.
@@ -105,6 +105,7 @@ and serial paths on complete and partial panels.
 TORQ_VEC_ADD_OK vec_add count=259 launches=2
 TORQ_GRAPH_OK
 TORQ_QUANT_GEMV_OK formats=2 cases=4 rows=17
+TORQ_GQA_OK cases=4 rows=20
 TORQ_LLAMA_FIXTURE_OK positions=3 vocab=256
 ```
 
@@ -182,6 +183,45 @@ Qwen3 fixture after the RVV build. Use it as the input to `model-rootfs`.
 ```sh
 system/build_riscv/a210/toqr-obj/gen-fixture --qwen3 ./tiny-qwen3.gguf
 ```
+
+### Compare causal GQA prefill with single-row dispatch
+
+For a multi-token step, libllm looks up the optional KUDA entry
+`attention_prefill_gqa_rows`. Its ten arguments match `attention_decode_gqa`.
+Pass the first visible prefix length `plen = pos0 + 1`, one 64-thread
+block per query head and token, and the layer's KV base pointers. Query
+row `t` uses positions `[0, plen + t)`. A module without this entry keeps
+the per-token launches. Soft-capped attention and prefixes exceeding
+2,048 positions keep the existing dispatch.
+
+TORQ groups up to four queries sharing a KV head. Each key or value vector
+in the common prefix feeds four independent accumulators on full tiles.
+Each query then consumes only its visible part of the diagonal. A 32 KiB
+score buffer belongs to the module and is reused across synchronous
+launches until unload. The final prompt token and decode use single-row
+attention. `--gqa-serial` omits the optional entry and restores the
+per-call scratch allocation. Both modes use TORQ-Tile's RVV exponential.
+
+```sh
+/bin/a210-rvv-bench --check
+/bin/a210-rvv-bench /models/model.gguf torq-tile 256+1 --gqa-serial --profile
+/bin/a210-rvv-bench /models/model.gguf torq-tile 256+1 --profile
+```
+
+The direct GQA tests compare all outputs against single-row KUDA launches,
+including a 248-token prefix, an irregular head width, short tiles and a
+last-position marker that earlier queries must never see. Check that
+`TORQ_IDS` match before comparing timings on the same hart.
+
+With eight-token batches, each layer uses 32 batched launches for the
+first 255 prompt tokens and one single-row launch for the final token.
+`TORQ_CALLS` reports actual launches in `attention`, total token rows in
+`attention_rows` and multi-row launches in `attention_batches`.
+`TORQ_ATTN` breaks down `attention_ms` into query-key dot products
+(`qk_ms`), normalization (`softmax_ms`) and weighted values (`pv_ms`).
+Setup and counter reads can leave a residual. Use the prefill
+`attention_ms` median for the attention target. Omit `--profile` on
+both commands for throughput measurements.
 
 ### Isolate Q4_K weight sharing and profile both phases
 
