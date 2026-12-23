@@ -233,8 +233,9 @@ $(INITRAMFS_IMAGE): FORCE
 	@mkdir -p "$(RAMFS_STAGING)/fs/kuda"
 	@cp -p ../system/libs/ga10b/kernels/*.cubin "$(RAMFS_STAGING)/fs/kuda/"
 	@if [ "$(SELF_ROOT)" = 1 ]; then \
-		sed -i '' -E 's/^[[:space:]]*rootfs[[:space:]]*=[[:space:]]*[A-Za-z]+.*/rootfs = self/' \
+		sed -i.bak -E 's/^[[:space:]]*rootfs[[:space:]]*=[[:space:]]*[A-Za-z]+.*/rootfs = self/' \
 			"$(RAMFS_STAGING)/etc/kernel/kernel.conf"; \
+		rm -f "$(RAMFS_STAGING)/etc/kernel/kernel.conf.bak"; \
 		grep -q '^rootfs = self' "$(RAMFS_STAGING)/etc/kernel/kernel.conf" || { \
 			echo "ERROR: failed to force rootfs=self in kernel.conf"; exit 1; }; \
 	else \
@@ -268,8 +269,9 @@ $(INITRAMFS_IMAGE): FORCE
 		"$(RAMFS_STAGING)/bin"
 	@cp -p "$(SYSTEM_ROOT)/etc/kernel/kernel.conf" "$(RAMFS_STAGING)/etc/kernel/"
 	@if [ "$(SELF_ROOT)" = 1 ]; then \
-		sed -i '' -E 's/^[[:space:]]*rootfs[[:space:]]*=[[:space:]]*[A-Za-z]+.*/rootfs = self/' \
+		sed -i.bak -E 's/^[[:space:]]*rootfs[[:space:]]*=[[:space:]]*[A-Za-z]+.*/rootfs = self/' \
 			"$(RAMFS_STAGING)/etc/kernel/kernel.conf"; \
+		rm -f "$(RAMFS_STAGING)/etc/kernel/kernel.conf.bak"; \
 		grep -q '^rootfs = self' "$(RAMFS_STAGING)/etc/kernel/kernel.conf" || { \
 			echo "ERROR: failed to force rootfs=self in kernel.conf"; exit 1; }; \
 	else \
