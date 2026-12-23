@@ -82,11 +82,12 @@ struct torq_pack_stats {
     unsigned long scratch_bytes, prepack_us;
     unsigned long scale_bytes, scale_hits, scale_expansions, batch_reuses;
     unsigned long streamed_tiles;
-    unsigned long extra_bytes;
+    unsigned long extra_bytes, q6_extra_bytes;
 };
 
 void torq_configure(int prepack, int cache_scales, int stream_gemv);
 void torq_q4_cache_extra(int enabled);
+void torq_q6_cache_extra(int enabled);
 struct torq_pack_stats torq_pack_stats(void);
 void torq_prepack(void *data, struct torq_layout *layout, size_t rows,
                   size_t stride, size_t block_bytes, size_t available);

@@ -24,12 +24,17 @@ struct span {
 static struct span *spans;
 static unsigned long launches[TOQR_OP_COUNT];
 static int enable_gqa_rows = 1;
-static int transpose_keys = 1, pack_values = 1;
+static int transpose_keys = 1, pack_values = 1, decode_values = 1;
 
 void torq_gqa_layout(int transpose_k, int pack_v)
 {
     transpose_keys = transpose_k;
     pack_values = pack_v;
+}
+
+void torq_gqa_decode_v(int enabled)
+{
+    decode_values = enabled;
 }
 
 void torq_gqa_enable(int enabled)
@@ -260,13 +265,14 @@ static CUresult load_image(CUmodule mod, const void *image, size_t length)
          * graph replay. Hide the optional symbol for the serial control. */
         count = enable_gqa_rows ? TOQR_OP_COUNT : TORQ_GQA_ROWS;
         if (enable_gqa_rows) {
-            size_t extra = transpose_keys || pack_values ?
+            size_t extra = transpose_keys || pack_values || decode_values ?
                 (TORQ_GQA_QUERIES + TORQ_GQA_BLOCK) * TORQ_GQA_HD : 0;
             struct torq_gqa_workspace *work = malloc(sizeof(*work) + extra * sizeof(float));
             if (!work)
                 return KUDA_ERROR_OUT_OF_MEMORY;
             work->transpose_k = transpose_keys;
             work->pack_v = pack_values;
+            work->decode_v = decode_values;
             mod->be_priv = work;
         }
     } else
@@ -554,11 +560,13 @@ static CUresult launch_gqa(CUcontext ctx, CUmodule mod, const struct kuda_launch
     struct torq_gqa_workspace *scratch = plen <= TORQ_GQA_LIMIT ? mod->be_priv : NULL;
     struct torq_phase *phase = torq_profile_current();
     uint64_t start = phase ? fine_cnt_read() : 0;
-    if (batch) {
+    uint64_t threads = (uint64_t)cfg->grid[0] * cfg->block[0];
+    int decode_v = !batch && scratch && scratch->decode_v && threads >= (uint64_t)heads &&
+                   torq_gqa_can_pack(plen, hd);
+    if (batch || decode_v) {
         torq_tile_gqa_rows(input(q), input(k), input(v), output(out),
                            heads, kv_heads, hd, plen, (int)rows, scale, scratch);
     } else {
-        uint64_t threads = (uint64_t)cfg->grid[0] * cfg->block[0];
         int active = threads < (uint64_t)heads ? (int)threads : heads;
         float *scores = scratch ? scratch->scores : malloc((size_t)plen * sizeof(float));
         if (!scores)
@@ -573,6 +581,7 @@ static CUresult launch_gqa(CUcontext ctx, CUmodule mod, const struct kuda_launch
         ++phase->attention_calls;
         phase->attention_rows += rows;
         phase->attention_batches += batch;
+        phase->single_v_calls += decode_v;
     }
     return KUDA_SUCCESS;
 }

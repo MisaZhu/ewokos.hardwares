@@ -18,6 +18,7 @@ struct torq_phase {
     uint64_t qk_ticks, softmax_ticks, pv_ticks;
     uint64_t k_pack_ticks, v_pack_ticks;
     unsigned long k_blocks, v_blocks;
+    unsigned long single_v_calls, single_v_blocks;
     unsigned long attention_calls, attention_rows, attention_batches;
 };
 

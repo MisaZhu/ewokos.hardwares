@@ -14,7 +14,7 @@ libllm → kuLaunchKernel → TORQ → TORQ-Tile and RVV operators → A210 CPU
 | --- | --- |
 | Q4_K and Q6_K projections and logits | TORQ-Tile INT8 × INT4/INT6 RVV microkernels |
 | FP32 matrix-vector products, residual add, multiply and SiLU | TORQ-Tile FP32 RVV microkernels |
-| GQA | Causal RVV prefill sharing keys and values across queries, single-row decode and TORQ-Tile vector exponential for softmax |
+| GQA | Causal RVV prefill, per-head V blocks shared across queries during decode and TORQ-Tile vector exponential for softmax |
 | RMSNorm, RoPE and Q4_K/Q6_K embedding lookup | RVV kernels for libllm's tensor layouts |
 
 After uploading the model, libllm calls `k3_prepack` for fixed weights.
@@ -58,17 +58,19 @@ row pairs. `--q6-serial` runs one row at a time within the same GEMM.
 
 The conversion scratch limit is 256 KiB. Suballocations, oversized groups
 and scratch allocation failures keep the per-tile RVV packing path.
-TORQ also caches FP32 scale data for whole prepacked matrices in upload
-order, up to 64 MiB per process by default. It skips a cache allocation if it would
-leave less than 32 MiB of reported free RAM. Uncached tiles expand scales
-once per panel. Writes and allocation teardown release the cached scales.
+TORQ caches FP32 scales for whole prepacked matrices in upload order.
+Both formats use a 64 MiB base pool per process. A base allocation must
+leave at least 32 MiB of reported free RAM. Q6_K matrices that exceed the
+base budget, including a late output head, can use a further 96 MiB by
+default. `--q4-cache-extra` lets Q4_K share that same 96 MiB. The combined
+limit is 160 MiB. Each extra allocation must leave at least 128 MiB free
+at upload time. Later model allocations also need memory.
 
-`--q4-cache-extra` enables an additional pool of up to 96 MiB for whole
-Q4_K matrices that no longer fit the shared pool. Each extra allocation
-must leave at least 128 MiB of reported free memory at upload time.
-Allocation failure keeps on-demand expansion. Check `extra_bytes` for
-actual use. Later model allocations also need memory. This option requires
-prepacking and scale caching.
+Use `--no-q6-cache-extra` to restrict Q6_K to the base pool. Both pools
+require weight prepacking and scale caching. When space is tight or an
+allocation fails, uncached tiles expand scales once per panel. Writes
+and allocation teardown release the associated scales. Check `extra_bytes`
+in `TORQ_Q4` and `TORQ_Q6` separately. Both are included in `scale_bytes`.
 
 The current libllm reserves batch buffers for 128 tokens when both GEMM
 operators are available, even at a prefill width of eight. For this 1B
@@ -129,6 +131,7 @@ TORQ_VEC_ADD_OK vec_add count=259 launches=2
 TORQ_GRAPH_OK
 TORQ_QUANT_GEMV_OK formats=2 cases=4 rows=17
 TORQ_Q4_GEMM_OK tokens=2-9 modes=4 layouts=3
+TORQ_DECODE_V_OK cases=10 max_error=0
 TORQ_GQA_OK cases=7 rows=35 layouts=4
 TORQ_LLAMA_FIXTURE_OK positions=3 vocab=256
 ```
@@ -230,9 +233,10 @@ per KV head. It stages one block of up to 48 positions at a time.
 
 Each module reuses 32 KiB for scores and up to 32 KiB for queries and one
 shared K/V block. It repacks from the current KV cache on every launch.
-Short prefixes and wider heads use the four-query path. The final prompt
-token and decode use single-row attention without packing. All paths use
-TORQ-Tile's RVV exponential.
+Short prefill prefixes and wider heads use the four-query path. The final
+prompt token and decode keep single-row launches and the original QK
+reduction order. They can share contiguous V blocks across query heads.
+All paths use TORQ-Tile's RVV exponential.
 
 Compare the previous four-query baseline, the new defaults and a row-wise
 reference in the same image. The reference omits the optional GQA entry.
@@ -258,15 +262,44 @@ first 255 prompt tokens and one single-row launch for the final token.
 into query staging and key transposition (`k_pack_ms`), dot products and
 maxima (`qk_ms`), normalization (`softmax_ms`), value staging (`v_pack_ms`)
 and weighted sums (`pv_ms`). The total includes setup and counter overhead.
-`k_blocks` and `v_blocks` count actual packed blocks and stay zero in decode.
+`k_blocks` and `v_blocks` count multi-row packing only. Single-row packing
+has separate counts and contributes to the same `v_pack_ms` and `pv_ms`.
 `TORQ_Q6` counts shared panels and rows. Each three- or four-row panel saves
 one weight pass relative to the stock pairs. Actual DRAM traffic also
 depends on the cache.
 
-Disable K transposition and V packing independently with `--no-k-transpose`
-and `--no-v-pack`. Use `--q6-stock` for the GQA comparison and change only
+Disable multi-row K transposition and V packing independently with
+`--no-k-transpose` and `--no-v-pack`. Use `--q6-stock` for the GQA comparison and change only
 the Q6_K switch for the projection comparison. Compare median prefill
 `attention_ms` and `q6k_ms`. Omit `--profile` for throughput measurements.
+
+### Isolate Q6_K scale reuse and single-token GQA
+
+Keep Q4_K caching fixed. Run the baseline, Q6_K alone, single-row V alone
+and both changes on one image. Check the hart and both output IDs first.
+
+```sh
+/bin/a210-rvv-bench /models/model.gguf torq-tile 256+1 --q4-cache-extra --no-q6-cache-extra --no-decode-v --profile
+/bin/a210-rvv-bench /models/model.gguf torq-tile 256+1 --q4-cache-extra --no-decode-v --profile
+/bin/a210-rvv-bench /models/model.gguf torq-tile 256+1 --q4-cache-extra --no-q6-cache-extra --profile
+/bin/a210-rvv-bench /models/model.gguf torq-tile 256+1 --q4-cache-extra --profile
+```
+
+- `TORQ_Q6_PHASE` reports GEMM, GEMV, scale hits and expansions per phase.
+  For decode, expect zero GEMM time. Full coverage gives
+  `q6_scale_tiles=0` in `TORQ_CALLS`. Compare `q6k_ms + q6_scale_ms`
+  and track `load_ms` separately.
+- With 16 to 2,048 visible positions, head width up to 128 and all heads
+  active, each query group shares a V block of up to 48 positions. The
+  two queries per KV head in Qwen3-0.6B use one vector load for two
+  weighted sums. Other shapes can use the original row loop.
+  `--no-decode-v` selects that loop for single rows. `--gqa-serial`
+  also disables multi-row dispatch.
+- `TORQ_KV decode_v` reports the switch. `TORQ_ATTN single_v_calls` and
+  `single_v_blocks` count actual use, including the last prompt token
+  under prefill. With 28 layers and eight KV heads, a 257-position
+  decode should report 28 calls and 1,344 blocks. Compare
+  `v_pack_ms + pv_ms`, `attention_ms` and unprofiled `decode_ms`.
 
 ### Isolate Q4_K weight sharing and profile both phases
 
@@ -302,8 +335,8 @@ Remove `--profile` when measuring throughput.
   exclude scale expansion. `attention_ms` covers the GQA operator.
   Normalization, RoPE and sampling are outside these counters.
 - `scale_ms` is the sum of `q4_scale_ms` and `q6_scale_ms` on cache misses
-  during inference. A fully cached run can report zero. Append
-  `--no-scale-cache` to a profiled command to measure every expansion.
+  during inference. A fully cached run can report zero. Use
+  `--no-scale-cache` without `--q4-cache-extra` to measure every expansion.
   Cache construction is part of model loading. Counter reads add overhead,
   especially when many tiles miss the cache.
 

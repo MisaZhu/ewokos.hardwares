@@ -32,7 +32,7 @@ static void fill(float *data, int count, uint32_t *state)
     }
 }
 
-static int check_case(CUfunction decode, CUfunction prefill, int heads, int kv, int hd,
+static int check_case(CUfunction decode, CUfunction candidate, int heads, int kv, int hd,
                       int pos0, int rows, int overwrite, float *max_error)
 {
     /* Keep only one row of each result on the host, off the task stack. */
@@ -69,7 +69,8 @@ static int check_case(CUfunction decode, CUfunction prefill, int heads, int kv, 
             }
         }
         CHECK(kuMemsetD8(out, 0xff, rows * qb));
-        CHECK(launch(prefill, q, k, v, out, heads, kv, hd, plen, limit, rows, 64));
+        CHECK(launch(candidate, q, k, v, out, heads, kv, hd, plen, limit, rows,
+                     rows == 1 ? 256 : 64));
         for (int t = 0; t < rows; ++t) {
             CHECK(launch(decode, q + t * qb, k, v, ref, heads, kv, hd, plen + t, limit, 1, 256));
             CHECK(kuMemcpyDtoH(reference, ref, qb));
@@ -78,7 +79,7 @@ static int check_case(CUfunction decode, CUfunction prefill, int heads, int kv, 
                 float diff = data[i] - reference[i];
                 float error = diff < 0 ? -diff : diff;
                 int causal = t == rows - 1 ? data[i] > 0.0f : data[i] == 0.0f;
-                if (!(error <= 2e-5f) || (i % hd == 0 && !causal)) {
+                if (!(error <= (rows == 1 ? 0.0f : 2e-5f)) || (i % hd == 0 && !causal)) {
                     printf("TORQ GQA mismatch pass=%d T=%d pos=%d i=%d got=%g expected=%g\n",
                            pass, rows, pos0 + t, i, (double)data[i], (double)reference[i]);
                     return 1;
@@ -89,6 +90,8 @@ static int check_case(CUfunction decode, CUfunction prefill, int heads, int kv, 
         }
     }
 
+    if (rows == 1)
+        goto done;
     /* Validate the complete causal span, including the last key and value. */
     size_t step = sizeof(float);
     const struct {
@@ -104,16 +107,17 @@ static int check_case(CUfunction decode, CUfunction prefill, int heads, int kv, 
         {q, k, v, q, limit, rows},
     };
     for (size_t i = 0; i < sizeof(bad) / sizeof(*bad); ++i) {
-        CUresult rc = launch(prefill, bad[i].q, bad[i].k, bad[i].v, bad[i].out,
+        CUresult rc = launch(candidate, bad[i].q, bad[i].k, bad[i].v, bad[i].out,
                              heads, kv, hd, plen, bad[i].limit, bad[i].rows, 64);
         if (rc != KUDA_ERROR_INVALID_VALUE) {
             printf("TORQ GQA malformed case %d returned %d\n", (int)i, (int)rc);
             return 1;
         }
     }
-    if (launch(prefill, q, k, v, out, heads, kv, hd, plen, limit, rows, 32)
+    if (launch(candidate, q, k, v, out, heads, kv, hd, plen, limit, rows, 32)
         != KUDA_ERROR_INVALID_VALUE)
         return 1;
+done:
     CHECK(kuMemFree(ref));
     CHECK(kuMemFree(out));
     CHECK(kuMemFree(v));
@@ -169,6 +173,59 @@ static int check_module(int kt, int vp, float *max_error)
     return 0;
 }
 
+static int check_decode_v(void)
+{
+    /* Bind independent switches at load time, even with prefill packing off. */
+    CUmodule old, packed;
+    CUfunction reference, candidate;
+    torq_gqa_layout(0, 0);
+    torq_gqa_decode_v(0);
+    CHECK(kuModuleLoad(&old, TOQR_LLAMA_PATH));
+    CHECK(kuModuleGetFunction(&reference, old, "attention_decode_gqa"));
+    torq_gqa_decode_v(1);
+    CHECK(kuModuleLoad(&packed, TOQR_LLAMA_PATH));
+    CHECK(kuModuleGetFunction(&candidate, packed, "attention_decode_gqa"));
+
+    static const struct {
+        int heads, kv, hd, plen, overwrite, expect_pack;
+    } cases[] = {
+        {4, 4, 64, 1, 0, 0},
+        {4, 2, 128, 15, 0, 0},
+        {6, 2, 37, 16, 0, 1},
+        {8, 2, 37, TORQ_GQA_BLOCK - 1, 0, 1},
+        {4, 2, 128, TORQ_GQA_BLOCK, 0, 1},
+        {4, 2, 128, TORQ_GQA_BLOCK + 1, 0, 1},
+        {16, 8, 128, 257, 1, 1}, /* Qwen3, same pointers with replaced K then V */
+        {2, 1, 128, TORQ_GQA_LIMIT, 0, 1},
+        {2, 1, 128, TORQ_GQA_LIMIT + 1, 0, 0},
+        {2, 1, TORQ_GQA_HD + 1, 49, 0, 0},
+    };
+    const size_t count = sizeof(cases) / sizeof(*cases);
+    float max_error = 0;
+    for (size_t i = 0; i < count; ++i) {
+        struct torq_phase phases[2] = {0};
+        int generated = 1;
+        torq_profile_set(phases, &generated);
+        int failed = check_case(reference, candidate, cases[i].heads, cases[i].kv,
+                                cases[i].hd, cases[i].plen - 1, 1, cases[i].overwrite, &max_error);
+        torq_profile_set(NULL, NULL);
+        if (failed)
+            return 1;
+        unsigned long calls = cases[i].expect_pack * (cases[i].overwrite ? 3UL : 1UL);
+        unsigned long blocks = calls * cases[i].kv * (1 + (cases[i].plen - 1) / TORQ_GQA_BLOCK);
+        if (phases[1].single_v_calls != calls || phases[1].single_v_blocks != blocks ||
+            phases[1].k_blocks || phases[1].v_blocks || phases[1].attention_batches) {
+            printf("TORQ decode V mismatch plen=%d calls=%lu blocks=%lu\n", cases[i].plen,
+                   phases[1].single_v_calls, phases[1].single_v_blocks);
+            return 1;
+        }
+    }
+    CHECK(kuModuleUnload(packed));
+    CHECK(kuModuleUnload(old));
+    printf("TORQ_DECODE_V_OK cases=%d max_error=%g\n", (int)count, (double)max_error);
+    return 0;
+}
+
 int torq_check_gqa(void)
 {
     CUdevice dev;
@@ -178,6 +235,7 @@ int torq_check_gqa(void)
     CHECK(kuCtxCreate(&ctx, 0, dev));
     int result = 0;
     float max_error = 0;
+    torq_gqa_decode_v(0); /* Every prefill layout uses the original row reference. */
     for (int mode = 0; mode < 4; ++mode) {
         int kt = mode & 1, vp = mode >> 1;
         float error = 0;
@@ -189,6 +247,9 @@ int torq_check_gqa(void)
         if (error > max_error)
             max_error = error;
     }
+    if (!result)
+        result = check_decode_v();
+    torq_gqa_decode_v(1);
     torq_gqa_layout(1, 1);
     /* The context owns any allocations left by an early failure. */
     CHECK(kuCtxDestroy(ctx));

@@ -19,8 +19,8 @@ enum {
     TOKEN_BATCH = 8,
     GEMV_BLOCKS = 16,
     SCALE_LIMIT = 64 * 1024 * 1024,
-    Q4_EXTRA_LIMIT = 96 * 1024 * 1024,
-    Q4_EXTRA_RESERVE = 128 * 1024 * 1024,
+    EXTRA_LIMIT = 96 * 1024 * 1024,
+    EXTRA_RESERVE = 128 * 1024 * 1024,
     FREE_RESERVE = 32 * 1024 * 1024,
     Q4_GROUP = 32,
     Q4_GROUPS = TOQR_K_BLOCK / Q4_GROUP,
@@ -194,8 +194,8 @@ static void pack_q6(const uint8_t *src, size_t stride, size_t nr, uint8_t *packe
 }
 
 static int prepack_enabled = 1, cache_enabled = 1, stream_enabled = 1;
-static int extra_enabled;
-static size_t live_scale_bytes, live_extra_bytes;
+static int q4_extra_enabled, q6_extra_enabled = 1;
+static size_t live_scale_bytes, live_q4_extra_bytes, live_q6_extra_bytes;
 static struct torq_pack_stats stats;
 
 void torq_configure(int prepack, int cache_scales, int stream_gemv)
@@ -203,7 +203,8 @@ void torq_configure(int prepack, int cache_scales, int stream_gemv)
     prepack_enabled = prepack;
     cache_enabled = cache_scales;
     stream_enabled = stream_gemv;
-    extra_enabled = 0;
+    q4_extra_enabled = 0;
+    q6_extra_enabled = 1;
     torq_q4_reset();
     torq_q6_reset();
     stats = (struct torq_pack_stats){0};
@@ -211,13 +212,19 @@ void torq_configure(int prepack, int cache_scales, int stream_gemv)
 
 void torq_q4_cache_extra(int enabled)
 {
-    extra_enabled = enabled;
+    q4_extra_enabled = enabled;
+}
+
+void torq_q6_cache_extra(int enabled)
+{
+    q6_extra_enabled = enabled;
 }
 
 struct torq_pack_stats torq_pack_stats(void)
 {
-    stats.scale_bytes = live_scale_bytes + live_extra_bytes;
-    stats.extra_bytes = live_extra_bytes;
+    stats.scale_bytes = live_scale_bytes + live_q4_extra_bytes + live_q6_extra_bytes;
+    stats.extra_bytes = live_q4_extra_bytes;
+    stats.q6_extra_bytes = live_q6_extra_bytes;
     return stats;
 }
 
@@ -232,10 +239,12 @@ static size_t scale_bytes(const struct torq_layout *layout)
 void torq_drop_layout(struct torq_layout *layout)
 {
     if (layout->scales) {
-        if (layout->extra_cache)
-            live_extra_bytes -= scale_bytes(layout);
-        else
+        if (!layout->extra_cache)
             live_scale_bytes -= scale_bytes(layout);
+        else if (layout->block_bytes == TOQR_Q4_K_BYTES)
+            live_q4_extra_bytes -= scale_bytes(layout);
+        else
+            live_q6_extra_bytes -= scale_bytes(layout);
         free(layout->scales);
     }
     *layout = (struct torq_layout){0};
@@ -283,20 +292,24 @@ void torq_prepack(void *data, struct torq_layout *layout, size_t rows,
                                    .block_bytes = block_bytes, .lanes = lanes};
     const int q4 = block_bytes == TOQR_Q4_K_BYTES;
     const size_t needed = scale_bytes(layout);
-    /* The optional pool only accepts whole Q4 matrices which no longer
-     * fit the original shared pool. Never consume Q6's remaining budget. */
+    /* Keep the original placement in the base pool. Late Q6 matrices
+     * (including the output head) and opt-in Q4 share one overflow cap. */
     const int extra = needed > SCALE_LIMIT - live_scale_bytes;
-    const int fits = !extra || (q4 && extra_enabled && needed <= Q4_EXTRA_LIMIT - live_extra_bytes);
-    const size_t reserve = extra ? Q4_EXTRA_RESERVE : FREE_RESERVE;
+    const int allow_extra = q4 ? q4_extra_enabled : q6_extra_enabled;
+    const int fits = !extra || (allow_extra &&
+        needed <= EXTRA_LIMIT - live_q4_extra_bytes - live_q6_extra_bytes);
+    const size_t reserve = extra ? EXTRA_RESERVE : FREE_RESERVE;
     if (cache_enabled && fits && available >= reserve + bytes + needed) {
         layout->scales = malloc(needed);
         if (layout->scales) {
             layout->grouped = q4 && torq_q4_mode_get() == TORQ_Q4_WIDE;
             layout->extra_cache = extra;
-            if (extra)
-                live_extra_bytes += needed;
-            else
+            if (!extra)
                 live_scale_bytes += needed;
+            else if (q4)
+                live_q4_extra_bytes += needed;
+            else
+                live_q6_extra_bytes += needed;
         }
     }
     float *cache = layout->scales;

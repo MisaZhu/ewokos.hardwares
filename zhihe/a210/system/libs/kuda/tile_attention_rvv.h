@@ -13,12 +13,18 @@ enum {
 /* The module owns this scratch. K and V reuse the same block, and no
  * cached content survives a launch (including graph replay). */
 struct torq_gqa_workspace {
-    int transpose_k, pack_v;
+    int transpose_k, pack_v, decode_v;
     float scores[TORQ_GQA_TILE * TORQ_GQA_LIMIT];
     float extra[];
 };
 
 void torq_gqa_layout(int transpose_k, int pack_v);
+void torq_gqa_decode_v(int enabled);
+
+static inline int torq_gqa_can_pack(int plen, int hd)
+{
+    return plen >= 16 && hd <= TORQ_GQA_HD;
+}
 
 void toqr_tile_attention_gqa(const float *q, const float *k, const float *v, float *out,
                              int heads, int active_heads, int kv_heads, int hd, int plen,

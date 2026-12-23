@@ -273,7 +273,7 @@ void value_tile(const struct query *r, size_t count, const float *v, size_t stri
 /* Visit V in token order, packing each KV head once per query panel.
  * Keep unnormalised partial sums in the destination between blocks. */
 static void value_blocks(const struct query *r, size_t count, const float *v,
-                         size_t stride, size_t hd, float *block,
+                         size_t stride, size_t hd, float *block, int single,
                          struct torq_phase *phase, uint64_t *start)
 {
     const size_t history = r[count - 1].length;
@@ -282,7 +282,10 @@ static void value_blocks(const struct query *r, size_t count, const float *v,
         for (size_t p = 0; p < n; ++p)
             copy_head(block + p * hd, v + (pos + p) * stride, hd);
         if (phase) {
-            ++phase->v_blocks;
+            if (single)
+                ++phase->single_v_blocks;
+            else
+                ++phase->v_blocks;
             record_part(start, &phase->v_pack_ticks);
         }
         for (size_t j = 0; j < count; j += TORQ_GQA_TILE) {
@@ -295,7 +298,11 @@ static void value_blocks(const struct query *r, size_t count, const float *v,
                 part[t].length = pos < src->length ? smaller(n, src->length - pos) : 0;
                 part[t].inv_sum = pos + n == history ? src->inv_sum : 1.0f;
             }
-            if (rows == TORQ_GQA_TILE)
+            /* Qwen3-0.6B decode has two queries per KV head. Specialize
+             * the history loop so one V load feeds both without row tests. */
+            if (rows == 2)
+                value_tile(part, 2, block, hd, hd, pos != 0);
+            else if (rows == TORQ_GQA_TILE)
                 value_tile(part, TORQ_GQA_TILE, block, hd, hd, pos != 0);
             else
                 value_tile(part, rows, block, hd, hd, pos != 0);
@@ -310,9 +317,11 @@ void torq_tile_gqa_rows(const float *q, const float *k, const float *v, float *o
 {
     const size_t group = heads / kv_heads, stride = (size_t)kv_heads * hd;
     const size_t queries = group * rows, pitch = plen + rows - 1;
-    const int eligible = plen >= 16 && hd <= TORQ_GQA_HD;
-    const int transpose = eligible && work->transpose_k;
-    const int pack = eligible && work->pack_v;
+    /* A single token shares a KV head across its query heads. Preserve
+     * decode's dot reduction order while reusing the contiguous V block. */
+    const int eligible = torq_gqa_can_pack(plen, hd);
+    const int transpose = rows > 1 && eligible && work->transpose_k;
+    const int pack = eligible && (rows == 1 ? work->decode_v : work->pack_v);
     size_t limit = TORQ_GQA_TILE;
     float *block = NULL;
     if (transpose || pack) {
@@ -348,7 +357,7 @@ void torq_tile_gqa_rows(const float *q, const float *k, const float *v, float *o
                 r[j].inv_sum = 1.0f / softmax_weights(r[j].scores, r[j].length, r[j].peak);
             if (phase) record_part(&start, &phase->softmax_ticks);
             if (pack) {
-                value_blocks(r, count, v + base, stride, hd, block, phase, &start);
+                value_blocks(r, count, v + base, stride, hd, block, rows == 1, phase, &start);
             } else {
                 for (size_t j = 0; j < count; j += TORQ_GQA_TILE) {
                     size_t n = smaller(TORQ_GQA_TILE, count - j);
