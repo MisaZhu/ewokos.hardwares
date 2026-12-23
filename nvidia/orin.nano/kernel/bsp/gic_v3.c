@@ -130,7 +130,7 @@ _Static_assert(__builtin_offsetof(orin_bootinfo_t, core_mpidr) ==
 static const uint64_t g_orin_nano_mpidr[6] = {
     0x0ULL, 0x100ULL, 0x200ULL, 0x300ULL, 0x10200ULL, 0x10300ULL,
 };
-static const uint64_t g_orin_nx_mpidr[8] = {
+static const uint64_t g_orin_nx_hi_mpidr[8] = {
     0x10000ULL, 0x10100ULL, 0x10200ULL, 0x10300ULL,
     0x20000ULL, 0x20100ULL, 0x20200ULL, 0x20300ULL,
 };
@@ -151,14 +151,26 @@ static int orin_mpidr_in(const uint64_t* list, uint32_t count, uint64_t v) {
     return 0;
 }
 
+static int orin_mpidr_shape_ok(uint64_t v) {
+    if (v & ~0xFFFFFFULL)
+        return 0;
+    if ((v & 0xFFULL) != 0)
+        return 0;
+    if (((v >> 8) & 0xFFULL) > 3)
+        return 0;
+    if (((v >> 16) & 0xFFULL) > 2)
+        return 0;
+    return 1;
+}
+
 static int orin_core_table_ok(const uint64_t* table, uint32_t count,
-        uint64_t self, const uint64_t* known, uint32_t known_n) {
+        uint64_t self) {
     if (count == 0 || count > ORIN_MAX_CORES)
         return 0;
     int have_self = 0;
     for (uint32_t i = 0; i < count; i++) {
         uint64_t v = table[i] & 0xFFFFFFULL;
-        if (!orin_mpidr_in(known, known_n, v))
+        if (!orin_mpidr_shape_ok(v))
             return 0;
         for (uint32_t j = 0; j < i; j++)
             if ((table[j] & 0xFFFFFFULL) == v)
@@ -197,8 +209,10 @@ void orin_cores_init(void) {
     __asm__ volatile("mrs %0, mpidr_el1" : "=r"(self));
     self &= 0xFFFFFFULL;
 
-    int nx_layout = orin_str_has_nx(_sys_info.machine) || self >= 0x10000ULL;
-    const uint64_t* known = nx_layout ? g_orin_nx_mpidr : g_orin_nano_mpidr;
+    int nx_layout = orin_str_has_nx(_sys_info.machine) ||
+            self >= 0x10000ULL;
+    const uint64_t* known = nx_layout ? g_orin_nx_hi_mpidr :
+            g_orin_nano_mpidr;
     uint32_t known_n = nx_layout ? 8u : 6u;
 
     const orin_bootinfo_t* bi = orin_bootinfo();
@@ -208,8 +222,7 @@ void orin_cores_init(void) {
         uint64_t tmp[ORIN_MAX_CORES];
         for (uint32_t i = 0; i < bi->core_count; i++)
             tmp[i] = bi->core_mpidr[i] & 0xFFFFFFULL;
-        if (orin_core_table_ok(tmp, bi->core_count, self,
-                known, known_n)) {
+        if (orin_core_table_ok(tmp, bi->core_count, self)) {
             _core_count = bi->core_count;
             for (uint32_t i = 0; i < _core_count; i++)
                 _core_mpidr[i] = tmp[i];

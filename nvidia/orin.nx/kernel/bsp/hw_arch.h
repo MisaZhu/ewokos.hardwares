@@ -16,12 +16,12 @@
  */
 
 #define ORIN_RAM_BASE        0x80000000ULL
-#define ORIN_KERNEL_PHYS     0x80080000ULL   /* RAM base + 512KB (Linux convention) */
-#define ORIN_BOOTINFO_PHYS   0x80070000ULL   /* 64KB reserved below kernel */
+#define ORIN_KERNEL_PHYS     0x90080000ULL   /* RAM base + 256MB */
+#define ORIN_BOOTINFO_PHYS   0x90070000ULL   /* 64KB reserved below kernel */
 #define ORIN_BOOTINFO_SIZE   0x10000ULL
 
 /* Early boot maps a 64MB window around the kernel. */
-#define ORIN_EARLY_WIN_BASE  0x80000000ULL
+#define ORIN_EARLY_WIN_BASE  0x90000000ULL
 #define ORIN_EARLY_WIN_SIZE  (64*MB)
 #define ORIN_EARLY_WIN_VOFF  (ORIN_EARLY_WIN_BASE - ORIN_RAM_BASE)
 
@@ -64,19 +64,21 @@
 #define ORIN_GIC_TIMER_IRQ   27             /* virtual timer PPI (CNTV) */
 #define ORIN_GIC_IPI_IRQ     0              /* SGI0 */
 
-/* Core topology is NOT compiled in: the loader walks the firmware DTB
- * /cpus/cpu@* nodes and hands the MPIDR list over in the bootinfo, so one
- * kernel serves both the Orin Nano (6 cores, clusters 0 and 1, boot core
- * 0x0) and the Orin NX 16GB (8 cores, clusters 1 and 2, boot core 0x10000).
- * Tegra234 MPIDR affinity is Aff2=cluster, Aff1=core-in-cluster, Aff0=0;
- * the generic Aff0|Aff1 merge drops Aff2 and collides, so logical ids come
- * from the table (logical id == table index, index 0 == boot core).
- * ORIN_MAX_CORES only sizes the MPIDR tables (bootinfo hand-off layout,
- * mirrored by the literal 8 in early_vectors.S); per-core capacity arrays
- * and index bounds use CPU_MAX_CORES (= MAX_CORE_NUM in sysinfo.h). */
+/* Orin NX 16GB (p3767-0000): 8 Cortex-A78AE cores, two clusters (4+4).
+ * Tegra234 MPIDR affinity is Aff2=cluster, Aff1=core-in-cluster, Aff0=0:
+ * cluster1 (Aff2=1) and cluster2 (Aff2=2), Aff1=0..3; no cluster0.  UEFI
+ * boots on 0x10000 (Linux dmesg "Booting Linux on physical CPU
+ * 0x0000010000", /proc/device-tree/cpus/cpu@*).  The generic Aff0|Aff1
+ * core-id merge drops Aff2 and collides, so the BSP resolves logical ids
+ * through this table.  Logical core id == table index.  Orin NX 8GB has
+ * 6 cores (DS-10712-001 v1.7 p8); not tested on it.
+ * ORIN_CORES is the physical core count / MPIDR table size only; per-core
+ * capacity arrays and bounds use CPU_MAX_CORES (= MAX_CORE_NUM). */
+#define ORIN_CORES           8
 #define ORIN_MAX_CORES       8
 
-/* 8GB module (p3767-0003/-0005).  Firmware-owned holes are filtered
+/* Same 8GB cap as orin.nano: on the 16GB module the kernel publishes
+ * 8GB (sysinfo "usable 8.0G").  Firmware-owned holes are filtered
  * through the final UEFI memory map before pages are published. */
 #define ORIN_USABLE_LIMIT    (8ULL*GB)
 
