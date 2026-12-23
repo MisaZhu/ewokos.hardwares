@@ -1458,27 +1458,7 @@ static void* net_try(const char* path, uint64_t max_size, uint64_t* size) {
     return p;
 }
 
-static void* read_first(int which, uint64_t* size) {
-    /* Network first: the local ESP copy cannot be verified or refreshed
-     * without a working board-side FAT32 driver, and a stale kernel there
-     * silently outranks whatever the server is offering.  Local stays as the
-     * fallback so a board with no network still boots. */
-    uint64_t max_size = (which == 0) ? (4ULL * 1024 * 1024)
-                                     : (128ULL * 1024 * 1024);
-    for (int i = 0; pxe_path_name(which, i); i++) {
-        const char* path = pxe_path_name(which, i);
-        con_puts("[uefi] try net ");
-        con_puts(path);
-        con_puts("\n");
-        void* p = net_try(path, max_size, size);
-        if (!p)
-            continue;
-        if (!path_is_lz4(path))
-            return p;
-        void* u = lz4_unwrap(p, size);
-        if (u)
-            return u;
-    }
+static void* read_local(int which, uint64_t* size) {
     /* Local compressed candidates (same OLZ4 packing as the network path); a
      * bad/missing .LZ4 falls through to the plain image. */
     for (int i = 0; sfs_lz4_name(which, i); i++) {
@@ -1503,6 +1483,45 @@ static void* read_first(int which, uint64_t* size) {
             return p;
     }
     return 0;
+}
+
+static void* read_net(int which, uint64_t* size) {
+    uint64_t max_size = (which == 0) ? (4ULL * 1024 * 1024)
+                                     : (128ULL * 1024 * 1024);
+    for (int i = 0; pxe_path_name(which, i); i++) {
+        const char* path = pxe_path_name(which, i);
+        con_puts("[uefi] try net ");
+        con_puts(path);
+        con_puts("\n");
+        void* p = net_try(path, max_size, size);
+        if (!p)
+            continue;
+        if (!path_is_lz4(path))
+            return p;
+        void* u = lz4_unwrap(p, size);
+        if (u)
+            return u;
+    }
+    return 0;
+}
+
+static void* read_first(int which, uint64_t* size) {
+    /* The medium that launched this image is authoritative: a USB/SD/NVMe
+     * boot must load its kernel and ramfs from the local ESP (the same bundle
+     * the user just flashed) and only fall back to the network when the local
+     * copy is absent.  A PXE/HTTP boot has no local ESP, so it keeps the
+     * network-first order. */
+    int net_first = (g_boot_source == ORIN_BOOT_SOURCE_NET);
+    if (net_first) {
+        void* p = read_net(which, size);
+        if (p)
+            return p;
+        return read_local(which, size);
+    }
+    void* p = read_local(which, size);
+    if (p)
+        return p;
+    return read_net(which, size);
 }
 
 /* ------------------------------------------------------------------ */
