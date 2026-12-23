@@ -60,10 +60,17 @@ void torq_q4_wide(size_t m, size_t nr, const int8_t *a, const uint8_t *b,
                   const float *scale, const float *c, float *d, size_t ld, int grouped);
 void torq_q4_single(size_t nr, const int8_t *a, const uint8_t *b, float sa,
                     const int16_t *sums, const float *scale, const float *c, float *d);
+void torq_q4_gemv(size_t nr, const int8_t *a, const uint8_t *b, float sa,
+                  const int16_t *sums, const float *scale, const float *c, float *d, int grouped);
+void torq_q6_gemv(size_t nr, const int8_t *a, const uint8_t *b, float sa,
+                  const int16_t *sums, const float *scale, const float *c, float *d, int grouped);
+void torq_q6_grouped_panel(size_t m, size_t nr, const int8_t *a, const uint8_t *b,
+                           const float *sa, const float *scale, const float *c, float *d, size_t ld);
 void torq_q4_reset(void);
 struct torq_q4_stats torq_q4_stats(void);
 /* 1 shares up to four rows, 0 keeps TORQ-Tile's row pairs, -1 runs one at a time. */
 void torq_q6_enable(int mode);
+int torq_q6_mode_get(void);
 void torq_q6_reset(void);
 struct torq_q6_stats torq_q6_stats(void);
 #ifdef __cplusplus
@@ -86,6 +93,7 @@ struct torq_pack_stats {
 };
 
 void torq_configure(int prepack, int cache_scales, int stream_gemv);
+void torq_gemv_enable(int q4, int q6);
 void torq_q4_cache_extra(int enabled);
 void torq_q6_cache_extra(int enabled);
 struct torq_pack_stats torq_pack_stats(void);

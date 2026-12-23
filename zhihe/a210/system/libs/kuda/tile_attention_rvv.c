@@ -187,6 +187,16 @@ static void copy_head(float *dst, const float *src, size_t hd)
     }
 }
 
+/* Both pointers start at the first changed token. The source has
+ * [token,head,feature] order and the mirror has [head,token,feature]. */
+void torq_copy_values(float *dst, const float *src, size_t rows,
+                      size_t kv_heads, size_t hd, size_t capacity)
+{
+    for (size_t t = 0; t < rows; ++t)
+        for (size_t h = 0; h < kv_heads; ++h)
+            copy_head(dst + (h * capacity + t) * hd, src + (t * kv_heads + h) * hd, hd);
+}
+
 /* Q [queries,hd] times K [hd,history]. Read one contiguous head from the
  * public KV cache at a time. The strided stores stay in a small local block.
  * Each SGEMM lane then accumulates one token without a horizontal dot sum. */
@@ -270,8 +280,8 @@ void value_tile(const struct query *r, size_t count, const float *v, size_t stri
     }
 }
 
-/* Visit V in token order, packing each KV head once per query panel.
- * Keep unnormalised partial sums in the destination between blocks. */
+/* A null scratch block selects the already contiguous head. Use the
+ * same token order and carry partial sums across the same boundaries. */
 static void value_blocks(const struct query *r, size_t count, const float *v,
                          size_t stride, size_t hd, float *block, int single,
                          struct torq_phase *phase, uint64_t *start)
@@ -279,14 +289,18 @@ static void value_blocks(const struct query *r, size_t count, const float *v,
     const size_t history = r[count - 1].length;
     for (size_t pos = 0; pos < history; pos += TORQ_GQA_BLOCK) {
         size_t n = smaller(TORQ_GQA_BLOCK, history - pos);
-        for (size_t p = 0; p < n; ++p)
-            copy_head(block + p * hd, v + (pos + p) * stride, hd);
-        if (phase) {
-            if (single)
-                ++phase->single_v_blocks;
-            else
-                ++phase->v_blocks;
-            record_part(start, &phase->v_pack_ticks);
+        const float *values = v + pos * stride;
+        if (block) {
+            for (size_t p = 0; p < n; ++p)
+                copy_head(block + p * hd, values + p * stride, hd);
+            values = block;
+            if (phase) {
+                if (single)
+                    ++phase->single_v_blocks;
+                else
+                    ++phase->v_blocks;
+                record_part(start, &phase->v_pack_ticks);
+            }
         }
         for (size_t j = 0; j < count; j += TORQ_GQA_TILE) {
             struct query part[TORQ_GQA_TILE];
@@ -301,11 +315,11 @@ static void value_blocks(const struct query *r, size_t count, const float *v,
             /* Qwen3-0.6B decode has two queries per KV head. Specialize
              * the history loop so one V load feeds both without row tests. */
             if (rows == 2)
-                value_tile(part, 2, block, hd, hd, pos != 0);
+                value_tile(part, 2, values, hd, hd, pos != 0);
             else if (rows == TORQ_GQA_TILE)
-                value_tile(part, TORQ_GQA_TILE, block, hd, hd, pos != 0);
+                value_tile(part, TORQ_GQA_TILE, values, hd, hd, pos != 0);
             else
-                value_tile(part, rows, block, hd, hd, pos != 0);
+                value_tile(part, rows, values, hd, hd, pos != 0);
         }
         if (phase) record_part(start, &phase->pv_ticks);
     }
@@ -313,7 +327,7 @@ static void value_blocks(const struct query *r, size_t count, const float *v,
 
 void torq_tile_gqa_rows(const float *q, const float *k, const float *v, float *out,
                         int heads, int kv_heads, int hd, int plen, int rows,
-                        float scale, struct torq_gqa_workspace *work)
+                        float scale, struct torq_gqa_workspace *work, size_t v_capacity)
 {
     const size_t group = heads / kv_heads, stride = (size_t)kv_heads * hd;
     const size_t queries = group * rows, pitch = plen + rows - 1;
@@ -357,7 +371,11 @@ void torq_tile_gqa_rows(const float *q, const float *k, const float *v, float *o
                 r[j].inv_sum = 1.0f / softmax_weights(r[j].scores, r[j].length, r[j].peak);
             if (phase) record_part(&start, &phase->softmax_ticks);
             if (pack) {
-                value_blocks(r, count, v + base, stride, hd, block, rows == 1, phase, &start);
+                if (v_capacity)
+                    value_blocks(r, count, v + base * v_capacity, hd, hd, NULL,
+                                 rows == 1, phase, &start);
+                else
+                    value_blocks(r, count, v + base, stride, hd, block, rows == 1, phase, &start);
             } else {
                 for (size_t j = 0; j < count; j += TORQ_GQA_TILE) {
                     size_t n = smaller(TORQ_GQA_TILE, count - j);

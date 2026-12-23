@@ -7,6 +7,7 @@
 #include <riscv_vector.h>
 #include "src/gemm/gemm_i8_u4/tqt_kernel_gemm_qsi8d256_qau4c32_4x1vl_rvv.h"
 #include "toqr.h"
+#include "tile_gemv_rvv.h"
 
 static int q4_mode = TORQ_Q4_WIDE;
 static struct torq_q4_stats shared;
@@ -286,6 +287,52 @@ extern "C" void torq_q4_single(size_t nr, const int8_t *a, const uint8_t *b, flo
         tqt_qsi8d256_qau4c32_apply_real_zero(nr, sum, scale + (8 + g) * nr, sizeof(float));
     }
     tqt_qsi8d256_qau4c32_epilogue_f32(nr, d, c, nullptr, 0.0f, 0.0f, false);
+}
+
+/* One TORQ-Tile 1VL panel. Each nibble stream has just 16 products
+ * (16 * 127 * 15 = 30480). Keep the streams independent in i16 until
+ * the group boundary, where the full dot needs i32. */
+extern "C" void torq_q4_gemv(size_t nr, const int8_t *a, const uint8_t *b, float sa,
+                            const int16_t *sums, const float *scale,
+                            const float *c, float *d, int grouped)
+{
+    const bool full = nr == __riscv_vsetvlmax_e8m1();
+    vfloat32m4_t acc = __riscv_vfmv_v_f_f32m4(0.0f, nr);
+    for (size_t g = 0; g < 8; ++g) {
+        vint16m2_t even = __riscv_vmv_v_x_i16m2(0, nr);
+        vint16m2_t odd = even;
+        if (full) {
+            /* Two loads cover all 16 packed pairs for a full tile. */
+            for (size_t j = 0; j < 2; ++j) {
+                const int8_t *x = a + 16 * j;
+                vuint8m8_t w = __riscv_vle8_v_u8m8(b + 8 * nr * j, 8 * nr);
+                vuint8m8_t lo = __riscv_vand_vx_u8m8(w, 15, 8 * nr);
+                vuint8m8_t hi = __riscv_vsrl_vx_u8m8(w, 4, 8 * nr);
+                even = torq_dot4(even, __riscv_vget_v_u8m8_u8m4(lo, 0), x, 2, nr);
+                odd = torq_dot4(odd, __riscv_vget_v_u8m8_u8m4(hi, 0), x + 1, 2, nr);
+                even = torq_dot4(even, __riscv_vget_v_u8m8_u8m4(lo, 1), x + 8, 2, nr);
+                odd = torq_dot4(odd, __riscv_vget_v_u8m8_u8m4(hi, 1), x + 9, 2, nr);
+            }
+        } else {
+#pragma GCC unroll 4
+            for (size_t i = 0; i < 16; ++i) {
+                vuint8m1_t pair = __riscv_vle8_v_u8m1(b + i * nr, nr);
+                vuint8m1_t lo = __riscv_vand_vx_u8m1(pair, 15, nr);
+                vuint8m1_t hi = __riscv_vsrl_vx_u8m1(pair, 4, nr);
+                even = __riscv_vwmaccsu_vx_i16m2(even, a[2 * i], lo, nr);
+                odd = __riscv_vwmaccsu_vx_i16m2(odd, a[2 * i + 1], hi, nr);
+            }
+        }
+        a += 32;
+        b += 16 * nr;
+        vint32m4_t dot = __riscv_vwadd_vv_i32m4(even, odd, nr);
+        vfloat32m4_t f = __riscv_vfcvt_f_x_v_f32m4(dot, nr);
+        vfloat32m4_t sc = load_group(scale, g, 0, nr, nr, grouped);
+        vfloat32m4_t mn = load_group(scale + 8 * nr, g, 0, nr, nr, grouped);
+        acc = __riscv_vfmacc_vv_f32m4(acc, __riscv_vfmul_vf_f32m4(f, sa, nr), sc, nr);
+        acc = subtract_min(acc, sa, sums + 2 * g, mn, nr);
+    }
+    store_row(acc, c, d, 0, nr, nr, nr);
 }
 
 // The upstream header above is guarded by pragma once. Only the driver's

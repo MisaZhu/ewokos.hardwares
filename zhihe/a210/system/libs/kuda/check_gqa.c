@@ -2,6 +2,7 @@
 #include <kuda.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 #include "profile.h"
 #include "tile_attention_rvv.h"
 #include "toqr.h"
@@ -173,6 +174,174 @@ static int check_module(int kt, int vp, float *max_error)
     return 0;
 }
 
+/* Qwen3-0.6B with a 4 KiB token stride and two layers sharing one allocation. */
+enum { heads = 16, kv = 8, hd = 128, qd = heads * hd, kd = kv * hd,
+       qb = qd * sizeof(float), kb = kd * sizeof(float), capacity = 51 };
+
+struct cache_case {
+    CUfunction reference, decode, prefill;
+    CUdeviceptr q, k, out, ref;
+};
+
+static int compare_cache(struct cache_case *c, CUdeviceptr v, int end, int rows, int limit)
+{
+    static float actual[qd], expected[qd];
+    int plen = end - rows + 1;
+    CHECK(kuMemsetD8(c->out, 0xff, rows * qb));
+    CHECK(launch(rows == 1 ? c->decode : c->prefill, c->q, c->k, v, c->out,
+                 heads, kv, hd, plen, limit, rows, rows == 1 ? 256 : 64));
+    for (int t = 0; t < rows; ++t) {
+        CHECK(launch(c->reference, c->q + t * qb, c->k, v, c->ref,
+                     heads, kv, hd, plen + t, limit, 1, 256));
+        CHECK(kuMemcpyDtoH(expected, c->ref, qb));
+        CHECK(kuMemcpyDtoH(actual, c->out + t * qb, qb));
+        if (memcmp(actual, expected, qb)) {
+            printf("TORQ V cache mismatch plen=%d rows=%d\n", plen + t, rows);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int check_v_writes(CUfunction reference, struct torq_phase *phases, int *generated)
+{
+    CUmodule module;
+    CUfunction gemv, add;
+    struct cache_case c = {.reference = reference};
+    /* Keep K in row order for bitwise comparison. The reference module
+     * still reads the original V even after this module builds a cache. */
+    torq_gqa_layout(0, 1);
+    torq_gqa_cache_v(1);
+    CHECK(kuModuleLoad(&module, TOQR_LLAMA_PATH));
+    CHECK(kuModuleGetFunction(&c.decode, module, "attention_decode_gqa"));
+    CHECK(kuModuleGetFunction(&c.prefill, module, "attention_prefill_gqa_rows"));
+    CHECK(kuModuleGetFunction(&gemv, module, "q6k_gemv"));
+    CHECK(kuModuleGetFunction(&add, module, "vec_add"));
+    size_t before = torq_gqa_cache_bytes();
+    CUdeviceptr v, w;
+    CHECK(kuMemAlloc(&c.q, 8 * qb));
+    CHECK(kuMemAlloc(&c.out, 8 * qb));
+    CHECK(kuMemAlloc(&c.ref, qb));
+    CHECK(kuMemAlloc(&c.k, capacity * kb));
+    CHECK(kuMemAlloc(&v, 2 * capacity * kb));
+    CUdeviceptr second = v + capacity * kb;
+    static float row[qd];
+    uint32_t state = 71;
+    for (int t = 0; t < 8; ++t) {
+        fill(row, qd, &state);
+        CHECK(kuMemcpyHtoD(c.q + t * qb, row, qb));
+    }
+    for (int t = 0; t < capacity; ++t) {
+        fill(row, kd, &state);
+        CHECK(kuMemcpyHtoD(c.k + t * kb, row, kb));
+    }
+    CHECK(kuMemsetD8(v, 0, 2 * capacity * kb));
+    CHECK(kuMemcpyDtoD(v, c.k, 8 * kb));
+    CHECK(kuMemcpyDtoD(second, c.k + 2 * kb, 49 * kb));
+    /* Prime from a short prefix, append a batch, and read layer two. */
+    if (compare_cache(&c, v, 8, 8, capacity))
+        return 1;
+    CHECK(kuMemcpyDtoD(v + 8 * kb, c.k + 8 * kb, 40 * kb));
+    if (compare_cache(&c, v, 48, 8, capacity) || compare_cache(&c, second, 49, 1, capacity))
+        return 1;
+    const struct torq_phase *p = phases;
+    if (p->v_fill_rows != 8 + 49 || p->v_write_rows != 40 || p->v_cache_calls != 2 ||
+        p->v_pack_ticks || p->single_v_blocks || p->v_blocks ||
+        torq_gqa_cache_bytes() != before + 2 * capacity * kb) {
+        printf("TORQ V prefill fill=%lu write=%lu calls=%lu\n",
+               p->v_fill_rows, p->v_write_rows, p->v_cache_calls);
+        return 1;
+    }
+    *generated = 1;
+    ++p;
+    CHECK(kuMemcpyHtoD(v + 48 * kb, row, kb));
+    if (compare_cache(&c, v, 49, 1, capacity) || p->v_fill_rows || p->v_write_rows != 1)
+        return 1;
+
+    /* A partial write crossing a token boundary touches both rows. */
+    CHECK(kuMemcpyHtoD(v + 4 * kb - sizeof(float), row, 2 * sizeof(float)));
+    CHECK(kuMemsetD8(v + 6 * kb, 0, kb));
+    CHECK(kuMemsetD32(v + 8 * kb, 0, kd));
+    CHECK(kuMemcpyDtoD(v + 10 * kb, second, kb));
+    CHECK(kuMemAlloc(&w, kd * TOQR_Q6_K_BYTES));
+    CHECK(kuMemsetD8(w, 0, kd * TOQR_Q6_K_BYTES));
+    CUdeviceptr dest = v + 12 * kb;
+    int n = kd, cols = TOQR_K_BLOCK;
+    void *projection[] = {&w, &c.q, &dest, &n, &cols};
+    CHECK(kuLaunchKernel(gemv, 1, 1, 1, 256, 1, 1, 0, NULL, projection, NULL));
+    CHECK(kuMemFree(w));
+    if (compare_cache(&c, v, 49, 1, capacity))
+        return 1;
+
+    /* The same captured write must refresh the mirror on every replay. */
+    CUstream stream;
+    CUgraph graph;
+    CUgraphExec exec;
+    dest = v + 14 * kb;
+    void *args[] = {&c.q, &c.q, &dest, &n};
+    CHECK(kuStreamCreate(&stream, 0));
+    CHECK(kuStreamBeginCapture(stream, KU_STREAM_CAPTURE_MODE_GLOBAL));
+    CHECK(kuLaunchKernel(add, kd / 256, 1, 1, 256, 1, 1, 0, stream, args, NULL));
+    CHECK(kuStreamEndCapture(stream, &graph));
+    CHECK(kuGraphInstantiate(&exec, graph, 0));
+    for (int i = 0; i < 2; ++i) {
+        fill(row, qd, &state);
+        CHECK(kuMemcpyHtoD(c.q, row, qb));
+        CHECK(kuGraphLaunch(exec, NULL));
+        if (compare_cache(&c, v, 49, 1, capacity))
+            return 1;
+    }
+    CHECK(kuGraphExecDestroy(exec));
+    CHECK(kuGraphDestroy(graph));
+    CHECK(kuStreamDestroy(stream));
+
+    /* Skip position 49. Fill the gap and the following row at first
+     * use, then rewind and switch layers without rebuilding history. */
+    CHECK(kuMemcpyHtoD(v + 50 * kb, row, kb));
+    if (compare_cache(&c, v, 51, 1, capacity) || compare_cache(&c, v, 24, 1, capacity) ||
+        compare_cache(&c, second, 49, 1, capacity))
+        return 1;
+    if (p->v_fill_rows != 2 || p->v_write_rows != 9 || p->v_cache_calls != 7 ||
+        p->v_pack_ticks || p->single_v_blocks || p->v_blocks) {
+        printf("TORQ V decode fill=%lu write=%lu calls=%lu\n",
+               p->v_fill_rows, p->v_write_rows, p->v_cache_calls);
+        return 1;
+    }
+    /* The visible prefix fits but the requested capacity would exceed
+     * the allocation. Fall back to packing only the visible positions. */
+    if (compare_cache(&c, second, 49, 1, capacity + 1) ||
+        p->v_cache_calls != 7 || p->single_v_blocks != 2 * kv)
+        return 1;
+
+    /* Free the older span first. Writes to the surviving allocation
+     * must still reach its mirror after the list unlink. */
+    torq_profile_set(NULL, NULL);
+    CUdeviceptr other;
+    CHECK(kuMemAlloc(&other, capacity * kb));
+    CHECK(kuMemcpyDtoD(other, second, capacity * kb));
+    if (compare_cache(&c, other, 49, 1, capacity) ||
+        torq_gqa_cache_bytes() != before + 3 * capacity * kb)
+        return 1;
+    CHECK(kuMemsetD8(second + 9 * kb, 0, kb));
+    if (compare_cache(&c, second, 49, 1, capacity))
+        return 1;
+    CHECK(kuMemFree(v));
+    CHECK(kuMemcpyHtoD(other + 11 * kb, row, kb));
+    if (compare_cache(&c, other, 49, 1, capacity) ||
+        torq_gqa_cache_bytes() != before + capacity * kb)
+        return 1;
+    CHECK(kuMemFree(other));
+    CHECK(kuMemFree(c.k));
+    CHECK(kuMemFree(c.ref));
+    CHECK(kuMemFree(c.out));
+    CHECK(kuMemFree(c.q));
+    CHECK(kuModuleUnload(module));
+    if (torq_gqa_cache_bytes() != before)
+        return 1;
+    puts("TORQ_V_CACHE_OK layers=2 decode_calls=7 write_rows=9 fill_rows=2");
+    return 0;
+}
+
 static int check_decode_v(void)
 {
     /* Bind independent switches at load time, even with prefill packing off. */
@@ -221,7 +390,14 @@ static int check_decode_v(void)
         }
     }
     CHECK(kuModuleUnload(packed));
+    struct torq_phase phases[2] = {0};
+    int generated = 0;
+    torq_profile_set(phases, &generated);
+    int failed = check_v_writes(reference, phases, &generated);
+    torq_profile_set(NULL, NULL);
     CHECK(kuModuleUnload(old));
+    if (failed)
+        return 1;
     printf("TORQ_DECODE_V_OK cases=%d max_error=%g\n", (int)count, (double)max_error);
     return 0;
 }
@@ -235,6 +411,7 @@ int torq_check_gqa(void)
     CHECK(kuCtxCreate(&ctx, 0, dev));
     int result = 0;
     float max_error = 0;
+    torq_gqa_cache_v(0);
     torq_gqa_decode_v(0); /* Every prefill layout uses the original row reference. */
     for (int mode = 0; mode < 4; ++mode) {
         int kt = mode & 1, vp = mode >> 1;
@@ -249,6 +426,7 @@ int torq_check_gqa(void)
     }
     if (!result)
         result = check_decode_v();
+    torq_gqa_cache_v(1);
     torq_gqa_decode_v(1);
     torq_gqa_layout(1, 1);
     /* The context owns any allocations left by an early failure. */

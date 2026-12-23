@@ -144,14 +144,16 @@ static vuint8m1_t high_crumb(vuint8m1_t bits, unsigned shift, size_t nr)
     return __riscv_vand_vx_u8m1(__riscv_vsrl_vx_u8m1(bits, shift, nr), 3, nr);
 }
 
-static void scales_q6(const uint8_t *src, size_t stride, size_t nr, float *scale)
+/* Group-major storage makes adjacent output channels contiguous in
+ * both the single-row kernel and the shared Q6_K panels. */
+static void scales_q6(const uint8_t *src, size_t stride, size_t nr, float *scale, int grouped)
 {
     for (size_t row = 0; row < nr; ++row) {
         const uint8_t *block = src + row * stride;
         const float d = qk_h2f(qk_rd16(block + 16));
         const int8_t *scales = (const int8_t *)block;
         for (size_t g = 0; g < Q6_GROUPS; ++g)
-            scale[row * Q6_GROUPS + g] = d * (float)scales[g];
+            scale[grouped ? g * nr + row : row * Q6_GROUPS + g] = d * (float)scales[g];
     }
 }
 
@@ -194,6 +196,7 @@ static void pack_q6(const uint8_t *src, size_t stride, size_t nr, uint8_t *packe
 }
 
 static int prepack_enabled = 1, cache_enabled = 1, stream_enabled = 1;
+static int fast_q4 = 1, fast_q6 = 1;
 static int q4_extra_enabled, q6_extra_enabled = 1;
 static size_t live_scale_bytes, live_q4_extra_bytes, live_q6_extra_bytes;
 static struct torq_pack_stats stats;
@@ -205,9 +208,16 @@ void torq_configure(int prepack, int cache_scales, int stream_gemv)
     stream_enabled = stream_gemv;
     q4_extra_enabled = 0;
     q6_extra_enabled = 1;
+    fast_q4 = fast_q6 = 1;
     torq_q4_reset();
     torq_q6_reset();
     stats = (struct torq_pack_stats){0};
+}
+
+void torq_gemv_enable(int q4, int q6)
+{
+    fast_q4 = q4;
+    fast_q6 = q6;
 }
 
 void torq_q4_cache_extra(int enabled)
@@ -302,7 +312,8 @@ void torq_prepack(void *data, struct torq_layout *layout, size_t rows,
     if (cache_enabled && fits && available >= reserve + bytes + needed) {
         layout->scales = malloc(needed);
         if (layout->scales) {
-            layout->grouped = q4 && torq_q4_mode_get() == TORQ_Q4_WIDE;
+            layout->grouped = q4 ? torq_q4_mode_get() == TORQ_Q4_WIDE :
+                                   fast_q6 && torq_q6_mode_get() > 0;
             layout->extra_cache = extra;
             if (!extra)
                 live_scale_bytes += needed;
@@ -328,12 +339,12 @@ void torq_prepack(void *data, struct torq_layout *layout, size_t rows,
             for (size_t i = 0; i < nr; ++i)
                 memcpy(tile + codes * nr + i * meta, src + i * stride + (q4 ? 0 : 192), meta);
             if (cache) {
-                if (layout->grouped)
+                if (q4 && layout->grouped)
                     grouped_scales_q4(tile + codes * nr, meta, nr, cache);
                 else if (q4)
                     scales_q4(tile + codes * nr, meta, nr, cache, cache + nr * Q4_GROUPS);
                 else
-                    scales_q6(tile + codes * nr, meta, nr, cache);
+                    scales_q6(tile + codes * nr, meta, nr, cache, layout->grouped);
                 cache += nr * Q6_GROUPS;
             }
             ++stats.prepacked_tiles;
@@ -439,6 +450,8 @@ void torq_rvv_quant_gemm(const void *weights, const float *x, float *y,
     uint64_t start = cost ? fine_cnt_read() : 0;
     uint64_t old_scale = cost ? cost->scale_ticks : 0;
     const int q4_mode = q4 ? torq_q4_mode_get() : TORQ_Q4_SERIAL;
+    const int q6_shared = !q4 && torq_q6_mode_get() > 0;
+    const int fast = q4 ? fast_q4 : fast_q6;
     const size_t blocks = (size_t)cols / TOQR_K_BLOCK;
     const size_t stride = blocks * block_bytes;
     const size_t lanes = __riscv_vsetvl_e8m1(TILE_ROWS);
@@ -463,6 +476,8 @@ void torq_rvv_quant_gemm(const void *weights, const float *x, float *y,
         const int wide = q4_mode >= TORQ_Q4_STRIDED && m >= 5;
         const int grouped = cache ? layout->grouped : wide && q4_mode == TORQ_Q4_WIDE;
         if (cost) {
+            if (tokens == 1 && fast)
+                cost->fast_tiles += tiles;
             if (cache)
                 cost->scale_hits += tiles;
             if (wide) {
@@ -515,7 +530,7 @@ void torq_rvv_quant_gemm(const void *weights, const float *x, float *y,
                         else if (q4)
                             scales_q4(meta, pitch, nr, sb, sb + nr * Q4_GROUPS);
                         else
-                            scales_q6(meta, pitch, nr, sb);
+                            scales_q6(meta, pitch, nr, sb, 0);
                         if (cost) {
                             cost->scale_ticks += fine_cnt_read() - tick;
                             ++cost->scale_tiles;
@@ -530,10 +545,17 @@ void torq_rvv_quant_gemm(const void *weights, const float *x, float *y,
                         }
                     }
                     float *out = y + t * rows + r;
-                    if (wide) {
+                    if (m == 1 && fast) {
+                        if (q4)
+                            torq_q4_gemv(nr, activation, codes, sa[j], sums + j * Q6_GROUPS,
+                                         scale, b ? out : NULL, out, grouped);
+                        else
+                            torq_q6_gemv(nr, activation, codes, sa[j], sums + j * Q6_GROUPS,
+                                         scale, b ? out : NULL, out, grouped);
+                    } else if (wide) {
                         torq_q4_wide(m, nr, activation, codes, sa, &fix, scale,
                                      b ? out : NULL, out, rows, grouped);
-                    } else if (grouped && m == 1) {
+                    } else if (q4 && grouped && m == 1) {
                         torq_q4_single(nr, activation, codes, sa[j], sums + j * Q6_GROUPS,
                                        scale, b ? out : NULL, out);
                     } else if (q4) {
@@ -549,7 +571,29 @@ void torq_rvv_quant_gemm(const void *weights, const float *x, float *y,
                         tqt_run_gemm_1xnbias_clamp_f32_qsi8d256p_qau4c32p_4x1vl_rvv(
                             m, nr, TOQR_K_BLOCK, activation, TOQR_K_BLOCK, 0, codes, TOQR_K_BLOCK, 0,
                             b ? out : NULL, rows, out, rows, NULL, -inf, inf, &params);
+                    } else if (grouped && q6_shared && fast_q6) {
+                        /* The TORQ-Tile activation packer emits groups of
+                         * four rows followed by a compact final group. */
+                        for (size_t i = 0; i < m; i += 4) {
+                            size_t mr = m - i < 4 ? m - i : 4;
+                            const int8_t *ap = activation + i * TOQR_K_BLOCK;
+                            float *dp = out + i * rows;
+                            if (mr == 1)
+                                torq_q6_gemv(nr, ap, codes, sa[i], sums + i * Q6_GROUPS,
+                                             scale, b ? dp : NULL, dp, 1);
+                            else
+                                torq_q6_grouped_panel(mr, nr, ap, codes, sa + i, scale,
+                                                      b ? dp : NULL, dp, rows);
+                        }
                     } else {
+                        /* A control can change after upload. The stock
+                         * kernels always expect [channel,group] scales. */
+                        if (grouped) {
+                            for (size_t g = 0; g < Q6_GROUPS; ++g)
+                                __riscv_vsse32_v_f32m4(sb + g, Q6_GROUPS * sizeof(float),
+                                    __riscv_vle32_v_f32m4(scale + g * nr, nr), nr);
+                            scale = sb;
+                        }
                         const struct tqt_qsi8d256_qsi6c16_params params = {
                             .scale_a = sa + j, .ldsa = 1,
                             .bsums_a = sums + j * Q6_GROUPS, .ldbsuma = Q6_GROUPS,

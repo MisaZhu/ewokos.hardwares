@@ -45,12 +45,14 @@ static unsigned long total_calls(struct dispatch_counts calls)
 struct options {
     int prepack, gemm, cache, stream, q4_mode, extra_cache, profile, gqa_rows;
     int q6_mode, q6_extra_cache, transpose_k, pack_v, decode_v;
+    int q4_fast, q6_fast, cache_v;
 };
 
 static llm_engine *bench_load(const char *path, int context, struct options opts, double *load_ms)
 {
     /* Reset counters here so standalone GEMV checks do not affect the model. */
     torq_configure(opts.prepack, opts.cache, opts.stream);
+    torq_gemv_enable(opts.q4_fast, opts.q6_fast);
     torq_q4_enable(opts.q4_mode);
     torq_q4_cache_extra(opts.extra_cache);
     torq_q6_enable(opts.q6_mode);
@@ -58,6 +60,7 @@ static llm_engine *bench_load(const char *path, int context, struct options opts
     torq_gqa_enable(opts.gqa_rows);
     torq_gqa_layout(opts.transpose_k, opts.pack_v);
     torq_gqa_decode_v(opts.decode_v);
+    torq_gqa_cache_v(opts.cache_v);
     if (setenv("LLM_PB", "8", 1) || setenv("LLM_MX", opts.gemm ? "1" : "0", 1))
         return NULL;
     struct timespec start, end;
@@ -77,8 +80,9 @@ static struct torq_pack_stats report_pack(struct options opts, double load_ms,
     struct torq_q6_stats q6 = torq_q6_stats();
     printf("TORQ_GQA enabled=%d batched=%lu single=%lu\n",
            opts.gqa_rows, calls.count[TORQ_GQA_ROWS], calls.count[TOQR_GQA]);
-    printf("TORQ_KV k_transpose=%d v_pack=%d decode_v=%d\n",
-           opts.transpose_k, opts.pack_v, opts.decode_v);
+    printf("TORQ_KV k_transpose=%d v_pack=%d decode_v=%d v_cache=%d v_cache_bytes=%lu\n",
+           opts.transpose_k, opts.pack_v, opts.decode_v, opts.cache_v,
+           (unsigned long)torq_gqa_cache_bytes());
     printf("TORQ_Q6 mode=%s panels=%lu panel_rows=%lu saved_passes=%lu "
            "extra_cache=%d extra_bytes=%lu\n",
            opts.q6_mode > 0 ? "shared" : opts.q6_mode < 0 ? "serial" : "stock",
@@ -96,7 +100,8 @@ static struct torq_pack_stats report_pack(struct options opts, double load_ms,
            "scale_bytes=%lu scale_hits=%lu scale_expansions=%lu\n",
            opts.gemm, opts.cache, calls.count[TORQ_Q4_GEMM], calls.count[TORQ_Q6_GEMM],
            s.batch_reuses, s.scale_bytes, s.scale_hits, s.scale_expansions);
-    printf("TORQ_GEMV stream=%d streamed_tiles=%lu\n", opts.stream, s.streamed_tiles);
+    printf("TORQ_GEMV stream=%d streamed_tiles=%lu q4_fast=%d q6_fast=%d\n",
+           opts.stream, s.streamed_tiles, opts.q4_fast, opts.q6_fast);
     return s;
 }
 
@@ -111,19 +116,22 @@ static void report_phase(const char *name, const struct torq_phase *p, uint32_t 
            p->attention_ticks * ms, (a->scale_ticks + b->scale_ticks) * ms,
            a->scale_ticks * ms, b->scale_ticks * ms);
     printf("TORQ_Q4_PHASE phase=%s gemm_ms=%.6f gemv_ms=%.6f act_ms=%.6f "
-           "scale_hits=%lu scale_expansions=%lu wide_panels=%lu wide_rows=%lu\n",
+           "scale_hits=%lu scale_expansions=%lu wide_panels=%lu wide_rows=%lu fast_tiles=%lu\n",
            name, a->gemm_ticks * ms, (a->ticks - a->scale_ticks - a->gemm_ticks) * ms,
-           a->act_ticks * ms, a->scale_hits, a->scale_tiles, a->wide_panels, a->wide_rows);
+           a->act_ticks * ms, a->scale_hits, a->scale_tiles, a->wide_panels, a->wide_rows,
+           a->fast_tiles);
     printf("TORQ_Q6_PHASE phase=%s gemm_ms=%.6f gemv_ms=%.6f "
-           "scale_hits=%lu scale_expansions=%lu\n",
+           "scale_hits=%lu scale_expansions=%lu fast_tiles=%lu\n",
            name, b->gemm_ticks * ms, (b->ticks - b->scale_ticks - b->gemm_ticks) * ms,
-           b->scale_hits, b->scale_tiles);
+           b->scale_hits, b->scale_tiles, b->fast_tiles);
     printf("TORQ_ATTN phase=%s qk_ms=%.6f softmax_ms=%.6f pv_ms=%.6f "
            "k_pack_ms=%.6f v_pack_ms=%.6f k_blocks=%lu v_blocks=%lu "
-           "single_v_calls=%lu single_v_blocks=%lu\n",
+           "single_v_calls=%lu single_v_blocks=%lu v_cache_calls=%lu "
+           "v_write_rows=%lu v_fill_rows=%lu v_write_ms=%.6f v_fill_ms=%.6f\n",
            name, p->qk_ticks * ms, p->softmax_ticks * ms, p->pv_ticks * ms,
            p->k_pack_ticks * ms, p->v_pack_ticks * ms, p->k_blocks, p->v_blocks,
-           p->single_v_calls, p->single_v_blocks);
+           p->single_v_calls, p->single_v_blocks, p->v_cache_calls,
+           p->v_write_rows, p->v_fill_rows, p->v_write_ticks * ms, p->v_fill_ticks * ms);
     printf("TORQ_CALLS phase=%s q4_gemm=%lu q4_gemv=%lu q6_gemm=%lu q6_gemv=%lu "
            "attention=%lu attention_rows=%lu attention_batches=%lu "
            "q4_scale_tiles=%lu q6_scale_tiles=%lu\n",
@@ -189,7 +197,7 @@ static int check_fixture(struct options opts)
     struct dispatch_counts calls = dispatch_delta(before);
     struct torq_pack_stats s = report_pack(opts, load_ms, calls);
     llm_free(engine);
-    if (torq_pack_stats().scale_bytes)
+    if (torq_pack_stats().scale_bytes || torq_gqa_cache_bytes())
         return 1;
     const unsigned long visits = s.reused_tiles + s.online_tiles;
     const unsigned long passes = positions + (opts.gemm ? 1 : positions);
@@ -228,7 +236,8 @@ int main(int argc, char **argv)
     struct options opts = {
         .prepack = 1, .gemm = 1, .cache = 1, .stream = 1, .q4_mode = TORQ_Q4_WIDE,
         .gqa_rows = 1, .q6_mode = 1, .q6_extra_cache = 1,
-        .transpose_k = 1, .pack_v = 1, .decode_v = 1
+        .transpose_k = 1, .pack_v = 1, .decode_v = 1,
+        .q4_fast = 1, .q6_fast = 1, .cache_v = 1
     };
     while (argc > 1) {
         const char *arg = argv[argc - 1];
@@ -240,6 +249,12 @@ int main(int argc, char **argv)
             opts.cache = 0;
         else if (!strcmp(arg, "--no-gemv-stream"))
             opts.stream = 0;
+        else if (!strcmp(arg, "--no-q4-gemv"))
+            opts.q4_fast = 0;
+        else if (!strcmp(arg, "--no-q6-gemv"))
+            opts.q6_fast = 0;
+        else if (!strcmp(arg, "--no-v-cache"))
+            opts.cache_v = 0;
         else if (!strcmp(arg, "--q4-cache-extra"))
             opts.extra_cache = 1;
         else if (!strcmp(arg, "--no-q6-cache-extra"))
@@ -274,6 +289,8 @@ int main(int argc, char **argv)
             break;
         --argc;
     }
+    if (!opts.decode_v && !opts.pack_v)
+        opts.cache_v = 0;
     if (!opts.cache)
         opts.q6_extra_cache = 0;
     if (opts.extra_cache && !opts.cache) {
@@ -296,6 +313,7 @@ int main(int argc, char **argv)
         puts("usage: a210-rvv-bench model.gguf torq-tile [2-96 tokens | 256+1] [options]");
         puts("       a210-rvv-bench --check [options]");
         puts("options: --no-gemm --no-scale-cache --no-gemv-stream --no-prepack");
+        puts("         --no-q4-gemv --no-q6-gemv --no-v-cache");
         puts("         [--q4-serial | --q4-four | --q4-strided] --q4-cache-extra");
         puts("         [--q6-stock | --q6-serial] --no-q6-cache-extra");
         puts("         --gqa-serial --no-decode-v");

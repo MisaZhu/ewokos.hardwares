@@ -83,6 +83,7 @@ static int check_gemm(CUmodule mod, const struct gemv_case *test, CUfunction gem
 
     /* Different activation scales per token, including an all-zero row.
      * Use the unconverted weights for every single-token reference. */
+    torq_gemv_enable(0, 0);
     uint32_t state = 937;
     for (int i = 0; i < max_tokens; ++i) {
         for (int j = 0; j < k; ++j)
@@ -112,8 +113,23 @@ static int check_gemm(CUmodule mod, const struct gemv_case *test, CUfunction gem
     const CUdeviceptr weights[] = {raw, packed, strided};
     void (*enable)(int) = q4 ? torq_q4_enable : torq_q6_enable;
     const int default_mode = q4 ? TORQ_Q4_WIDE : 1;
-    for (int layout = 0; layout < (q4 ? 3 : 2); ++layout) {
+    for (int layout = 0; layout < 3; ++layout) {
         int cached = layout != 0;
+        /* Check both single-row loops against the original raw-weight
+         * kernel, including a mode change after the scale upload. */
+        for (int fast = 0; fast <= 1; ++fast) {
+            torq_gemv_enable(fast, fast);
+            CHECK_CALL(kuMemsetD8(dy, 0xff, sizeof(result)));
+            for (int i = 0; i < max_tokens; ++i)
+                CHECK_CALL(launch(gemv, weights[layout], dx + i * stride,
+                                  dy + i * sizeof(result[0]), rows, k));
+            CHECK_CALL(kuMemcpyDtoH(result, dy, sizeof(result)));
+            if (memcmp(result, reference, sizeof(result))) {
+                printf("TORQ %s mismatch K=%d layout=%d fast=%d\n",
+                       test->kernel_name, k, layout, fast);
+                return 1;
+            }
+        }
         for (int mode = default_mode; mode >= (q4 ? TORQ_Q4_SERIAL : -1); --mode) {
             enable(mode);
             for (int t = 2; t <= max_tokens; ++t) {
@@ -361,21 +377,20 @@ static int check_case(const struct gemv_case *test, CUmodule rvv_mod)
         return 1;
     }
 
-    CUdeviceptr strided = 0;
-    if (test->type == GGML_TYPE_Q4_K) {
-        /* Keep a second matrix with the original [row,group] scales. */
-        CHECK_CALL(kuMemAlloc(&strided, weight_bytes));
-        CHECK_CALL(kuMemcpyHtoD(strided, weights, weight_bytes));
-        void *old_args[] = {&strided, &n, &k, &type};
-        torq_q4_enable(TORQ_Q4_FOUR);
-        CHECK_CALL(kuLaunchKernel(prepack, 1, 1, 1, 1, 1, 1, 0, NULL, old_args, NULL));
-        torq_q4_enable(TORQ_Q4_WIDE);
-    }
+    /* Keep a second matrix with the original [row,group] scales. */
+    CUdeviceptr strided;
+    CHECK_CALL(kuMemAlloc(&strided, weight_bytes));
+    CHECK_CALL(kuMemcpyHtoD(strided, weights, weight_bytes));
+    void *old_args[] = {&strided, &n, &k, &type};
+    torq_q4_enable(TORQ_Q4_FOUR);
+    torq_gemv_enable(0, 0);
+    CHECK_CALL(kuLaunchKernel(prepack, 1, 1, 1, 1, 1, 1, 0, NULL, old_args, NULL));
+    torq_gemv_enable(1, 1);
+    torq_q4_enable(TORQ_Q4_WIDE);
     if (check_gemm(rvv_mod, test, rvv_fn, weight_base + weight_offset, dw, strided,
                    after.prepacked_tiles - before.prepacked_tiles))
         return 1;
-    if (strided)
-        CHECK_CALL(kuMemFree(strided));
+    CHECK_CALL(kuMemFree(strided));
     CHECK_CALL(kuMemFree(weight_base));
 
     /* A partial upload must invalidate scales and preserve surrounding bytes. */
@@ -426,6 +441,7 @@ static int check_modules(void)
         if (check_case(&cases[i], rvv))
             return 1;
     puts("TORQ_QUANT_GEMV_OK formats=2 cases=4 rows=17");
+    puts("TORQ_GEMV_COMPARE_OK formats=2 layouts=3 inputs=9");
     puts("TORQ_Q4_GEMM_OK tokens=2-9 modes=4 layouts=3");
     return 0;
 }

@@ -8,7 +8,7 @@
 struct torq_cost {
     uint64_t ticks, scale_ticks;
     uint64_t gemm_ticks, act_ticks;
-    unsigned long gemm, gemv, scale_tiles;
+    unsigned long gemm, gemv, scale_tiles, fast_tiles;
     unsigned long scale_hits, wide_panels, wide_rows;
 };
 
@@ -19,6 +19,8 @@ struct torq_phase {
     uint64_t k_pack_ticks, v_pack_ticks;
     unsigned long k_blocks, v_blocks;
     unsigned long single_v_calls, single_v_blocks;
+    unsigned long v_cache_calls, v_write_rows, v_fill_rows;
+    uint64_t v_write_ticks, v_fill_ticks;
     unsigned long attention_calls, attention_rows, attention_batches;
 };
 

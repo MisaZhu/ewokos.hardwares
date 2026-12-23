@@ -40,7 +40,7 @@ at `-8 * sum(a)` in INT16. Adding the correction back while widening keeps
 the original FP32 accumulation order. Compute the corrections and scaled
 sums once per activation block and reuse them across all output channels.
 The wide kernel uses at most 1 KiB for partial sums. Two to four tokens use
-the four-row kernel. A single token uses TORQ-Tile's dot and epilogue.
+the four-row kernel.
 
 In the default mode, Q4_K scales and minima are stored by group. Adjacent
 output channels are 4 bytes apart. Each group load feeds up to eight rows.
@@ -53,8 +53,17 @@ Q6_K also uses the TORQ-Tile 4×1VL driver. For each 16-weight group,
 the RVV loop loads the low nibbles, high bits and FP32 scales once for
 two to four rows. It centers the codes at zero, accumulates two sets
 of eight products in INT16 and widens to INT32 before combining them.
-The single-row kernel is unchanged. `--q6-stock` restores the library's
+`--q6-stock` restores the library's
 row pairs. `--q6-serial` runs one row at a time within the same GEMM.
+
+Single-token GEMV uses the same TORQ-Tile packed weights. The Q4_K loop
+accumulates the even and odd nibbles separately. The Q6_K loop accumulates
+the low four and high two bits separately and applies the signed offset
+once per group using the activation sum. Each INT16 dot is bounded by
+`16 * 127 * 15 = 30480`. Both kernels combine partial results in INT32
+and preserve the FP32 accumulation order. With the shared Q6_K mode,
+cached scales use [group,channel] order for contiguous access in GEMV
+and GEMM. The original modes still accept their row-major scale layout.
 
 The conversion scratch limit is 256 KiB. Suballocations, oversized groups
 and scratch allocation failures keep the per-tile RVV packing path.
@@ -130,7 +139,9 @@ including extreme activation and weight codes and partial panels.
 TORQ_VEC_ADD_OK vec_add count=259 launches=2
 TORQ_GRAPH_OK
 TORQ_QUANT_GEMV_OK formats=2 cases=4 rows=17
+TORQ_GEMV_COMPARE_OK formats=2 layouts=3 inputs=9
 TORQ_Q4_GEMM_OK tokens=2-9 modes=4 layouts=3
+TORQ_V_CACHE_OK layers=2 decode_calls=7 write_rows=9 fill_rows=2
 TORQ_DECODE_V_OK cases=10 max_error=0
 TORQ_GQA_OK cases=7 rows=35 layouts=4
 TORQ_LLAMA_FIXTURE_OK positions=3 vocab=256
@@ -232,7 +243,8 @@ per KV head. It stages one block of up to 48 positions at a time.
   sums in output order and normalizes once, after the last block.
 
 Each module reuses 32 KiB for scores and up to 32 KiB for queries and one
-shared K/V block. It repacks from the current KV cache on every launch.
+shared K/V block. K is transposed from the current prefix. V can use a
+separate write-through buffer owned by the device allocation.
 Short prefill prefixes and wider heads use the four-query path. The final
 prompt token and decode keep single-row launches and the original QK
 reduction order. They can share contiguous V blocks across query heads.
@@ -295,11 +307,47 @@ and both changes on one image. Check the hart and both output IDs first.
   weighted sums. Other shapes can use the original row loop.
   `--no-decode-v` selects that loop for single rows. `--gqa-serial`
   also disables multi-row dispatch.
-- `TORQ_KV decode_v` reports the switch. `TORQ_ATTN single_v_calls` and
-  `single_v_blocks` count actual use, including the last prompt token
-  under prefill. With 28 layers and eight KV heads, a 257-position
-  decode should report 28 calls and 1,344 blocks. Compare
-  `v_pack_ms + pv_ms`, `attention_ms` and unprofiled `decode_ms`.
+- `TORQ_KV decode_v` reports the switch. `TORQ_ATTN single_v_calls`
+  includes the last prompt token under prefill. `single_v_blocks` counts
+  only blocks repacked during the launch. With 28 layers and eight KV
+  heads, a 257-position decode uses 28 calls and packs 1,344 blocks with
+  `--no-v-cache`, or zero blocks with full V cache coverage.
+
+### Compare decode GEMV and write-through V
+
+The first GQA launch for each layer copies its visible V prefix to a
+[head,position,feature] buffer. After that, device writes update affected
+rows, including projections, bias additions, host and device copies,
+memsets and graph replay. A gap is filled on the next read. The original
+token-major KV allocation stays readable. Freeing it releases every
+associated view. The buffers are capped at 64 MiB per process and each
+allocation must leave 32 MiB free. For 28 layers, 512 positions, eight
+KV heads and 128 floats per head the total is 56 MiB. Layers without a
+buffer use the existing 48-position scratch blocks.
+
+Keep the same GGUF, hart, frequency and Q4_K cache setting. These commands
+run the previous kernels, each change in isolation and all three together.
+
+```sh
+/bin/a210-rvv-bench /models/model.gguf torq-tile 256+1 --q4-cache-extra --no-q4-gemv --no-q6-gemv --no-v-cache --profile
+/bin/a210-rvv-bench /models/model.gguf torq-tile 256+1 --q4-cache-extra --no-q6-gemv --no-v-cache --profile
+/bin/a210-rvv-bench /models/model.gguf torq-tile 256+1 --q4-cache-extra --no-q4-gemv --no-v-cache --profile
+/bin/a210-rvv-bench /models/model.gguf torq-tile 256+1 --q4-cache-extra --no-q4-gemv --no-q6-gemv --profile
+/bin/a210-rvv-bench /models/model.gguf torq-tile 256+1 --q4-cache-extra --profile
+```
+
+- `--no-q4-gemv` and `--no-q6-gemv` select the original single-row
+  kernels. The latter also restores the original Q6_K scale layout at
+  upload. Weight streaming and the scale budgets stay enabled.
+  `fast_tiles` counts tiles in single-token projection launches for each
+  format. Compare the decode `gemv_ms` fields and scale misses separately.
+- `--no-v-cache` restores per-launch V packing. `TORQ_KV v_cache_bytes`
+  measures live buffer payloads. On Qwen3-0.6B with full coverage, expect
+  `v_cache_calls=28 v_write_rows=28 v_fill_rows=0` in decode.
+- `v_fill_ms` and `v_pack_ms` are inside `attention_ms`. `v_write_ms`
+  measures updates after a device write and is outside the projection and
+  attention timers. Compare `attention_ms + v_write_ms` per run, check both
+  output IDs and remove `--profile` for end-to-end `decode_ms`.
 
 ### Isolate Q4_K weight sharing and profile both phases
 
