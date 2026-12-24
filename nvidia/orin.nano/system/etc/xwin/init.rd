@@ -41,3 +41,6 @@
 @/bin/bgrun /sbin/x/xmouse  /dev/mouse0
 @/bin/bgrun /sbin/x/xim_none /dev/keyb0
 @/bin/bgrun /bin/x/xsession misa
+# The benchmark xterm runs from the root profile: its llm client needs
+# CAP_DMA for SYS_ALLOC_PHY_CONTIG, which the misa xinit.rd session lacks.
+@/bin/bgrun /apps/xterm/xterm /etc/x/llm_bench.rd
