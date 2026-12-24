@@ -7,13 +7,16 @@ TARGET_DIR = $(BUILD_DIR)
 
 LDFLAGS = -L $(TARGET_DIR)/lib
 
-# libsd headers come from the source tree: bsp builds in the libs phase,
-# before basic installs the sd library headers.  Same for the shared USB
-# contract headers (gui/libs/usb), which the gui phase installs later.
+# libsd/openlibm headers come from the source tree: bsp builds in the libs
+# phase, before basic installs the sd and openlibm headers (openlibm's src/
+# carries cdefs-compat.h).  Same for the shared USB contract headers
+# (gui/libs/usb), which the gui phase installs later.
 # g2dclient/g2d_arch headers likewise come from the source tree: the g2d
 # backend (bsp_g2d.c) builds here, before the gui phase installs them.
 CFLAGS += -I $(SYS_DIR)/basic/libc/libewoksys/ewoksys/include \
 	-I $(SYS_DIR)/basic/libs/sd/include \
+	-I $(SYS_DIR)/basic/libs/openlibm/include \
+	-I $(SYS_DIR)/basic/libs/openlibm/src \
 	-I $(SYS_DIR)/gui/libs/usb/include \
 	-I $(SYS_DIR)/gui/libs/hid/include \
 	-I $(SYS_DIR)/gui/libs/g2dclient/include \
