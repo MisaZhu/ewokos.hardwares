@@ -21,9 +21,9 @@
  * Scale and rotate are NOT implementable on the GE: the vendor library
  * exposes neither on this chip (MI_GFX_Rotate_e knows only ROTATE_0,
  * no StretchBlit ioctl was recovered).  They are delegated to the
- * platform arch_g2d_* back end (the ARMv7 NEON engine, resolved at
- * link time through libgraph in the g2dd), the same policy machine.virt
- * uses for every operation.
+ * platform arch_g2d_* back end (the ARMv7 NEON engine, compiled into
+ * libbsp as a board-local g2d_arch.o so the references resolve inside
+ * the archive), the same policy machine.virt uses for every operation.
  *
  * GE eligibility (on top of the size checks):
  *   - the matching *_phy carries a valid physical base inside the
