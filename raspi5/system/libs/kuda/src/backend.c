@@ -9,24 +9,40 @@
  * BSP_CL_DEFERRED, so the daemon's cl_batch/cl_defer services decline.  Uploads
  * are lazy (first launch) with a bounded LRU, because the daemon's program
  * cache is a small shared resource (V3D_3D_MAX_PROGS).  V3D
- * specifics: at most 4 SSBO binding points, no shared memory on the CL route,
+ * specifics: up to 8 SSBO bases (uniforms), no shared memory on the CL route,
  * 256-thread workgroups, and gridDim/blockDim ride ordinary uniforms
  * (u_gdim* = dispatch groups, u_bdim* = the compiled workgroup shape) because
  * the CSD has no num-workgroups QUNIFORM the way Adreno does.
+ *
+ * Device allocations come from the kernel's dedicated sys_dma pool
+ * (dma_alloc), the same model as the strix.halo g2d backend: physically
+ * contiguous NOCACHE runs drawn from general RAM inside the board's
+ * contig_phy_range span.  Unlike shm this is not bounded by the 1GB
+ * SHM_MAX_SIZE window, dma_free really returns the pages, and the daemon
+ * maps dma canvases per dispatch (no attach-cache pinning of dead weight
+ * segments).  CPU memcpy needs no cache maintenance on the NOCACHE mapping.
  */
 #include "internal.h"
 #include "v3d_kuda_image.h"
 #include <g2dclient/g2dclient.h>
 #include <ewoksys/klog.h>
+#include <ewoksys/dma.h>
+#include <ewoksys/sys.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
-#define V3D_TOTAL_MEM ((uint64_t)8 << 30)
+/* Live sys_dma span: set by kernel.conf contig_phy_range (the VC-reachable
+   low range on this board).  Query it at runtime instead of hardcoding:
+   dma_alloc enforces the real ceiling per allocation. */
+#define V3D_TOTAL_MEM_FALLBACK ((uint64_t)8 << 30)
 #define V3D_UNIFORM_BYTES (G2D_CL_BATCH_UNIFORMS * 4u)
-#define V3D_POOL_BYTES (64u * 1024u * 1024u)
-#define V3D_POOL_MIN_ALLOC (1024u * 1024u)
-#define V3D_POOL_ALIGN 256u
+#define V3D_POOL_BYTES (32u * 1024u * 1024u)
+/* Allocations at or above this size get their own dma run (weights, KV
+   pools, rope tables); smaller transient activations share dma-backed
+   bump pools so per-op kernel page-attr walks stay off the hot path. */
+#define V3D_DIRECT_BYTES (1024u * 1024u)
+#define V3D_MIN_ALIGN 256u
 
 /* Grid-collapse cap for "// v3d_grid_stride" kernels.  The CSD charges a fixed
  * per-workgroup setup (~0.9us measured on this part), so a caller that maps one
@@ -41,30 +57,42 @@
 
 struct v3d_pool {
     struct v3d_pool *next;
-    int shm_id;
     uint32_t *va;
     ewokos_addr_t phy;
     size_t size;
     size_t used;
+    size_t live;
 };
 
 struct v3d_alloc {
     struct v3d_alloc *next;
+    /* NULL = standalone dma run; otherwise a slice of a bump pool */
     struct v3d_pool *pool;
-    int shm_id;
     uint32_t *va;
     ewokos_addr_t phy;
     size_t size;
 };
+
+/* The daemon's lost-irq fallback proves completion from the retired-job
+   signature (idle + CFG4 drained + CURRENT_CFG5/6 identity).  CFG5 is the
+   cached program code address, so consecutive launches of one kernel differ
+   only in CFG6 (the uniform canvas address): a single fixed canvas would let
+   the PREVIOUS job's retired signature false-accept the next dispatch before
+   the hardware takes it.  Rotate the canvas over a few slots so every launch
+   carries a distinct CFG6. */
+#define V3D_UNIFORM_SLOTS 4u
 
 struct v3d_ctx {
     struct v3d_alloc *allocs;
     struct v3d_pool *pools;
     size_t used;
-    int uniform_shm;
-    uint32_t *uniform;
-    ewokos_addr_t uniform_phy;
+    uint32_t *uniform[V3D_UNIFORM_SLOTS];
+    unsigned unif_slot;
     int pool_always;
+    /* Set as soon as a launch has been handed to the daemon.  A GPU-visible run
+       may only go back to the allocator once the device has been drained, and a
+       context that never launched has nothing in flight to drain. */
+    int launched;
 };
 
 CUresult v3d_module_parse(CUmodule mod, const void *image, size_t size_hint,
@@ -181,9 +209,38 @@ static CUresult v3d_prog_resident(CUmodule mod, unsigned index,
     return KUDA_SUCCESS;
 }
 
+static uint64_t v3d_total_mem(void)
+{
+    static uint64_t total = 0;
+    if (total == 0) {
+        sys_info_t info;
+        if (sys_get_sys_info(&info) == 0 && info.sys_dma.size != 0)
+            total = (uint64_t)info.sys_dma.size;
+        else
+            total = V3D_TOTAL_MEM_FALLBACK;
+    }
+    return total;
+}
+
 static size_t total_mem(void)
 {
-    return V3D_TOTAL_MEM > SIZE_MAX ? SIZE_MAX : (size_t)V3D_TOTAL_MEM;
+    uint64_t total = v3d_total_mem();
+    return total > SIZE_MAX ? SIZE_MAX : (size_t)total;
+}
+
+/* Pool slices are page-aligned: a dma canvas maps/unmaps whole pages in
+   the daemon, so page-disjoint slices keep one dispatch's detach from
+   pulling a page out from under another buffer. */
+static size_t alloc_align(void)
+{
+    static size_t align = 0;
+    if (align == 0) {
+        sys_info_t info;
+        align = V3D_MIN_ALIGN;
+        if (sys_get_sys_info(&info) == 0 && info.page_size > align)
+            align = info.page_size;
+    }
+    return align;
 }
 
 static int v3d_probe(void)
@@ -301,47 +358,92 @@ static CUresult v3d_finish(struct v3d_ctx *vc)
     return KUDA_SUCCESS;
 }
 
+/* Ask the daemon to drain the device before GPU-visible pages go back to the
+   allocator.  The V3D page table keeps a valid WRITABLE alias for every such
+   page (it is built once in g2d_mmu_enable and never revoked on dma_free), and
+   the L2T can still hold dirty lines for a run the caller is about to release,
+   so a device store that lands after the release corrupts whatever owns the
+   page now - invisibly, because a store through a valid PTE raises no MMU
+   fault.  A context that never launched has nothing in flight and skips the
+   round trip.  On a drain failure the caller must keep its runs allocated:
+   leaking them costs memory, releasing them costs the system its integrity. */
+static int v3d_release_ok(struct v3d_ctx *vc)
+{
+    int rc;
+
+    if (!vc->launched)
+        return 1;
+    rc = g2d_cl_finish();
+    if (rc == G2D_OK || rc == G2D_ERR_NOT_SUPPORTED) {
+        /* G2D_ERR_NOT_SUPPORTED: the V3D block never came up, so nothing was
+           ever submitted through it. */
+        vc->launched = 0;
+        return 1;
+    }
+    slog("kuda: device did not drain (rc=%d); keeping the dma runs allocated\n",
+         rc);
+    return 0;
+}
+
 static CUresult v3d_ctx_create(CUcontext ctx)
 {
     struct v3d_ctx *vc = (struct v3d_ctx *)calloc(1, sizeof(*vc));
     if (!vc)
         return KUDA_ERROR_OUT_OF_MEMORY;
-    vc->uniform_shm = -1;
-    if (g2d_shm_alloc_phy(V3D_UNIFORM_BYTES, &vc->uniform_shm,
-                          &vc->uniform, &vc->uniform_phy) != 0) {
-        free(vc);
-        return KUDA_ERROR_OUT_OF_MEMORY;
+    for (unsigned i = 0; i < V3D_UNIFORM_SLOTS; i++) {
+        ewokos_addr_t va = dma_alloc(V3D_UNIFORM_BYTES);
+        if (!va) {
+            while (i--)
+                dma_free((ewokos_addr_t)(uintptr_t)vc->uniform[i]);
+            free(vc);
+            return KUDA_ERROR_OUT_OF_MEMORY;
+        }
+        vc->uniform[i] = (uint32_t *)(uintptr_t)va;
     }
-    /* KUDA_V3D_POOL=1: route every allocation through the big shm pool */
+    /* KUDA_V3D_POOL=1: route every allocation through the dma bump pools */
     const char *pool = getenv("KUDA_V3D_POOL");
     vc->pool_always = pool && *pool && *pool != '0';
     ctx->be_priv = vc;
     return KUDA_SUCCESS;
 }
 
-static void free_alloc(struct v3d_alloc *a)
+/* `drained` is the v3d_release_ok() verdict for this release operation: only a
+   drained device may see these pages handed back (see v3d_release_ok).  When it
+   is 0 the dma run is deliberately leaked - the bookkeeping node still goes, so
+   the pages can never be reused by a new owner. */
+static void pool_free(struct v3d_pool *pool, int drained)
 {
-    if (!a->pool)
-        g2d_shm_free(a->va);
+    if (drained && pool->va)
+        dma_free((ewokos_addr_t)(uintptr_t)pool->va);
+    free(pool);
+}
+
+static void free_alloc(struct v3d_alloc *a, int drained)
+{
+    if (drained && !a->pool)
+        dma_free((ewokos_addr_t)(uintptr_t)a->va);
     free(a);
 }
 
 static CUresult v3d_ctx_destroy(CUcontext ctx)
 {
     struct v3d_ctx *vc = (struct v3d_ctx *)ctx->be_priv;
+    int drained;
+
     v3d_finish(vc);
+    drained = v3d_release_ok(vc);
     while (vc->allocs) {
         struct v3d_alloc *a = vc->allocs;
         vc->allocs = a->next;
-        free_alloc(a);
+        free_alloc(a, drained);
     }
-    if (vc->uniform)
-        g2d_shm_free(vc->uniform);
+    for (unsigned i = 0; i < V3D_UNIFORM_SLOTS; i++)
+        if (drained && vc->uniform[i])
+            dma_free((ewokos_addr_t)(uintptr_t)vc->uniform[i]);
     while (vc->pools) {
         struct v3d_pool *pool = vc->pools;
         vc->pools = pool->next;
-        g2d_shm_free(pool->va);
-        free(pool);
+        pool_free(pool, drained);
     }
     free(vc);
     ctx->be_priv = NULL;
@@ -404,13 +506,26 @@ static CUresult v3d_mem_alloc(CUcontext ctx, CUdeviceptr *dptr, size_t bytes)
     struct v3d_ctx *vc = (struct v3d_ctx *)ctx->be_priv;
     if (bytes > UINT32_MAX || bytes > total_mem() - vc->used)
         return KUDA_ERROR_OUT_OF_MEMORY;
+    size_t asz = bytes ? bytes : 1;
+    size_t align = alloc_align();
+    size_t aligned = (asz + align - 1) & ~(align - 1);
     struct v3d_alloc *a = (struct v3d_alloc *)calloc(1, sizeof(*a));
     if (!a)
         return KUDA_ERROR_OUT_OF_MEMORY;
-    a->shm_id = -1;
     a->size = bytes;
-    if (vc->pool_always || vc->pools || bytes >= V3D_POOL_MIN_ALLOC) {
-        size_t aligned = (bytes + V3D_POOL_ALIGN - 1) & ~(V3D_POOL_ALIGN - 1);
+    if (!vc->pool_always && aligned >= V3D_DIRECT_BYTES) {
+        /* Large, long-lived buffer (weights / KV / rope): its own dma
+           run so freeing it returns the pages immediately. */
+        ewokos_addr_t va = dma_alloc((uint32_t)aligned);
+        if (!va) {
+            slog("kuda: dma alloc failed bytes=%zu used=%llu\n",
+                 aligned, (unsigned long long)vc->used);
+            free(a);
+            return KUDA_ERROR_OUT_OF_MEMORY;
+        }
+        a->va = (uint32_t *)(uintptr_t)va;
+        a->phy = dma_phy_addr(va);
+    } else {
         struct v3d_pool *pool = vc->pools;
         while (pool && aligned > pool->size - pool->used)
             pool = pool->next;
@@ -421,35 +536,29 @@ static CUresult v3d_mem_alloc(CUcontext ctx, CUdeviceptr *dptr, size_t bytes)
                 free(a);
                 return KUDA_ERROR_OUT_OF_MEMORY;
             }
-            pool->shm_id = -1;
-            int rc = g2d_shm_alloc_phy((uint32_t)pool_size, &pool->shm_id,
-                                       &pool->va, &pool->phy);
-            if (rc != 0 && pool_size != aligned) {
+            ewokos_addr_t va = dma_alloc((uint32_t)pool_size);
+            if (!va && pool_size != aligned) {
                 pool_size = aligned;
-                rc = g2d_shm_alloc_phy((uint32_t)pool_size, &pool->shm_id,
-                                       &pool->va, &pool->phy);
+                va = dma_alloc((uint32_t)pool_size);
             }
-            if (rc != 0) {
-                slog("kuda: %zu-byte pool alloc failed for bytes=%zu used=%llu\n",
+            if (!va) {
+                slog("kuda: %zu-byte dma pool alloc failed for bytes=%zu used=%llu\n",
                      pool_size, bytes, (unsigned long long)vc->used);
                 free(pool);
                 free(a);
                 return KUDA_ERROR_OUT_OF_MEMORY;
             }
+            pool->va = (uint32_t *)(uintptr_t)va;
+            pool->phy = dma_phy_addr(va);
             pool->size = pool_size;
             pool->next = vc->pools;
             vc->pools = pool;
         }
         a->pool = pool;
-        a->shm_id = pool->shm_id;
         a->va = (uint32_t *)((uint8_t *)pool->va + pool->used);
         a->phy = pool->phy + pool->used;
         pool->used += aligned;
-    } else if (g2d_shm_alloc_phy((uint32_t)bytes, &a->shm_id, &a->va, &a->phy) != 0) {
-        slog("kuda: shm alloc failed bytes=%zu used=%llu\n",
-             bytes, (unsigned long long)vc->used);
-        free(a);
-        return KUDA_ERROR_OUT_OF_MEMORY;
+        pool->live++;
     }
     a->next = vc->allocs;
     vc->allocs = a;
@@ -480,9 +589,30 @@ static CUresult v3d_mem_free(CUcontext ctx, CUdeviceptr dptr)
     for (struct v3d_alloc **pp = &vc->allocs; *pp; pp = &(*pp)->next) {
         struct v3d_alloc *a = *pp;
         if ((CUdeviceptr)(uintptr_t)a->va == dptr) {
+            /* the device may still alias these pages: drain before any of them
+               can be handed to a new owner (see v3d_release_ok) */
+            int drained = v3d_release_ok(vc);
             *pp = a->next;
-            vc->used -= a->size;
-            free_alloc(a);
+            /* a leaked run keeps its pages, so it keeps its accounting too */
+            if (drained)
+                vc->used -= a->size;
+            if (a->pool) {
+                struct v3d_pool *pool = a->pool;
+                pool->live--;
+                if (pool->live == 0) {
+                    /* Last slice gone: give the whole pool back so the
+                       bump space does not accumulate across requests. */
+                    for (struct v3d_pool **qp = &vc->pools; *qp;
+                         qp = &(*qp)->next) {
+                        if (*qp == pool) {
+                            *qp = pool->next;
+                            break;
+                        }
+                    }
+                    pool_free(pool, drained);
+                }
+            }
+            free_alloc(a, drained);
             return KUDA_SUCCESS;
         }
     }
@@ -634,6 +764,11 @@ static CUresult v3d_launch(CUcontext ctx, CUfunction f,
            (u_gdim below is updated to the collapsed count). */
         groups[0] = V3D_GS_MAX_WG;
     }
+    /* fresh canvas per launch: the retired-job identity check in the daemon
+       keys on this address (CFG6), so it must differ from the previous
+       dispatch even when the same kernel launches back to back */
+    uint32_t *unif_canvas = vc->uniform[vc->unif_slot];
+    vc->unif_slot = (vc->unif_slot + 1u) % V3D_UNIFORM_SLOTS;
     g2d_cl_dispatch_req_init(&req, state->handles[index], groups[0], groups[1],
                              groups[2], local);
     req.num_args = rec->pointer_count;
@@ -646,23 +781,29 @@ static CUresult v3d_launch(CUcontext ctx, CUfunction f,
             if (!rec->null_mask_present)
                 return KUDA_ERROR_INVALID_VALUE;
             null_mask |= 1u << i;
-            req.args[i] = g2d_canvas(vc->uniform_shm, V3D_UNIFORM_BYTES,
-                                     V3D_UNIFORM_BYTES / 4u, 1);
-            req.args[i].phy = vc->uniform_phy;
+            req.args[i] = g2d_canvas_dma((ewokos_addr_t)(uintptr_t)unif_canvas,
+                                         V3D_UNIFORM_BYTES,
+                                         V3D_UNIFORM_BYTES / 4u, 1);
             continue;
         }
         size_t off;
         struct v3d_alloc *a = find_range(ctx, ptr, 1, &off);
         if (!a || off > UINT32_MAX || a->size - off < 4)
             return KUDA_ERROR_INVALID_VALUE;
-        uint32_t segment_size = a->pool ? (uint32_t)a->pool->size : (uint32_t)a->size;
-        uint32_t segment_off = (uint32_t)off;
-        if (a->pool)
-            segment_off += (uint32_t)(a->phy - a->pool->phy);
-        req.args[i] = g2d_canvas_shm_subrange(a->shm_id, segment_size,
-                                              segment_off,
-                                              segment_size - segment_off);
-        req.args[i].phy = a->pool ? a->pool->phy : a->phy;
+        /* dma canvas attach gate: the daemon resolves the SSBO base
+           linearly from the sys_dma window and the QPU reads it as a
+           vec4 uniform, so an interior pointer only needs dword
+           alignment (allocation bases are page-aligned by construction). */
+        if (ptr & 3u)
+            return KUDA_ERROR_INVALID_VALUE;
+        /* Map span = the rest of the owning dma run: pool remainder for
+           pooled slices, allocation remainder for standalone runs.  The
+           daemon resolves the exact physical base of ptr from the sys_dma
+           window, so the SSBO lands on the argument, not the run base. */
+        uint32_t span = a->pool
+            ? (uint32_t)(a->pool->size - (size_t)(ptr - (uintptr_t)a->pool->va))
+            : (uint32_t)(a->size - off);
+        req.args[i] = g2d_canvas_dma((ewokos_addr_t)ptr, span, span / 4u, 1);
     }
     uint32_t unif[V3D_UNIFORM_BYTES / 4u];
     if (rec->uniform_dwords * 4u > V3D_UNIFORM_BYTES)
@@ -689,19 +830,20 @@ static CUresult v3d_launch(CUcontext ctx, CUfunction f,
         req.num_uniforms = rec->uniform_dwords;
     }
     if (rec->uniform_dwords) {
-        memcpy(vc->uniform, unif, rec->uniform_dwords * 4u);
+        memcpy(unif_canvas, unif, rec->uniform_dwords * 4u);
         /* advertise the SEGMENT CAPACITY, not this launch's uniform span:
-           the daemon's attach cache freezes the first fill's byte count
-           per shm id and rejects any later request claiming more, so a
-           per-kernel size (12B vec_add -> 24B rope_neox -> ...) would fail
-           every launch after a smaller one. w stays the dword count: the
-           daemon's uniform geometry gate checks w == num_uniforms. */
-        req.unif = g2d_canvas(vc->uniform_shm, V3D_UNIFORM_BYTES,
-                              rec->uniform_dwords, 1);
-        req.unif.phy = vc->uniform_phy;
+           the geometry gate checks size >= num_uniforms*4 and
+           w == num_uniforms, and a constant capacity keeps one canvas
+           shape for every kernel.  dma canvases are mapped per dispatch
+           (never attach-cached), so there is no frozen first-fill size. */
+        req.unif = g2d_canvas_dma((ewokos_addr_t)(uintptr_t)unif_canvas,
+                                  V3D_UNIFORM_BYTES, rec->uniform_dwords, 1);
     }
     /* synchronous dispatch: this machine's bsp_cl has no deferred submit,
        so the daemon's cl_defer/cl_batch services would decline (-2) */
+    /* From here on the device may still be working through this launch's
+       trailing requests, so a later release has to ask for the drain. */
+    vc->launched = 1;
     int rc = g2d_cl_dispatch(&req);
     if (rc != G2D_OK) {
         slog("kuda: launch %s rc=%d groups=%u,%u,%u local=%u args=%u uniforms=%u shared=%u\n",
