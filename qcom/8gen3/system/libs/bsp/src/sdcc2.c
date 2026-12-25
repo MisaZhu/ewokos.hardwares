@@ -1822,34 +1822,79 @@ int32_t sdcc2_read_blocks(int32_t sector, void* buf, uint32_t count) {
 
 int32_t sdcc2_write_blocks(int32_t sector, const void* buf, uint32_t count) {
     const uint8_t* in = (const uint8_t*)buf;
+    uint32_t block;
+    uint32_t remaining;
+    static uint32_t _write_log;
 
     if (sector < 0 || buf == NULL || count == 0 || !_physical_sd_ready)
         return -1;
     if ((uint64_t)(uint32_t)sector + count > _physical_sd_sectors)
         return -1;
+#if SDCC2_USE_ADMA
+    (void)sdcc2_adma_setup();
+#endif
+    if (_write_log < 12U) {
+        printf("sdwrite: sec=%d cnt=%u adma=%u\n", sector,
+                (unsigned)count, (unsigned)_adma_ok);
+        _write_log++;
+    }
 
-    /* CMD25 remains unreliable on this SDCC2 controller: the data interrupt
-     * can stay asserted after the first block.  Use the well-tested CMD24
-     * path for each sector; SDMA moves the single 512-byte block. */
+    /* CMD25 PIO remains unreliable on this SDCC2 controller (the data
+     * interrupt can stay asserted after the first block), but ADMA2 CMD25
+     * moves a whole chunk in one transfer.  Mirror the read path: bulk
+     * ADMA2 with cooldown-probe recovery, single-block CMD24 PIO as the
+     * fallback so a DMA failure degrades speed, never correctness. */
 #if SDCC2_USE_SDMA
     (void)sdcc2_dma_setup();
 #endif
-    for (uint32_t i = 0; i < count; i++) {
-        uint32_t addr = sdcc2_sector_address((uint32_t)sector + i);
+    block = (uint32_t)sector;
+    remaining = count;
+    while (remaining != 0) {
+        uint32_t limit = 1U;
+        uint32_t chunk;
         int32_t done = 0;
+        int32_t try_adma = 0;
 
+#if SDCC2_USE_ADMA
+        try_adma = _adma_ok;
+        if (!try_adma && _adma_data_pa != 0 &&
+                kernel_tic_ms(0) - _adma_fail_ms >= SDCC2_ADMA_RETRY_MS)
+            try_adma = 1;   /* cooldown elapsed: probe ADMA again */
+        if (try_adma)
+            limit = SDCC2_ADMA_BLOCKS;
+#endif
+        chunk = remaining > limit ? limit : remaining;
+        if (!_physical_sd_multi_ready)
+            chunk = 1U;
+#if SDCC2_USE_ADMA
+        if (try_adma && chunk > 0U) {
+            if (sdcc2_adma_xfer(1, sdcc2_sector_address(block),
+                        (uint8_t*)(uintptr_t)in, chunk) == 0) {
+                done = 1;
+                _adma_ok = 1;   /* recovered from a degraded stretch */
+            }
+            else {
+                _adma_ok = 0;
+                _adma_fail_ms = kernel_tic_ms(0);
+                chunk = 1U;
+            }
+        }
+#endif
 #if SDCC2_USE_SDMA
-        if (_dma_ok) {
-            if (sdcc2_dma_xfer(1, addr, (uint8_t*)(in + i * 512U),
-                        1U) == 0)
+        if (!done && _dma_ok) {
+            if (sdcc2_dma_xfer(1, sdcc2_sector_address(block),
+                        (uint8_t*)(uintptr_t)in, 1U) == 0)
                 done = 1;
             else
                 _dma_ok = 0;
         }
 #endif
-        if (!done && sdcc2_write_blocks_pio(addr,
-                    in + i * 512U, 1U, NULL) != 0)
+        if (!done && sdcc2_write_blocks_pio(sdcc2_sector_address(block),
+                    in, 1U, NULL) != 0)
             return -1;
+        block += chunk;
+        remaining -= chunk;
+        in += chunk * 512U;
     }
     return 0;
 }
