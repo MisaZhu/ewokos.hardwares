@@ -7,7 +7,9 @@
 #define V3D_KUDA_VERSION 1u
 #define V3D_KUDA_ARCH 71             /* VideoCore VII, V3D 7.1 (g2d_get_version) */
 #define V3D_KUDA_MAX_PARAMS 32u
-#define V3D_KUDA_MAX_SSBO 4u         /* V3D 7.1 CL: 4 SSBO binding points */
+#define V3D_KUDA_MAX_SSBO 8u         /* CL SSBO bases are uniforms; the shared
+                                      * mesa frontend caps compute at 8 and the
+                                      * g2d CL wire carries 16 args */
 #define V3D_KUDA_NAME_MAX 128u
 
 struct v3d_kuda_header {

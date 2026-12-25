@@ -2,6 +2,7 @@
 #include "v3d_kuda_image.h"
 #include <g2dclient/g2dclient.h>
 #include <ewoksys/klog.h>
+#include <ewoksys/dma.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -17,22 +18,21 @@ static int range_ok(size_t size, uint32_t off, uint32_t bytes)
 
 int v3d_upload_program(const void *data, uint32_t bytes)
 {
-    int shm_id = -1;
-    uint32_t *va = NULL;
-    ewokos_addr_t phy = 0;
-    int arc = g2d_shm_alloc_phy(bytes, &shm_id, &va, &phy);
-    if (arc != 0) {
-        slog("kuda-v3d: shm_alloc_phy %u bytes failed rc=%d\n", bytes, arc);
+    /* transient dma run: the daemon attaches the dma canvas, copies the
+       QPU into its own GPU dma inside bsp_cl_program and detaches before
+       answering, so the run can go back as soon as the verb returns */
+    ewokos_addr_t va = dma_alloc(bytes);
+    if (!va) {
+        slog("kuda-v3d: dma_alloc %u bytes failed\n", bytes);
         return -1;
     }
-    memcpy(va, data, bytes);
+    memcpy((void *)(uintptr_t)va, data, bytes);
     g2d_cl_program_req_t req;
-    req.blob = g2d_canvas(shm_id, bytes, bytes / 4u, 1);
-    req.blob.phy = phy;
+    req.blob = g2d_canvas_dma(va, bytes, bytes / 4u, 1);
     int handle = g2d_cl_program(&req);
     if (handle < 0)
         slog("kuda-v3d: cl_program %u bytes failed rc=%d\n", bytes, handle);
-    g2d_shm_free(va);
+    dma_free(va);
     return handle;
 }
 
