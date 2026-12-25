@@ -1,4 +1,4 @@
-DIRS = bt aplay
+DIRS = bt aplay reboot
 all: 
 	@for dir in $(DIRS); do \
 		$(MAKE) -C $$dir || exit 1; \

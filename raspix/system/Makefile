@@ -38,6 +38,7 @@ basic_sys: kernel_heads ewok_heads
 	mkdir -p $(TARGET_DIR)/drivers/$(HW)
 	$(MAKE) -C libs
 	$(MAKE) -C $(SYS_ROOT_DIR)/basic
+	$(MAKE) -C bin
 	$(MAKE) -C drivers basic
 	@mkdir -p ${TARGET_DIR}/etc
 	@cp -Rp etc/basic/. ${TARGET_DIR}/etc/
@@ -69,7 +70,7 @@ kclean:
 run: kernel
 	$(MAKE) -C $(HW_KERNEL_DIR) run
 
-CLEAN_DIRS = libs drivers $(SYS_ROOT_DIR)/xwin $(SYS_ROOT_DIR)/gui $(SYS_ROOT_DIR)/network $(SYS_ROOT_DIR)/basic
+CLEAN_DIRS = bin libs drivers $(SYS_ROOT_DIR)/xwin $(SYS_ROOT_DIR)/gui $(SYS_ROOT_DIR)/network $(SYS_ROOT_DIR)/basic
 clean:
 ifneq ($(CLEAN_PROJS_ONLY),)
 	@$(MAKE) projs_clean PROJ_CLEAN_DIRS="$(PROJ_GOALS)"

@@ -14,6 +14,8 @@
 @/bin/splash -m "start /dev/tty0" -p 10
 @/bin/ipcserv /drivers/raspix/uartd         /dev/tty0
 @/bin/ipcserv /drivers/raspix/cpud          /dev/cpu
+# Minimal power daemon: root-gated PM-watchdog shutdown/reboot on /dev/power0.
+@/bin/ipcserv /drivers/raspix/powerd        /dev/power0
 
 
 @/bin/splash -m "run sessiond" -p 12
