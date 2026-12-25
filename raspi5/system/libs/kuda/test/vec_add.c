@@ -593,6 +593,123 @@ static int run_q6k_roww(CUmodule mod)
 	return 0;
 }
 
+/* Q5_K row dequant (gemma4 PLE): 176-byte super-blocks, one thread per
+ * block.  The engine launches nb*64 threads in blocks of 64 (64x the block
+ * count; the guard b >= nb drops the surplus), so mirror that exact shape
+ * to exercise the v3d grid collapse.  d/dmin cycle exact half values. */
+static int run_q5k_row(CUmodule mod)
+{
+	static const int cases[][3] = { { 5, 2048, 3 }, { 3, 256, 2 }, { 4, 4096, 0 }, { 2, 2048, 1 } };
+	static const uint16_t halves[] = { 0x3c00, 0x3800, 0x4000, 0x3400, 0x2e66 };
+	static const float scales[] = { 1.0f, 0.5f, 2.0f, 0.25f, 0.099975586f };
+	CUfunction fn;
+	CHECK(kuModuleGetFunction(&fn, mod, "q5k_row"));
+	for (unsigned c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
+		int n = cases[c][0], k = cases[c][1], tok = cases[c][2], nb = k / 256;
+		size_t wn = (size_t)n * nb * 176;
+		uint8_t *w = malloc(wn);
+		float *out = malloc((size_t)(k + 1) * sizeof(*out));
+		if (!w || !out)
+			return 1;
+		for (size_t i = 0; i < wn; i++)
+			w[i] = (uint8_t)(i * 37u + 11u + (i >> 8) * 5u);
+		for (size_t i = 0, blk = 0; i < wn; i += 176, blk++) {
+			w[i] = (uint8_t)halves[blk % 5];
+			w[i + 1] = (uint8_t)(halves[blk % 5] >> 8);
+			w[i + 2] = (uint8_t)halves[(blk + 2) % 5];
+			w[i + 3] = (uint8_t)(halves[(blk + 2) % 5] >> 8);
+		}
+		CUdeviceptr dw, dy;
+		CHECK(kuMemAlloc(&dw, (wn + 3) & ~3u));
+		CHECK(kuMemAlloc(&dy, (size_t)(k + 1) * sizeof(float)));
+		CHECK(kuMemcpyHtoD(dw, w, wn));
+		CHECK(kuMemsetD32(dy, 0x7fc00123u, (size_t)k + 1));
+		int row = tok;
+		void *args[] = { &dw, &dy, &row, &k };
+		/* engine shape: launch1d(f_q5k_row, (K/256)*64, 64); the kernel
+		 * scales row by nb internally, so row == token index */
+		CHECK(kuLaunchKernel(fn, nb, 1, 1, 64, 1, 1, 0, NULL, args, NULL));
+		CHECK(kuCtxSynchronize());
+		CHECK(kuMemcpyDtoH(out, dy, (size_t)(k + 1) * sizeof(float)));
+		uint32_t guard;
+		memcpy(&guard, &out[k], 4);
+		if (guard != 0x7fc00123u) {
+			klog("q5k_row K=%d: wrote past the row\n", k);
+			return 1;
+		}
+		for (int b = 0; b < nb; b++) {
+			size_t bi = (size_t)tok * nb + b;
+			const uint8_t *blk = w + bi * 176;
+			const uint8_t *sc = blk + 4;
+			const uint8_t *qh = blk + 16;
+			const uint8_t *ql = blk + 48;
+			float d = scales[bi % 5], dmin = scales[(bi + 2) % 5];
+			for (int j = 0; j < 8; j++) {
+				int s, m;
+				if (j < 4) {
+					s = sc[j] & 63;
+					m = sc[4 + j] & 63;
+				} else {
+					s = (sc[4 + j] & 15) | ((sc[j - 4] >> 6) << 4);
+					m = (sc[4 + j] >> 4) | ((sc[j] >> 6) << 4);
+				}
+				for (int l = 0; l < 32; l++) {
+					uint8_t byte = ql[(j / 2) * 32 + l];
+					int v = (j & 1) ? (byte >> 4) : (byte & 0xF);
+					v |= ((qh[l] >> j) & 1) << 4;
+					float ref = d * (float)s * (float)v - dmin * (float)m;
+					float got = out[b * 256 + j * 32 + l];
+					if (!(fabsf(got - ref) <= 1e-5f * (1.0f + fabsf(ref)))) {
+						klog("q5k_row mismatch K=%d tok=%d i=%d: got=%f expected=%f\n",
+						     k, tok, b * 256 + j * 32 + l, got, ref);
+						return 1;
+					}
+				}
+			}
+		}
+		kuMemFree(dw);
+		kuMemFree(dy);
+		free(w); free(out);
+		klog("q5k_row K=%d tok=%d: OK\n", k, tok);
+	}
+	return 0;
+}
+
+static int run_scale_f32(CUmodule mod)
+{
+	CUfunction fn;
+	if (!optional_fn(mod, "scale_f32", &fn))
+		return 0;
+	const int n = 1027, guard = 8;
+	size_t bytes = (size_t)(n + guard) * sizeof(float);
+	CUdeviceptr dx, ds;
+	CHECK(kuMemAlloc(&dx, bytes));
+	CHECK(kuMemAlloc(&ds, sizeof(float)));
+	float *x = malloc(bytes), *out = malloc(bytes);
+	if (!x || !out)
+		return 1;
+	for (int i = 0; i < n + guard; i++)
+		x[i] = (float)(i % 251 - 125) * 0.05f;
+	float s = -0.375f;
+	CHECK(kuMemcpyHtoD(dx, x, bytes));
+	CHECK(kuMemcpyHtoD(ds, &s, sizeof(float)));
+	void *args[] = { &dx, &ds, (void *)&n };
+	CHECK(kuLaunchKernel(fn, (n + 127) / 128, 1, 1, 128, 1, 1, 0, NULL, args, NULL));
+	CHECK(kuCtxSynchronize());
+	CHECK(kuMemcpyDtoH(out, dx, bytes));
+	for (int i = 0; i < n + guard; i++) {
+		float ref = i < n ? x[i] * s : x[i];
+		if (out[i] != ref) {
+			klog("scale_f32 mismatch[%d]: got=%f expected=%f\n", i, out[i], ref);
+			return 1;
+		}
+	}
+	klog("scale_f32 n=%d: OK\n", n);
+	kuMemFree(dx); kuMemFree(ds);
+	free(x); free(out);
+	return 0;
+}
+
 static int run_silu_mul(CUmodule mod)
 {
 	CUfunction fn;
@@ -1108,6 +1225,7 @@ int main(int argc, char **argv)
 	    run_eltwise_chain(mod) || run_rope(mod) || run_gelu(mod) ||
 	    run_q4k_gemv(mod) || run_q6k_gemv(mod) || run_q6k_row(mod) ||
 	    run_q6k_roww(mod) || run_q6k_gemvw(mod) ||
+	    run_q5k_row(mod) || run_scale_f32(mod) ||
 	    run_q8_0(mod) || run_q4_0(mod) ||
 	    run_silu_mul(mod) ||
 	    run_rope_qk(mod, 0, 1) || run_rope_qk(mod, 0, 0) ||
