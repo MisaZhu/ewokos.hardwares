@@ -5,7 +5,6 @@
 *.bin
 *.EFI
 *.fd
-*.inc
 build*/
 boot/uefi/OVMF.fd
 *.iso

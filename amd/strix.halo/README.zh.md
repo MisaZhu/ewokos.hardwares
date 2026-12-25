@@ -126,8 +126,10 @@ native `llm`/kudacc 路径独占打开 GPU。对于带 GUI 板卡上的框架栈
 （`make KUDA_BACKEND=backend_g2d`，`src/backend_g2d.c`）：KUDA 经
 `G2D_DEV_CNTL_CL_DISPATCH_KARG` verb 搭乘守护进程的 CL 通道，而不重新
 初始化硬件，计算与渲染共享 g2dd 自启动持有的 MES 队列。`kuMemAlloc`
-返回客户端 shm VA；后端在派发前把它们转换成物理池地址（daemon 把物理
-基址映射进 GART）。fence 等待停靠在定时器上，空闲 daemon 约 0% CPU。
+返回内核 sys_dma 池的客户端 VA（`dma_alloc`：从通用 RAM 按
+kernel.conf `contig_phy_range` 范围取物理连续 NOCACHE 段，不受 1GB shm
+窗口限制——大模型的设备内存随板载 RAM 扩展）；后端在派发前把它们转换成
+物理地址（daemon 把物理基址映射进 GART）。fence 等待停靠在定时器上，空闲 daemon 约 0% CPU。
 MES 每次启动只接受一次队列建立——更换 g2dd 二进制必须 reboot，不能
 热重启。
 

@@ -134,8 +134,11 @@ builds a **g2dd-transport backend** (`make KUDA_BACKEND=backend_g2d`,
 `src/backend_g2d.c`): KUDA rides the daemon's CL channel via the
 `G2D_DEV_CNTL_CL_DISPATCH_KARG` verb instead of re-initializing the
 hardware, so compute and rendering share the MES queue g2dd owns from
-boot. `kuMemAlloc` returns client shm VAs; the backend translates them
-to physical pool addresses before dispatch (the daemon maps physical
+boot. `kuMemAlloc` returns client VAs into the kernel's sys_dma pool
+(`dma_alloc`: physically contiguous NOCACHE runs from general RAM within
+kernel.conf `contig_phy_range`, not the 1GB shm window — so device memory
+scales with board RAM for large models); the backend translates them
+to physical addresses before dispatch (the daemon maps physical
 bases into the GART). Fence waits park on the timer, so an idle daemon
 costs ~0% CPU. MES accepts one queue setup per boot — swapping the g2dd
 binary requires a reboot, not a hot restart.

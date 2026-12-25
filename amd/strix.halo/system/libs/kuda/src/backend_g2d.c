@@ -17,15 +17,21 @@
  *
  * Dispatches run to completion inside the daemon (bsp_cl_dispatch_karg
  * waits for the launch to retire), so sync points have nothing to drain
- * and there is no client-side pending queue.  Device allocations are
- * physically contiguous NOCACHE shm pools (g2d_shm_alloc_phy); CPU
- * memcpy needs no cache maintenance on them.
+ * and there is no client-side pending queue.  Device allocations come
+ * from the kernel's dedicated sys_dma pool (dma_alloc): physically
+ * contiguous NOCACHE runs drawn from general RAM within the board's
+ * contig_phy_range span, mapped in the high DMA window.  Unlike shm
+ * this is not bounded by the 1GB SHM_MAX_SIZE window, and dma_free
+ * returns the pages, so sustained serving does not leak.  CPU memcpy
+ * needs no cache maintenance on the NOCACHE mapping.
  */
 #include "internal.h"
 #include <kuda_sim.h>
 #include "gfx1151_kuda_image.h"
 #include <g2dclient/g2dclient.h>
 #include <ewoksys/klog.h>
+#include <ewoksys/dma.h>
+#include <ewoksys/sys.h>
 #include <sys/shm.h>
 #include <unistd.h>
 #include <stdlib.h>
@@ -33,10 +39,18 @@
 #include <string.h>
 #include <time.h>
 
-#define GFX_TOTAL_MEM ((uint64_t)3 << 30)
+/* Device memory is the kernel's sys_dma pool, whose span is set by
+   kernel.conf contig_phy_range (8G on the reference board, raisable to
+   the board's RAM for much larger models).  Query it at runtime instead
+   of hardcoding: dma_alloc enforces the real ceiling per allocation. */
+#define GFX_TOTAL_MEM_FALLBACK ((uint64_t)8 << 30)
 #define GFX_MAX_KARG  512u
 #define GFX_POOL_BYTES (32u * 1024u * 1024u)
 #define GFX_ALLOC_ALIGN 256u
+/* Allocations at or above this size get their own dma run (weights, KV
+   pools, rope tables); smaller transient activations share dma-backed
+   bump pools so per-op kernel page-attr walks stay off the hot path. */
+#define GFX_DIRECT_BYTES (1u * 1024u * 1024u)
 
 /* gfx1151 compute trailer bsp_cl_program expects after the code words
    (mirrors gfx1151_blob_trailer_t in the machine's bsp_cl.c). */
@@ -62,15 +76,16 @@ typedef struct __attribute__((packed)) {
 
 struct gfx_pool {
     struct gfx_pool *next;
-    int shm_id;
     void *va;
     uint64_t phy;
     size_t size;
     size_t used;
+    size_t live;
 };
 
 struct gfx_alloc {
     struct gfx_alloc *next;
+    /* NULL = standalone dma run; otherwise a slice of a bump pool */
     struct gfx_pool *pool;
     void *va;
     uint64_t phy;
@@ -204,16 +219,32 @@ CUresult kuda_sim_module_load_image(CUmodule mod, const void *image, size_t size
     return KUDA_ERROR_NOT_SUPPORTED;
 }
 
+/* Live sys_dma span: scales with kernel.conf contig_phy_range, so a
+   board configured for a hundreds-of-GB model reports that capacity. */
+static uint64_t gfx_total_mem(void)
+{
+    static uint64_t total = 0;
+    if (total == 0) {
+        sys_info_t info;
+        if (sys_get_sys_info(&info) == 0 && info.sys_dma.size != 0)
+            total = (uint64_t)info.sys_dma.size;
+        else
+            total = GFX_TOTAL_MEM_FALLBACK;
+    }
+    return total;
+}
+
 static CUresult gfx_device_total_mem(CUdevice dev, size_t *bytes)
 {
     (void)dev;
-    *bytes = (size_t)GFX_TOTAL_MEM;
+    *bytes = (size_t)gfx_total_mem();
     return KUDA_SUCCESS;
 }
 
 static size_t total_mem_avail(struct gfx_ctx *gc)
 {
-    return (size_t)GFX_TOTAL_MEM > gc->used ? (size_t)GFX_TOTAL_MEM - gc->used : 0;
+    uint64_t total = gfx_total_mem();
+    return total > gc->used ? (size_t)(total - gc->used) : 0;
 }
 
 static CUresult gfx_ctx_create(CUcontext ctx)
@@ -227,11 +258,8 @@ static CUresult gfx_ctx_create(CUcontext ctx)
 
 static void pool_free(struct gfx_pool *p)
 {
-    if (p->va) {
-        shmdt(p->va);
-        if (p->shm_id > 0)
-            shmctl(p->shm_id, IPC_RMID, NULL);
-    }
+    if (p->va)
+        dma_free((ewokos_addr_t)(uintptr_t)p->va);
     free(p);
 }
 
@@ -242,6 +270,8 @@ static CUresult gfx_ctx_destroy(CUcontext ctx)
         while (gc->allocs) {
             struct gfx_alloc *a = gc->allocs;
             gc->allocs = a->next;
+            if (!a->pool)
+                dma_free((ewokos_addr_t)(uintptr_t)a->va);
             free(a);
         }
         while (gc->pools) {
@@ -451,33 +481,48 @@ static CUresult gfx_mem_alloc(CUcontext ctx, CUdeviceptr *dptr, size_t bytes)
     struct gfx_alloc *a = (struct gfx_alloc *)calloc(1, sizeof(*a));
     if (!a)
         return KUDA_ERROR_OUT_OF_MEMORY;
-    struct gfx_pool *p = gc->pools;
-    while (p && p->size - p->used < aligned)
-        p = p->next;
-    if (!p) {
-        size_t psize = aligned > GFX_POOL_BYTES ? aligned : GFX_POOL_BYTES;
-        p = (struct gfx_pool *)calloc(1, sizeof(*p));
-        if (!p) { free(a); return KUDA_ERROR_OUT_OF_MEMORY; }
-        uint32_t *va = NULL;
-        ewokos_addr_t phy = 0;
-        if (g2d_shm_alloc_phy((uint32_t)psize, &p->shm_id, &va, &phy) != 0) {
-            slog("kuda: gfx1151-g2d pool alloc failed bytes=%zu used=%zu\n",
-                 psize, gc->used);
-            free(p); free(a);
+    if (aligned >= GFX_DIRECT_BYTES) {
+        /* Large, long-lived buffer (weights / KV / rope): its own dma
+           run so freeing it returns the pages immediately. */
+        ewokos_addr_t va = dma_alloc((uint32_t)aligned);
+        if (!va) {
+            slog("kuda: gfx1151-g2d dma alloc failed bytes=%zu used=%zu\n",
+                 aligned, gc->used);
+            free(a);
             return KUDA_ERROR_OUT_OF_MEMORY;
         }
-        p->va = va;
-        p->phy = (uint64_t)phy;
-        p->size = psize;
-        p->used = 0;
-        p->next = gc->pools;
-        gc->pools = p;
+        a->pool = NULL;
+        a->va = (void *)(uintptr_t)va;
+        a->phy = (uint64_t)dma_phy_addr(va);
+    } else {
+        struct gfx_pool *p = gc->pools;
+        while (p && p->size - p->used < aligned)
+            p = p->next;
+        if (!p) {
+            p = (struct gfx_pool *)calloc(1, sizeof(*p));
+            if (!p) { free(a); return KUDA_ERROR_OUT_OF_MEMORY; }
+            ewokos_addr_t va = dma_alloc(GFX_POOL_BYTES);
+            if (!va) {
+                slog("kuda: gfx1151-g2d pool alloc failed bytes=%u used=%zu\n",
+                     GFX_POOL_BYTES, gc->used);
+                free(p); free(a);
+                return KUDA_ERROR_OUT_OF_MEMORY;
+            }
+            p->va = (void *)(uintptr_t)va;
+            p->phy = (uint64_t)dma_phy_addr(va);
+            p->size = GFX_POOL_BYTES;
+            p->used = 0;
+            p->live = 0;
+            p->next = gc->pools;
+            gc->pools = p;
+        }
+        a->pool = p;
+        a->va = (void *)((uint8_t *)p->va + p->used);
+        a->phy = p->phy + p->used;
+        p->used += aligned;
+        p->live++;
     }
-    a->pool = p;
-    a->va = (void *)((uint8_t *)p->va + p->used);
-    a->phy = p->phy + p->used;
     a->size = asz;
-    p->used += aligned;
     a->next = gc->allocs;
     gc->allocs = a;
     gc->used += bytes;
@@ -500,20 +545,6 @@ static struct gfx_alloc *find_range(CUcontext ctx, CUdeviceptr ptr, size_t need,
     return NULL;
 }
 
-static struct gfx_pool *find_pool(CUcontext ctx, CUdeviceptr ptr,
-                                  size_t *offset)
-{
-    struct gfx_ctx *gc = (struct gfx_ctx *)ctx->be_priv;
-    for (struct gfx_pool *p = gc->pools; p; p = p->next) {
-        uintptr_t base = (uintptr_t)p->va;
-        if (ptr >= base && ptr - base < p->used) {
-            *offset = (size_t)(ptr - base);
-            return p;
-        }
-    }
-    return NULL;
-}
-
 static CUresult gfx_mem_free(CUcontext ctx, CUdeviceptr dptr)
 {
     struct gfx_ctx *gc = (struct gfx_ctx *)ctx->be_priv;
@@ -522,6 +553,24 @@ static CUresult gfx_mem_free(CUcontext ctx, CUdeviceptr dptr)
         if ((CUdeviceptr)(uintptr_t)a->va == dptr) {
             *pp = a->next;
             gc->used -= a->size;
+            if (!a->pool) {
+                dma_free((ewokos_addr_t)(uintptr_t)a->va);
+            } else {
+                struct gfx_pool *p = a->pool;
+                p->live--;
+                if (p->live == 0) {
+                    /* Last slice gone: give the whole pool back so the
+                       bump space does not accumulate across requests. */
+                    for (struct gfx_pool **qp = &gc->pools; *qp;
+                         qp = &(*qp)->next) {
+                        if (*qp == p) {
+                            *qp = p->next;
+                            break;
+                        }
+                    }
+                    pool_free(p);
+                }
+            }
             free(a);
             return KUDA_SUCCESS;
         }
@@ -532,7 +581,7 @@ static CUresult gfx_mem_free(CUcontext ctx, CUdeviceptr dptr)
 static CUresult gfx_mem_info(CUcontext ctx, size_t *free_bytes, size_t *total)
 {
     struct gfx_ctx *gc = (struct gfx_ctx *)ctx->be_priv;
-    *total = (size_t)GFX_TOTAL_MEM;
+    *total = (size_t)gfx_total_mem();
     *free_bytes = *total - gc->used;
     return KUDA_SUCCESS;
 }
@@ -544,10 +593,10 @@ static CUresult gfx_mem_dev_addr(CUcontext ctx, CUdeviceptr ptr, CUdeviceptr *ou
     if (!out)
         return KUDA_ERROR_INVALID_VALUE;
     size_t off = 0;
-    struct gfx_pool *pl = find_pool(ctx, ptr, &off);
-    if (!pl)
+    struct gfx_alloc *a = find_range(ctx, ptr, 0, &off);
+    if (!a)
         return KUDA_ERROR_INVALID_VALUE;
-    *out = (CUdeviceptr)(pl->phy + (uint64_t)off);
+    *out = (CUdeviceptr)(a->phy + (uint64_t)off);
     return KUDA_SUCCESS;
 }
 
@@ -707,9 +756,11 @@ static CUresult gfx_launch(CUcontext ctx, CUfunction f, const struct kuda_launch
     }
     /* Torch fills pointer params with the kuMemAlloc dptr, which this
        backend hands out as the client VA.  The daemon maps PHYSICAL bases,
-       so translate VA -> pool physical here before sending; the daemon
-       then patches the slot with the GPU GVA.  Map span = the rest of the
-       owning pool (the kernel only touches its own allocation inside it). */
+       so translate VA -> physical here before sending; the daemon then
+       patches the slot with the GPU GVA.  Map span = the rest of the
+       owning dma run (pool remainder for pooled slices, allocation
+       remainder for standalone runs; dma runs are page-rounded so the
+       kernel's own allocation always fits). */
     for (uint16_t i = 0; i < rec->nparams; i++) {
         const struct gfx1151_kuda_param *prm = &rec->params[i];
         if (prm->kind != GFX1151_PARAM_POINTER)
@@ -723,16 +774,19 @@ static CUresult gfx_launch(CUcontext ctx, CUfunction f, const struct kuda_launch
         if (req.num_ptrs >= G2D_CL_KARG_MAX_PTRS)
             return KUDA_ERROR_LAUNCH_OUT_OF_RESOURCES;
         size_t off = 0;
-        struct gfx_pool *pl = find_pool(ctx, ptr, &off);
-        if (!pl) {
+        struct gfx_alloc *a = find_range(ctx, ptr, 0, &off);
+        if (!a) {
             slog("kuda: gfx1151-g2d launch %s arg %u bad ptr %llx\n", rec->name,
                  i, (unsigned long long)ptr);
             return KUDA_ERROR_LAUNCH_OUT_OF_RESOURCES;
         }
-        uint64_t phy = pl->phy + (uint64_t)off;
+        uint64_t phy = a->phy + (uint64_t)off;
+        size_t span = a->size - off;
+        if (a->pool)
+            span = a->pool->size - (size_t)(ptr - (uintptr_t)a->pool->va);
         memcpy(karg + prm->offset, &phy, 8);
         req.ptrs[req.num_ptrs].offset = prm->offset;
-        req.ptrs[req.num_ptrs].size = (uint32_t)(pl->size - off);
+        req.ptrs[req.num_ptrs].size = (uint32_t)span;
         req.num_ptrs++;
     }
 
