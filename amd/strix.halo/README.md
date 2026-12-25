@@ -37,7 +37,8 @@ kernel/               EwokOS kernel
 system/               Board userspace and drivers
   libs/bsp/           Board BSP: PCIe, NVMe/AHCI, xHCI, NICs, Wi-Fi/BT,
                       DCN display, gfx1151 compute/G2D/G3D, NPU, audio
-  libs/kuda/          KUDA BSP backend for gfx1151 and op-image build entry
+  libs/kuda/          KUDA BSP backends for gfx1151 (exclusive + g2dd
+                      transport) and op-image build entry
   libs/gfx1151compiler/ Precompiled gfx1151 backend for portablegl
   drivers/            Board daemons and diagnostics (display, net, nvme, wlan,
                       bt, gpuinfo, tempinfo, etc.)
@@ -124,6 +125,24 @@ make -C hardwares/amd/strix.halo/system/libs/kuda image \
 The image should be byte-for-byte identical to
 `projects/kuda/cubin/ops.gfx1151`; on a mismatch, first check the compile
 switches of `ops_all.cu` (`KUDACC_AMDGPU`) and the kudacc version.
+
+### KUDA compute with the GUI live (g2dd transport)
+
+The native `llm`/kudacc path opens the GPU exclusively. For framework
+stacks (PyTorch/vLLM/SGLang) on a GUI-enabled board, `libs/kuda` also
+builds a **g2dd-transport backend** (`make KUDA_BACKEND=backend_g2d`,
+`src/backend_g2d.c`): KUDA rides the daemon's CL channel via the
+`G2D_DEV_CNTL_CL_DISPATCH_KARG` verb instead of re-initializing the
+hardware, so compute and rendering share the MES queue g2dd owns from
+boot. `kuMemAlloc` returns client shm VAs; the backend translates them
+to physical pool addresses before dispatch (the daemon maps physical
+bases into the GART). Fence waits park on the timer, so an idle daemon
+costs ~0% CPU. MES accepts one queue setup per boot — swapping the g2dd
+binary requires a reboot, not a hot restart.
+
+Verified on the board with the GUI live: torch matmul exact
+(ones(256)² = 256), and the SGLang subset's 39-case suite passes in
+0.94 s on the real GPU while g2dd idles at 0% CPU.
 
 ## Deployment and boot
 

@@ -36,7 +36,8 @@ kernel/               EwokOS 内核
 system/               板级用户态与驱动
   libs/bsp/           板级 BSP：PCIe、NVMe/AHCI、xHCI、网卡、Wi-Fi/BT、
                       DCN 显示、gfx1151 compute/G2D/G3D、NPU、音频
-  libs/kuda/          gfx1151 的 KUDA BSP 后端与算子镜像构建入口
+  libs/kuda/          gfx1151 的 KUDA BSP 后端（独占 + g2dd 通道）
+                      与算子镜像构建入口
   libs/gfx1151compiler/ portablegl 的 gfx1151 预编译后端
   drivers/            板级守护进程与诊断工具（display、net、nvme、wlan、
                       bt、gpuinfo、tempinfo 等）
@@ -117,6 +118,21 @@ make -C hardwares/amd/strix.halo/system/libs/kuda image \
 
 镜像与 `projects/kuda/cubin/ops.gfx1151` 应逐字节一致；不一致时先核对
 `ops_all.cu` 的编译开关（`KUDACC_AMDGPU`）和 kudacc 版本。
+
+### GUI 存活时的 KUDA 计算（g2dd 通道）
+
+native `llm`/kudacc 路径独占打开 GPU。对于带 GUI 板卡上的框架栈
+（PyTorch/vLLM/SGLang），`libs/kuda` 还可构建 **g2dd 通道后端**
+（`make KUDA_BACKEND=backend_g2d`，`src/backend_g2d.c`）：KUDA 经
+`G2D_DEV_CNTL_CL_DISPATCH_KARG` verb 搭乘守护进程的 CL 通道，而不重新
+初始化硬件，计算与渲染共享 g2dd 自启动持有的 MES 队列。`kuMemAlloc`
+返回客户端 shm VA；后端在派发前把它们转换成物理池地址（daemon 把物理
+基址映射进 GART）。fence 等待停靠在定时器上，空闲 daemon 约 0% CPU。
+MES 每次启动只接受一次队列建立——更换 g2dd 二进制必须 reboot，不能
+热重启。
+
+上板验证（GUI 存活）：torch matmul 精确（ones(256)² = 256），SGLang
+子集 39 用例套件在真实 GPU 上 0.94s 通过，期间 g2dd 空闲 0% CPU。
 
 ## 部署与启动
 

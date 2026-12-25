@@ -208,3 +208,70 @@ int32_t bsp_cl_program_free(int32_t handle) {
 	pthread_mutex_unlock(&_cl_lock);
 	return 0;
 }
+
+/* KUDA raw-kernarg dispatch (G2D_DEV_CNTL_CL_DISPATCH_KARG).  g2dd wires
+   this as a weak extern, so the canonical bsp_cl.h stays byte-identical
+   across machines: only this back end defines it.  Unlike bsp_cl_dispatch
+   (mesa pgl_karg ABI), the caller's native 512-byte kernarg block is used
+   verbatim; ptr_offsets/ptr_sizes name the 8-byte pointer slots holding
+   physical bases, which are mapped into the GPU GART, patched in place,
+   and unmapped after the launch retires.  local_size is per-dispatch (the
+   CUDA block shape varies per launch); the program's uploaded local shape
+   is only a default for bsp_cl_dispatch. */
+int32_t bsp_cl_dispatch_karg(int32_t handle, const uint8_t* karg,
+		uint32_t karg_bytes, const uint32_t* ptr_offsets,
+		const uint32_t* ptr_sizes, uint32_t num_ptrs,
+		const uint32_t* wg_count, const uint32_t* local_size) {
+	if(handle < 0 || handle >= BSP_CL_MAX_PROGS || karg == NULL ||
+			karg_bytes == 0 || karg_bytes > GFX1151_KARG_BYTES ||
+			num_ptrs > BSP_CL_MAX_ARGS || wg_count == NULL ||
+			local_size == NULL)
+		return G2D_ERR_NOT_SUPPORTED;
+	if(wg_count[0] == 0 || wg_count[1] == 0 || wg_count[2] == 0)
+		return G2D_ERR_FAILED;
+	uint32_t lx = local_size[0] ? local_size[0] : 1u;
+	uint32_t ly = local_size[1] ? local_size[1] : 1u;
+	uint32_t lz = local_size[2] ? local_size[2] : 1u;
+	if(lx * ly * lz > 1024u)
+		return G2D_ERR_NOT_SUPPORTED;
+	pthread_mutex_lock(&_cl_lock);
+	cl_prog_t* p = &_progs[handle];
+	if(!p->used || p->code == NULL || p->words == 0) {
+		pthread_mutex_unlock(&_cl_lock);
+		return G2D_ERR_NOT_SUPPORTED;
+	}
+	uint8_t K[GFX1151_KARG_BYTES];
+	memset(K, 0, sizeof(K));
+	memcpy(K, karg, karg_bytes);
+	uint64_t gva[BSP_CL_MAX_ARGS];
+	memset(gva, 0, sizeof(gva));
+	for(uint32_t i = 0; i < num_ptrs; i++) {
+		uint32_t off = ptr_offsets[i];
+		uint32_t sz = ptr_sizes[i];
+		if((uint32_t)off + 8u > karg_bytes || sz == 0)
+			continue;
+		uint64_t phy = 0;
+		memcpy(&phy, K + off, 8);
+		if(phy == 0)
+			continue;
+		gva[i] = bsp_amdgpu_gpu_map_phys(phy, sz);
+		if(gva[i] == 0) {
+			for(uint32_t j = 0; j < i; j++)
+				if(gva[j]) bsp_amdgpu_gpu_unmap_phys(gva[j]);
+			pthread_mutex_unlock(&_cl_lock);
+			return G2D_ERR_FAILED;
+		}
+		memcpy(K + off, &gva[i], 8);
+	}
+	int32_t rc = bsp_amdgpu_gpu_launch_lsize(p->code, p->words,
+			p->rsrc[0], p->rsrc[1], p->rsrc[2],
+			lx, ly, lz,
+			wg_count[0], wg_count[1], wg_count[2],
+			K, karg_bytes);
+	for(uint32_t i = 0; i < num_ptrs; i++)
+		if(gva[i]) bsp_amdgpu_gpu_unmap_phys(gva[i]);
+	pthread_mutex_unlock(&_cl_lock);
+	if(rc == 0) return G2D_OK;
+	if(rc == -3) return G2D_ERR_TIMEOUT;
+	return G2D_ERR_FAILED;
+}
