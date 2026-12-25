@@ -107,3 +107,12 @@ int32_t bsp_cl_program_free(int32_t handle)
 {
     return vc_cl_program_free(handle);
 }
+
+/* Drain before a caller releases GPU-visible memory (see bsp_cl.h).  NOT
+ * cl_ensure()-gated: the drain is owed by the whole V3D block, not by the
+ * compute front end, and vc_cl_finish answers UNSUPPORTED (nothing to drain)
+ * when the block itself never came up. */
+int32_t bsp_cl_finish(void)
+{
+    return cl_rc(vc_cl_finish());
+}

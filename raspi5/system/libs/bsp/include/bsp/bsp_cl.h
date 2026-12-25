@@ -78,4 +78,15 @@ int32_t bsp_cl_dispatch(int32_t handle, const bsp_cl_dispatch_t* d);
    without a compute back end. */
 int32_t bsp_cl_program_free(int32_t handle);
 
+/* Drain the device before the caller releases memory the GPU can reach: wait
+   for in-flight work, write back and drop every cached line, and consume any
+   trailing request that already landed.  Returns G2D_OK when the block is
+   quiet (safe to release), G2D_ERR_FAILED when it did not go quiet inside the
+   wait budget (the caller must NOT release the memory then - keep it
+   allocated), or G2D_ERR_NOT_SUPPORTED when the V3D block never came up
+   (nothing was ever submitted, so there is nothing to drain).  g2dd wires this
+   through CL_FINISH; machines without a compute back end leave it undefined
+   and keep the historical no-op. */
+int32_t bsp_cl_finish(void);
+
 #endif

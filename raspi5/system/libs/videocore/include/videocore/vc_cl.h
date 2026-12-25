@@ -108,4 +108,17 @@ int vc_cl_dispatch(int32_t handle,
  * free handle or when the compute path never came up. */
 int vc_cl_program_free(int32_t handle);
 
+/* Drain the device: wait for any in-flight work, write back and drop every
+ * cached line, and consume any trailing request that already landed.  The V3D
+ * page table keeps a valid WRITABLE alias for every GPU-visible page and the
+ * L2T can still hold dirty lines for a run whose pages the caller is about to
+ * hand back to the allocator, so a caller releasing such memory MUST ask for
+ * this first - a store through a valid PTE raises no MMU fault, so nothing is
+ * logged and the damage only surfaces later as a fault on the new owner's
+ * data.  Returns VC_CL_DONE when the block is quiet, VC_CL_FAILED when it did
+ * not go quiet inside the wait budget (do NOT release the memory then), or
+ * VC_CL_UNSUPPORTED when the V3D block never came up (nothing was ever
+ * submitted, so there is nothing to drain). */
+int vc_cl_finish(void);
+
 #endif /* VIDEOCORE_VC_CL_H */

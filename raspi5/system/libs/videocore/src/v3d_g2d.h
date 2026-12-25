@@ -350,6 +350,21 @@ void v3d_g2d_l2_invalidate_all(void);        /* pre-submit stale-line drop */
  * the L2T.  Takes the dispatch lock; a no-op before init or on an empty span. */
 void v3d_g2d_invalidate_span(uint32_t iova, uint32_t bytes);
 
+/* Drain the device before a GPU-visible run goes back to the CPU page
+ * allocator (dma_free / shm release).  The V3D page table keeps a valid
+ * WRITABLE PTE for every page of the sys_dma and allocable-RAM windows - it
+ * is built once in g2d_mmu_enable() and never revoked on dma_free or
+ * page_move - and the L2T can still hold dirty lines for a run whose pages
+ * are about to be reused, so a device store that lands after the release
+ * corrupts whatever owns the page now.  A store through a VALID PTE raises
+ * no MMU fault, so nothing is logged and the damage only surfaces later as a
+ * fault on the new owner's data.  Returns 0 when no dispatch is in flight,
+ * every cached line has been written back and dropped, and any trailing
+ * request that already landed has been consumed; -1 when the block did not
+ * go quiet inside the wait budget (the caller must NOT release the run
+ * then).  Takes the dispatch lock; a no-op failure before init. */
+int v3d_g2d_quiesce(void);
+
 /* Read-only V3D MMU fault probe for 3D bin/render timeout diagnostics.
  * Returns 1 when a fault bit is latched and fills the outputs with the MMU
  * control word, the violating IOVA, the faulting client id (CLE/PTB = the

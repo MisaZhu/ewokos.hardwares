@@ -1100,10 +1100,15 @@ static int g2d_csd_prepare_launch(const char *owner)
     return 0;
 }
 
-/* CFG4 becomes ~0 after every batch has been issued.  Together with an
- * empty/active-free queue and the current job's code/uniform identity this
- * proves that this dispatch retired even when neither its interrupt nor a
- * busy sample was observed (a short job can finish inside one wait slice). */
+/* CFG4 retirement test.  On-device capture (rev 10) showed a lost CSD_DONE
+ * irq leaving current4=0x0 with current5/6 matching the job, which suggests
+ * 0 (not the older-silicon ~0u underflow assumption) is the drained value.
+ * The 0u variant is REVERTED pending A/B: with it, q8_0_gemv N=130 (the
+ * first 2-workgroup + register-spill dispatch in kuda_vec_add) deterministically
+ * reads back zeros while the same test passes with ~0u, so the 0u accept is
+ * somehow completing dispatches that never ran.  The identity test is only
+ * sound while every launch carries a distinct CFG6: the kuda client rotates
+ * its uniform canvas per launch for exactly this reason. */
 static int g2d_csd_retired(const uint32_t cfg[8])
 {
     volatile uint32_t *core = v3d_core();
@@ -2196,4 +2201,96 @@ int v3d_g2d_run_csd(const v3d_g2d_csd_job_t *job, unsigned flags)
 out:
     g2d_run_unlock();
     return ret;
+}
+
+/* ---- device quiesce (see v3d_g2d.h) --------------------------------
+ *
+ * A caller that is about to hand a GPU-visible run back to the CPU page
+ * allocator MUST drain the device first.  The V3D page table keeps a valid
+ * WRITABLE PTE for every page of the sys_dma and allocable-RAM windows - it
+ * is built once in g2d_mmu_enable() and never revoked on dma_free or
+ * page_move - and the L2T can still hold dirty lines for a run whose pages
+ * are about to be reused.  A device store that lands after the release (an
+ * in-flight job, a late L2T writeback, or the rev-10 trailing request
+ * documented at g2d_mmu_check_fault) therefore writes into whatever owns
+ * the page now, and a store through a VALID PTE raises no MMU fault, so
+ * nothing is logged: the corruption only surfaces later as a fault on the
+ * new owner's data.
+ *
+ * This cannot contain a request the device has not issued yet; that needs
+ * the map itself to stop covering pages the allocator hands out.  What it
+ * guarantees is that when it returns 0 no dispatch is in flight, every
+ * cached line has been written back and dropped, and any trailing request
+ * that already landed has been consumed.
+ */
+int v3d_g2d_quiesce(void)
+{
+    volatile uint32_t *core = v3d_core();
+    volatile uint32_t *hub = v3d_hub();
+    int round;
+
+    if (!_ok)
+        return -1;
+
+    g2d_run_lock();
+    for (round = 0; round < 3; round++) {
+        uint64_t start = g2d_now_ns();
+        uint32_t ctl;
+
+        /* 1. nothing may still be in flight.  The busy mask covers
+         *    HAVE_QUEUED / HAVE_CURRENT / NUM_ACTIVE; an idle word on its
+         *    own is not proof of retirement (see g2d_csd_retired), so wait
+         *    with the poll path's budget instead of spinning forever on a
+         *    wedged block. */
+        while (core[CSD_STATUS / 4] & CSD_STATUS_BUSY_MASK) {
+            if (g2d_now_ns() - start >= CSD_IRQ_WAIT_LIMIT_NS)
+                break;
+            usleep(500);
+        }
+        if (core[CSD_STATUS / 4] & CSD_STATUS_BUSY_MASK) {
+            slog("g2d: quiesce: CSD still busy status=0x%x int=0x%x\r\n",
+                 (uint32_t)core[CSD_STATUS / 4],
+                 (uint32_t)core[INT_STS / 4]);
+            g2d_run_unlock();
+            return -1;
+        }
+
+        /* 2. write back and drop EVERY cached line: the TMU write combiner
+         *    plus a full-range L2T clean, then a full-range clean+invalidate
+         *    and the slice caches.  A line left dirty or resident would be
+         *    written back into a page the caller is about to release. */
+        g2d_flush_l2();
+        if (core[CTL_L2TCACTL / 4] & (1u << 0)) {
+            slog("g2d: quiesce: L2T clean did not finish\r\n");
+            g2d_run_unlock();
+            return -1;
+        }
+        g2d_invalidate_caches();
+        if (core[CTL_L2TCACTL / 4] & (1u << 0)) {
+            slog("g2d: quiesce: L2T invalidate did not finish\r\n");
+            g2d_run_unlock();
+            return -1;
+        }
+
+        /* 3. a trailing request that already landed leaves the sticky fault
+         *    bits set.  g2d_mmu_check_fault clears them and redirects the
+         *    recoverable rev-10 form, so drain again when one was there; a
+         *    fatal fault ends the block for good. */
+        ctl = hub[V3D_MMU_CTL / 4];
+        if (!(ctl & (V3D_MMU_WRITE_FAULT | V3D_MMU_PT_INVALID_FAULT |
+                     V3D_MMU_CAP_FAULT)))
+            break;
+        if (g2d_mmu_check_fault(-1, 0, 0) != 0) {
+            v3d_g2d_mark_wedged("quiesce fatal MMU fault");
+            g2d_run_unlock();
+            return -1;
+        }
+    }
+    if (round == 3) {
+        slog("g2d: quiesce: trailing requests kept arriving\r\n");
+        g2d_run_unlock();
+        return -1;
+    }
+    g2d_run_unlock();
+    return 0;
 }

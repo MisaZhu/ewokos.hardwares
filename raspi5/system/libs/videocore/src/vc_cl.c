@@ -210,3 +210,15 @@ int vc_cl_program_free(int32_t handle)
         return VC_CL_PROG_UNSUPPORTED;
     return v3d_3d_program_free(handle);
 }
+
+/* Drain before a caller releases GPU-visible memory (see vc_cl.h).  Gated on
+ * v3d_g2d_ready() rather than vc_cl_probe(): the drain is owed by the whole V3D
+ * block, not by the compute front end, so a session whose CL path never came up
+ * still has to pay it - and when the block itself never came up nothing was
+ * ever submitted, which is UNSUPPORTED ("nothing to drain"), not a failure. */
+int vc_cl_finish(void)
+{
+    if (!v3d_g2d_ready())
+        return VC_CL_UNSUPPORTED;
+    return v3d_g2d_quiesce() == 0 ? VC_CL_DONE : VC_CL_FAILED;
+}
