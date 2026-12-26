@@ -1,0 +1,41 @@
+#version 310 es
+layout(local_size_x = 128) in;
+layout(std430, binding = 0) readonly buffer X { float x[]; };
+layout(std430, binding = 1) buffer State { float state[]; };
+layout(std430, binding = 2) readonly buffer W { float w[]; };
+layout(std430, binding = 3) writeonly buffer Y { float y[]; };
+layout(std430, binding = 4) writeonly buffer Snap { float snap[]; };
+uniform int p5;
+uniform int p6;
+uniform int p7;
+uniform int q8b_null_mask;
+/* per-thread window: K-1 state values followed by T inputs (K <= 8, T <= 8).
+ * The window is copied up front because y may alias x and the state shifts
+ * by T positions on the way out. */
+shared float win[128 * 16];
+void main() {
+    uint c = gl_GlobalInvocationID.x;
+    uint C = uint(p6);
+    if (c >= C)
+        return;
+    uint li = gl_LocalInvocationID.x;
+    uint T = uint(p5), K = uint(p7), km = K - 1u;
+    uint wb = li * 16u;
+    for (uint k = 0u; k < km; k++)
+        win[wb + k] = state[c * km + k];
+    for (uint t = 0u; t < T; t++)
+        win[wb + km + t] = x[t * C + c];
+    bool do_snap = (q8b_null_mask & 16) == 0;
+    for (uint t = 0u; t < T; t++) {
+        float s = 0.0;
+        for (uint k = 0u; k < K; k++)
+            s += win[wb + t + k] * w[c * K + k];
+        y[t * C + c] = s < -88.0 ? 0.0 : s / (1.0 + exp(min(-s, 88.0)));
+        if (do_snap && t + 1u < T) {
+            for (uint k = 0u; k < km; k++)
+                snap[(t * C + c) * km + k] = win[wb + t + 1u + k];
+        }
+    }
+    for (uint k = 0u; k < km; k++)
+        state[c * km + k] = win[wb + T + k];
+}

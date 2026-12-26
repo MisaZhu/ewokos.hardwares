@@ -1,0 +1,62 @@
+#version 310 es
+layout(local_size_x = 128) in;
+layout(std430, binding = 0) readonly buffer QKV { float qkv[]; };
+layout(std430, binding = 1) readonly buffer Alpha { float alpha[]; };
+layout(std430, binding = 2) readonly buffer Beta { float beta[]; };
+layout(std430, binding = 3) readonly buffer Dt { float dt[]; };
+layout(std430, binding = 4) readonly buffer A { float a[]; };
+layout(std430, binding = 5) buffer State { float state[]; };
+layout(std430, binding = 6) writeonly buffer OutBuf { float obuf[]; };
+layout(std430, binding = 7) writeonly buffer Snap { float snap[]; };
+uniform int p8;
+uniform int p9;
+uniform int p10;
+uniform int p11;
+uniform float p12;
+uniform int q8b_null_mask;
+void main() {
+    uint id = gl_GlobalInvocationID.x;
+    uint T = uint(p8), Hk = uint(p9), Hv = uint(p10), S = uint(p11);
+    if (id >= Hv * S)
+        return;
+    uint h = id / S, j = id - h * S, hk = h % Hk;
+    uint C = (2u * Hk + Hv) * S;
+    uint cb = id * S;
+    float scale = 1.0 / sqrt(float(S));
+    bool do_snap = (q8b_null_mask & 128) == 0;
+    for (uint t = 0u; t < T; t++) {
+        uint qb = t * C + hk * S;
+        uint kb = qb + Hk * S;
+        float v = qkv[t * C + 2u * Hk * S + h * S + j];
+        float qq = 0.0, kk = 0.0;
+        for (uint i = 0u; i < S; i++) {
+            float qi = qkv[qb + i];
+            float ki = qkv[kb + i];
+            qq += qi * qi;
+            kk += ki * ki;
+        }
+        float qn = 1.0 / sqrt(qq + p12), kn = 1.0 / sqrt(kk + p12);
+        float x = alpha[t * Hv + h] + dt[h];
+        float sp = x > 20.0 ? x : log(1.0 + exp(min(x, 20.0)));
+        float decay = exp(sp * a[h]);
+        float b = 1.0 / (1.0 + exp(min(-beta[t * Hv + h], 88.0)));
+        float sk = 0.0;
+        for (uint i = 0u; i < S; i++) {
+            float ci = state[cb + i] * decay;
+            state[cb + i] = ci;
+            sk += ci * qkv[kb + i];
+        }
+        float kd = (v - sk * kn) * b * kn;
+        float o = 0.0;
+        for (uint i = 0u; i < S; i++) {
+            float ci = state[cb + i] + qkv[kb + i] * kd;
+            state[cb + i] = ci;
+            o += ci * qkv[qb + i];
+        }
+        obuf[t * Hv * S + id] = o * (qn * scale);
+        if (do_snap && t + 1u < T) {
+            for (uint i = 0u; i < S; i++)
+                snap[(t * Hv * S + id) * S + i] = state[cb + i];
+        }
+    }
+}

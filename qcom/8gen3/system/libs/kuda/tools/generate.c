@@ -66,6 +66,12 @@ static const struct kernel_spec specs[] = {
       { 0, 1, 2, 3 }, 4 },
     { "attention_decode_gqa4_rows", { 8, 8, 8, 8, 4, 4, 4, 4, 4, 4, 4 }, 11,
       { 0, 1, 2, 3 }, 4 },
+    /* qwen35 / qwen4exp gated delta net and output gate */
+    { "sigmoid_mul", { 8, 8, 8, 4 }, 4, { 0, 1, 2 }, 3 },
+    { "rope_neox_part", { 8, 4, 4, 4, 4, 4, 4 }, 7, { 0 }, 1 },
+    { "ssm_conv_silu", { 8, 8, 8, 8, 8, 4, 4, 4 }, 8, { 0, 1, 2, 3, 4 }, 5 },
+    { "gdn_step", { 8, 8, 8, 8, 8, 8, 8, 8, 4, 4, 4, 4, 4 }, 13,
+      { 0, 1, 2, 3, 4, 5, 6, 7 }, 8 },
 };
 
 static char *read_source(const char *path)
