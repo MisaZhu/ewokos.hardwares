@@ -3,12 +3,22 @@
 #include <stdbool.h>
 #include <stdio.h>
 #include <unistd.h>
+#include <pthread.h>
 #include <ewoksys/klog.h>
 #include <arch/bcm2712/mmc.h>
 
 typedef uint32_t lbaint_t;
 struct mmc _mmc;
 struct mmc_config _config;
+
+/*
+ * Serializes the SDHCI controller: multi_task fs daemons (sdfsd) can issue
+ * reads and writes from several worker threads, and the command/data state
+ * machine of the host is not reentrant. mmc_init() is called from inside
+ * the recovery path of mmc_read_blocks() while this lock is held, so it
+ * must not take the lock itself.
+ */
+static pthread_mutex_t _mmc_lock = PTHREAD_MUTEX_INITIALIZER;
 
 extern struct bus_ops* bcm2712_sdhci_init(void);
 
@@ -212,8 +222,7 @@ void mmc_set_initial_state(struct mmc *mmc)
 static int mmc_send_op_cond(struct mmc *mmc)
 {
     int err, i;
-    uint32_t timeout = 1000000;
-    uint32_t retry_count = 0;
+    uint32_t timeout = 1000;
 
     mmc_go_idle(mmc);
 
@@ -225,7 +234,10 @@ static int mmc_send_op_cond(struct mmc *mmc)
         if (mmc->ocr & OCR_BUSY)
             break;
 
-        if (retry_count > timeout)
+        /* i used to be the loop counter while retry_count stayed 0, so
+         * the bound never fired and a card that never raises OCR_BUSY
+         * hung the enumeration forever. */
+        if (i > (int)timeout)
             return -ETIMEDOUT;
         usleep(1000);
     }
@@ -556,7 +568,7 @@ int mmc_init(int host_index) {
     return 0;
 }
 
-int mmc_read_blocks(void *dst, lbaint_t start, lbaint_t blkcnt)
+static int32_t mmc_read_blocks_locked(void *dst, lbaint_t start, lbaint_t blkcnt)
 {
     struct mmc_cmd cmd;
     struct mmc_data data;
@@ -625,7 +637,7 @@ recover_read:
     return 0;
 }
 
-uint32_t mmc_write_blocks(uint32_t start, uint32_t blkcnt, const void *src)
+static uint32_t mmc_write_blocks_locked(uint32_t start, uint32_t blkcnt, const void *src)
 {
     struct mmc_cmd cmd;
     struct mmc_data data;
@@ -712,4 +724,20 @@ retry_write:
      * full read-back only papered over a historical driver-timing issue
      * and doubled the cost of every write. */
     return blkcnt;
+}
+
+int mmc_read_blocks(void *dst, uint32_t start, uint32_t blkcnt)
+{
+    pthread_mutex_lock(&_mmc_lock);
+    int32_t ret = mmc_read_blocks_locked(dst, start, blkcnt);
+    pthread_mutex_unlock(&_mmc_lock);
+    return ret;
+}
+
+uint32_t mmc_write_blocks(uint32_t start, uint32_t blkcnt, const void *src)
+{
+    pthread_mutex_lock(&_mmc_lock);
+    uint32_t ret = mmc_write_blocks_locked(start, blkcnt, src);
+    pthread_mutex_unlock(&_mmc_lock);
+    return ret;
 }

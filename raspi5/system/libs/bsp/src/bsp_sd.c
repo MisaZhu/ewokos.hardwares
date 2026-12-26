@@ -3,6 +3,7 @@
 #include <stdint.h>
 #include <sysinfo.h>
 #include <string.h>
+#include <pthread.h>
 #include <ewoksys/syscall.h>
 #include <sd/sd.h>
 #include <ewoksys/mmio.h>
@@ -17,6 +18,15 @@ static int _sd_aggressive_read_opt = 1;
 #define SD_CACHE_PAGE_SECTORS 8U
 #define SD_CACHE_PAGE_SIZE (SD_CACHE_PAGE_SECTORS * 512U)
 /*
+ * Bounded page cache: the table used to allocate pages on demand and never
+ * free them, so the daemon heap grew without limit (hundreds of MB on the
+ * raspi5 SD path). Cap the resident pages (16MB) and keep them in a simple
+ * LRU list; the least recently used page is evicted before a new one is
+ * allocated. Hot metadata pages are re-touched constantly and survive.
+ */
+#define SD_CACHE_MAX_PAGES 4096U
+
+/*
  * Keep prefetch batches small (8 pages = 64 sectors = one 32KB
  * CMD18). Larger batches make every cold read hold the card for
  * longer, widening the window for card stalls mid-transfer and
@@ -30,6 +40,48 @@ static int _sd_aggressive_read_opt = 1;
  * ride the full vfs transfer chunk (SHM_MAX, 256KB = 64 pages) in one
  * CMD18; mmc_read_blocks' CMD12/reinit recovery bounds the stall risk. */
 #define SD_STREAM_MAX_BATCH_PAGES 64U
+
+typedef struct sd_cache_page {
+    struct sd_cache_page* prev;   /* more recent */
+    struct sd_cache_page* next;   /* less recent */
+    uint32_t page;
+    uint8_t  data[SD_CACHE_PAGE_SIZE];
+} sd_cache_page_t;
+
+static sd_cache_page_t* _lru_head = NULL;
+static sd_cache_page_t* _lru_tail = NULL;
+static uint32_t _cache_pages = 0;
+static pthread_mutex_t _sd_cache_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void bsp_sd_lru_unlink(sd_cache_page_t* n) {
+    if(n->prev != NULL)
+        n->prev->next = n->next;
+    else
+        _lru_head = n->next;
+    if(n->next != NULL)
+        n->next->prev = n->prev;
+    else
+        _lru_tail = n->prev;
+    n->prev = NULL;
+    n->next = NULL;
+}
+
+static void bsp_sd_lru_push_head(sd_cache_page_t* n) {
+    n->prev = NULL;
+    n->next = _lru_head;
+    if(_lru_head != NULL)
+        _lru_head->prev = n;
+    else
+        _lru_tail = n;
+    _lru_head = n;
+}
+
+static void bsp_sd_lru_touch(sd_cache_page_t* n) {
+    if(n == _lru_head)
+        return;
+    bsp_sd_lru_unlink(n);
+    bsp_sd_lru_push_head(n);
+}
 
 static void** bsp_sd_get_l3(uint32_t sector, int create) {
     uint32_t l1 = (sector >> 21) & 0x1FF;
@@ -46,6 +98,28 @@ static void** bsp_sd_get_l3(uint32_t sector, int create) {
         return 0;
 
     return l2_entry[l2];
+}
+
+/* Caller holds _sd_cache_lock. */
+static void bsp_sd_cache_remove(sd_cache_page_t* n) {
+    if(n == NULL)
+        return;
+    void** l3_entry = bsp_sd_get_l3(n->page * SD_CACHE_PAGE_SECTORS, 0);
+    if(l3_entry != NULL) {
+        uint32_t l3 = n->page & 0x1FF;
+        if(l3_entry[l3] == (void*)n)
+            l3_entry[l3] = 0;
+    }
+    bsp_sd_lru_unlink(n);
+    if(_cache_pages > 0)
+        _cache_pages--;
+    free(n);
+}
+
+/* Caller holds _sd_cache_lock. */
+static void bsp_sd_cache_evict_one(void) {
+    if(_lru_tail != NULL)
+        bsp_sd_cache_remove(_lru_tail);
 }
 
 static int bsp_sd_ensure_prefetch_buf(uint32_t sectors) {
@@ -76,12 +150,22 @@ static int32_t bsp_sd_fill_page_cache(uint32_t start_page, uint32_t page_count) 
         uint32_t l3 = page & 0x1FF;
         if(l3_entry == 0)
             return -1;
-        if(l3_entry[l3] == 0) {
-            l3_entry[l3] = malloc(SD_CACHE_PAGE_SIZE);
-            if(l3_entry[l3] == 0)
+        sd_cache_page_t* page_node = (sd_cache_page_t*)l3_entry[l3];
+        if(page_node == 0) {
+            if(_cache_pages >= SD_CACHE_MAX_PAGES)
+                bsp_sd_cache_evict_one();
+            page_node = (sd_cache_page_t*)malloc(sizeof(sd_cache_page_t));
+            if(page_node == 0)
                 return -1;
+            page_node->page = page;
+            l3_entry[l3] = page_node;
+            bsp_sd_lru_push_head(page_node);
+            _cache_pages++;
         }
-        memcpy(l3_entry[l3], prefetch_buf + i * SD_CACHE_PAGE_SIZE, SD_CACHE_PAGE_SIZE);
+        else {
+            bsp_sd_lru_touch(page_node);
+        }
+        memcpy(page_node->data, prefetch_buf + i * SD_CACHE_PAGE_SIZE, SD_CACHE_PAGE_SIZE);
     }
     return 0;
 }
@@ -91,13 +175,16 @@ static int32_t bsp_sd_read_cache_sectors(int32_t sector, void *buf, uint32_t cou
     uint32_t current_sector = (uint32_t)sector;
     uint32_t remaining = count;
 
+    pthread_mutex_lock(&_sd_cache_lock);
     while(remaining > 0) {
         uint32_t page = current_sector >> 3;
         uint32_t sector_offset = current_sector & (SD_CACHE_PAGE_SECTORS - 1);
         void **l3_entry = bsp_sd_get_l3(current_sector, 1);
         uint32_t l3 = page & 0x1FF;
-        if(l3_entry == 0)
+        if(l3_entry == 0) {
+            pthread_mutex_unlock(&_sd_cache_lock);
             return -1;
+        }
 
         if(l3_entry[l3] == 0) {
             /*
@@ -121,8 +208,10 @@ static int32_t bsp_sd_read_cache_sectors(int32_t sector, void *buf, uint32_t cou
                     uncached++;
                 if(uncached >= 4) {
                     uint32_t run_sectors = uncached * SD_CACHE_PAGE_SECTORS;
-                    if(mmc_read_blocks(out, current_sector, run_sectors) != (int32_t)run_sectors)
+                    if(mmc_read_blocks(out, current_sector, run_sectors) != (int32_t)run_sectors) {
+                        pthread_mutex_unlock(&_sd_cache_lock);
                         return -1;
+                    }
                     out += uncached * SD_CACHE_PAGE_SIZE;
                     current_sector += run_sectors;
                     remaining -= run_sectors;
@@ -135,13 +224,22 @@ static int32_t bsp_sd_read_cache_sectors(int32_t sector, void *buf, uint32_t cou
                 needed_pages = max_pages;
             if(needed_pages > SD_CACHE_MAX_BATCH_PAGES)
                 needed_pages = SD_CACHE_MAX_BATCH_PAGES;
-            if(bsp_sd_fill_page_cache(page, needed_pages) != 0)
+            if(bsp_sd_fill_page_cache(page, needed_pages) != 0) {
+                pthread_mutex_unlock(&_sd_cache_lock);
                 return -1;
-            if(l3_entry[l3] == 0)
+            }
+            /* The fill may have evicted this very slot when the cache is
+             * full; refetch before reading it. */
+            l3_entry = bsp_sd_get_l3(current_sector, 0);
+            if(l3_entry == 0 || l3_entry[l3] == 0) {
+                pthread_mutex_unlock(&_sd_cache_lock);
                 return -1;
+            }
         }
 
-        uint8_t *page_buf = l3_entry[l3];
+        sd_cache_page_t* page_node = (sd_cache_page_t*)l3_entry[l3];
+        bsp_sd_lru_touch(page_node);
+        uint8_t *page_buf = page_node->data;
         uint32_t sectors_to_copy = SD_CACHE_PAGE_SECTORS - sector_offset;
         if(sectors_to_copy > remaining)
             sectors_to_copy = remaining;
@@ -150,6 +248,7 @@ static int32_t bsp_sd_read_cache_sectors(int32_t sector, void *buf, uint32_t cou
         current_sector += sectors_to_copy;
         remaining -= sectors_to_copy;
     }
+    pthread_mutex_unlock(&_sd_cache_lock);
     return 0;
 }
 
@@ -161,32 +260,36 @@ static int32_t bsp_sd_read_cache(int32_t sector, void *buf) {
  * failed/partial card write: the card may have programmed a prefix of
  * the range while the cache still holds the old data, so those pages
  * must be re-fetched from the card on the next read instead of serving
- * stale bytes. */
+ * stale bytes. Caller holds _sd_cache_lock. */
 static void bsp_sd_invalidate_sectors(uint32_t sector, uint32_t count) {
     for(uint32_t i = 0; i < count; i++) {
         void **l3_entry = bsp_sd_get_l3(sector + i, 0);
         if(l3_entry == 0)
             continue;
         uint32_t l3 = ((sector + i) >> 3) & 0x1FF;
-        if(l3_entry[l3] != 0) {
-            free(l3_entry[l3]);
-            l3_entry[l3] = 0;
-        }
+        sd_cache_page_t* page_node = (sd_cache_page_t*)l3_entry[l3];
+        if(page_node != 0)
+            bsp_sd_cache_remove(page_node);
     }
 }
 
 static int32_t bsp_sd_write_cache(int32_t sector, const void *buf) {
+    pthread_mutex_lock(&_sd_cache_lock);
     if(mmc_write_blocks(sector, 1, (void*)buf) != 1) {
         bsp_sd_invalidate_sectors((uint32_t)sector, 1);
+        pthread_mutex_unlock(&_sd_cache_lock);
         return -1;
     }
 
     void **l3_entry = bsp_sd_get_l3(sector, 0);
     if(l3_entry != 0) {
-        uint8_t *page = l3_entry[(sector >> 3) & 0x1FF];
-        if(page != 0)
-            memcpy(page + (sector & (SD_CACHE_PAGE_SECTORS - 1)) * 512, (const void*)buf, 512);
+        sd_cache_page_t* page_node = (sd_cache_page_t*)l3_entry[(sector >> 3) & 0x1FF];
+        if(page_node != 0) {
+            memcpy(page_node->data + (sector & (SD_CACHE_PAGE_SECTORS - 1)) * 512, (const void*)buf, 512);
+            bsp_sd_lru_touch(page_node);
+        }
     }
+    pthread_mutex_unlock(&_sd_cache_lock);
     return 0;
 }
 
@@ -195,8 +298,10 @@ static int32_t bsp_sd_write_cache_sectors(int32_t sector, const void *buf, uint3
 
         if(count == 0)
                 return 0;
+        pthread_mutex_lock(&_sd_cache_lock);
         if(mmc_write_blocks(sector, count, (void*)buf) != count) {
                 bsp_sd_invalidate_sectors((uint32_t)sector, count);
+                pthread_mutex_unlock(&_sd_cache_lock);
                 return -1;
         }
 
@@ -204,13 +309,15 @@ static int32_t bsp_sd_write_cache_sectors(int32_t sector, const void *buf, uint3
                 void **l3_entry = bsp_sd_get_l3((uint32_t)sector + i, 0);
                 if(l3_entry != 0) {
                         uint32_t current_sector = (uint32_t)sector + i;
-                        uint8_t *page = l3_entry[(current_sector >> 3) & 0x1FF];
-                        if(page != 0) {
-                                memcpy(page + (current_sector & (SD_CACHE_PAGE_SECTORS - 1)) * 512U,
+                        sd_cache_page_t* page_node = (sd_cache_page_t*)l3_entry[(current_sector >> 3) & 0x1FF];
+                        if(page_node != 0) {
+                                memcpy(page_node->data + (current_sector & (SD_CACHE_PAGE_SECTORS - 1)) * 512U,
                                                 src + i * 512U, 512U);
+                                bsp_sd_lru_touch(page_node);
                         }
                 }
         }
+        pthread_mutex_unlock(&_sd_cache_lock);
         return 0;
 }
 
