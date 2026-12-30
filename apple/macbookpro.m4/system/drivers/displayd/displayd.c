@@ -1197,7 +1197,12 @@ static char* displayd_dev_cmd(int from_pid, int argc, char** argv) {
         if (g_iboot) {
             pthread_mutex_lock(&g_dcp_io_lock);
             if (!on) {
-                if (g_panel_power_on) {
+                if (g_internal_panel) {
+                    /* The retained J604 iBoot DCP crashes on IBOOT_SET_POWER(0)
+                     * while the panel is active; keep the session alive and let
+                     * xserverd's black frame + sleep fan-out blank the panel. */
+                    g_display_sleeping = 1;
+                } else if (g_panel_power_on) {
                     rc = dcp_ib_set_power(g_iboot, false);
                     if (rc >= 0) {
                         g_panel_power_on = 0;
@@ -1431,7 +1436,9 @@ static int dp_audio_dev_cntl(int cmd, proto_t* in, proto_t* out) {
         int r = 0;
         pthread_mutex_lock(&g_dcp_io_lock);
         if (!on) {
-            if (g_panel_power_on) {
+            if (g_internal_panel) {
+                g_display_sleeping = 1;
+            } else if (g_panel_power_on) {
                 r = dcp_ib_set_power(g_iboot, false);
                 if (r >= 0) {
                     g_panel_power_on = 0;

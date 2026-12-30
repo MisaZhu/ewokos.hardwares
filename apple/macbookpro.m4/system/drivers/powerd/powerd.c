@@ -48,6 +48,7 @@ void m4_logf(const char* fmt, ...) {
 
 struct power_battery_state {
     int present;
+    int ac;
     int charging;
     int percent;
 };
@@ -69,6 +70,9 @@ struct power_magsafe_state {
 
 static struct power_magsafe_state _ms;
 static uint64_t _ms_refresh_ms;
+static int _key_down;
+static uint64_t _key_down_ms;
+static int _key_shutdown_sent;
 static int _lid_closed = -1;
 static int _chls_user_limit;
 static int _sw_charge_limit;
@@ -368,6 +372,7 @@ static void power_battery_refresh_locked(int force) {
     bool ac_online = false;
     if (smc_read_u32(smc, 0x43484953u /* CHIS */, &chis) == 0)
         ac_online = chis != 0;
+    _batt.ac = ac_online ? 1 : 0;
     bool chsc = false;
     bool bsfc = false;
     bool chce = false;
@@ -478,7 +483,7 @@ static int power_read(vdevice_t* dev, int fd, int from_pid, fsinfo_t* info,
     power_battery_refresh_locked(0);
     uint8_t data[3] = {
         _batt.present ? 1 : 0,
-        _batt.charging ? 1 : 0,
+        (_batt.charging || _batt.ac) ? 1 : 0,
         _batt.present ? (uint8_t)_batt.percent : 0,
     };
     pthread_mutex_unlock(&_power_smc_lock);
@@ -1574,7 +1579,7 @@ static char* power_charge_ctl(const char* mode, const char* arg) {
 static void power_lid_refresh_locked(int force) {
     uint64_t now = kernel_tic_ms(0);
     if (!force && _lid_refresh_ms != 0 &&
-            now - _lid_refresh_ms < 2000ULL)
+            now - _lid_refresh_ms < 250ULL)
         return;
     _lid_refresh_ms = now;
     smc_dev_t* smc = power_smc_get();
@@ -1589,6 +1594,22 @@ static void power_lid_refresh_locked(int force) {
                 closed ? "closed" : "open", (unsigned)msld);
         _lid_closed = closed;
         _sleep_pending = closed ? 1 : 0;
+    }
+    u32 bheld = 0;
+    if (smc_read_u32(smc, SMC_KEY_bHLD, &bheld) != 0)
+        return;
+    int down = (bheld & 1u) != 0;
+    if (down && !_key_down) {
+        _key_down = 1;
+        _key_down_ms = now;
+        _key_shutdown_sent = 0;
+    } else if (!down && _key_down) {
+        _key_down = 0;
+        _key_shutdown_sent = 0;
+    } else if (down && _key_down && !_key_shutdown_sent &&
+            now - _key_down_ms >= 3000ULL) {
+        _key_shutdown_sent = 1;
+        _power_shutdown_req = 1;
     }
 }
 
@@ -1698,7 +1719,7 @@ static int power_loop_step(vdevice_t* dev, void* p) {
      * completed bring-up. A black screen or a wedged displayd leaves the 77s
      * loader guard armed so the machine resets and re-enters EwokOS. */
     if (_reboot_pending) {
-        proc_block_timeout(0, 1000000);
+        proc_block_timeout(0, 250000);
         return 0;
     }
     (void)power_wake_reason_status(0);
@@ -1725,7 +1746,7 @@ static int power_loop_step(vdevice_t* dev, void* p) {
         _sleep_pending = -1;
         power_set_sleep(sleep, sleep ? "lid/button" : "lid/button");
     }
-    proc_block_timeout(0, 1000000); /* 1s; WD1 guard window is 77s */
+    proc_block_timeout(0, 250000); /* 250ms lid/power-key poll */
     return 0;
 }
 
@@ -1770,9 +1791,15 @@ static char* power_shutdown(void) {
     int r = smc_write_u32(smc, 0x4d425345u /* MBSE */,
             0x6f666677u /* offw */);
     power_pmu_prepare_shutdown();
-    if (r == 0)
-        r = smc_write_u32(smc, 0x4d425345u /* MBSE */,
-                0x6f666631u /* off1 */);
+    if (r == 0) {
+        for (int i = 0; i < 3; i++) {
+            r = smc_write_u32(smc, 0x4d425345u /* MBSE */,
+                    0x6f666631u /* off1 */);
+            if (r == 0)
+                break;
+            usleep(100000);
+        }
+    }
     pthread_mutex_unlock(&_power_smc_lock);
     if (r != 0)
         return dup_text("shutdown: SMC MBSE write failed\n");
