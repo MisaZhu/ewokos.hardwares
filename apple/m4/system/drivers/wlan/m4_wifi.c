@@ -1,5 +1,5 @@
 /*
- * Apple M4 (Mac mini) BCM4388 PCIe WiFi transport and 802.11 link driver.
+ * Apple M4 (T8132, Mac mini / MacBook Pro J604) BCM4388 PCIe WiFi transport and 802.11 link driver.
  *
  * Hardware-specific bring-up: SMC port0 power, PCIe root window/BAR setup,
  * BCM4388 DMP/core reset and RTLV-footered firmware download, Apple DART
@@ -20,6 +20,7 @@
 #include <ewoksys/dma.h>
 #include <ewoksys/klog.h>
 #include <ewoksys/syscall.h>
+#include <ewoksys/kernel_tic.h>
 #include <apple_m4_platform.h>
 #include <sysinfo.h>
 
@@ -30,6 +31,7 @@ extern int smc_write_u32(smc_dev_t* smc, uint32_t key, uint32_t value);
 extern void smc_release(smc_dev_t* smc);
 
 #include "brcm/command.h"
+#include "brcm/firmware.h"
 #include "brcm/fweh.h"
 #include "brcm/fwil_types.h"
 #include "m4_wifi.h"
@@ -895,7 +897,10 @@ static txpkt_t _txpkts[TX_PKT_NUM];
 static uint8_t* _flow_buf;
 static uint64_t _flow_buf_iova;
 static volatile int _flow_open;
+static volatile int _flow_creating;
 static volatile int _flow_failed;
+static uint32_t _flow_req_ms;
+static uint32_t _flow_retry_ms;
 static uint32_t _flow_w_idx, _flow_r_idx;
 static uint16_t _flow_w, _flow_r;
 
@@ -1535,19 +1540,23 @@ static void handle_d2h_msg(void* msg) {
                 (((const uint8_t*)msg)[9] << 8));
         uint16_t fid = (uint16_t)(((const uint8_t*)msg)[10] |
                 (((const uint8_t*)msg)[11] << 8));
-        if (status == 0 && fid == FLOW_ID) {
+        if (fid == FLOW_ID && status == 0) {
             _flow_open = 1;
+            _flow_creating = 0;
             _flow_failed = 0;
             _flow_w = 0;
             _flow_r = 0;
             slog("wland: flow ring %u open\n", fid);
         } else {
             _flow_open = 0;
+            _flow_creating = 0;
             _flow_failed = status ? status : -1;
+            _flow_retry_ms = kernel_tic_ms(0);
             slog("wland: flow create failed status=%u fid=%u\n", status, fid);
         }
     } else if (type == MSG_FLOW_RING_DELETE_CMPLT) {
         _flow_open = 0;
+        _flow_creating = 0;
     } else if (type == MSG_GEN_STATUS || type == MSG_RING_STATUS) {
         uint16_t status = (uint16_t)(((const uint8_t*)msg)[8] |
                 (((const uint8_t*)msg)[9] << 8));
@@ -1614,7 +1623,7 @@ static void send_flow_delete(void) {
 }
 
 static void flow_ring_create(const uint8_t* frame, int len) {
-    if (len < 14)
+    if (len < 14 || _flow_open || _flow_creating)
         return;
     void* p = NULL;
     if (ring_reserve(&_rings[RING_CTL_SUBMIT], &p) != 0)
@@ -1634,6 +1643,9 @@ static void flow_ring_create(const uint8_t* frame, int len) {
     c->flow_ring_addr.hi = (uint32_t)(_flow_buf_iova >> 32);
     _flow_open = 0;
     _flow_failed = 0;
+    _flow_creating = 1;
+    _flow_req_ms = kernel_tic_ms(0);
+    _flow_retry_ms = _flow_req_ms;
     ring_commit(&_rings[RING_CTL_SUBMIT]);
     slog("wland: flow create request sent\n");
 }
@@ -1684,28 +1696,30 @@ static void tx_pump(void) {
         if (len < 14 || len > FRAME_MAX)
             continue;
         if (!_flow_open) {
-            if (!_flow_failed) {
-                /* queue this frame back and request flow ring */
-                pthread_mutex_lock(&_tx_mutex);
-                _txq_head = (_txq_head + TXQ_FRAMES - 1) % TXQ_FRAMES;
-                _txq_count++;
-                if (len > 0) {
-                    memcpy(_txq[_txq_head].data, frame, (size_t)len);
-                    _txq[_txq_head].len = len;
-                }
-                pthread_mutex_unlock(&_tx_mutex);
-                flow_ring_create(frame, len);
-            } else {
-                pthread_mutex_lock(&_tx_mutex);
-                _txq_head = (_txq_head + TXQ_FRAMES - 1) % TXQ_FRAMES;
-                _txq_count++;
-                if (len > 0) {
-                    memcpy(_txq[_txq_head].data, frame, (size_t)len);
-                    _txq[_txq_head].len = len;
-                }
-                pthread_mutex_unlock(&_tx_mutex);
-                usleep(20000);
+            uint32_t now = kernel_tic_ms(0);
+            int retry = 0;
+            if (_flow_creating &&
+                    (uint32_t)(now - _flow_req_ms) >= 1000u) {
+                _flow_creating = 0;
+                _flow_failed = -1;
+                _flow_retry_ms = now;
             }
+            if (!_flow_creating) {
+                if (!_flow_failed ||
+                        (uint32_t)(now - _flow_retry_ms) >= 200u)
+                    retry = 1;
+            }
+            /* queue this frame back ahead of any later ones */
+            pthread_mutex_lock(&_tx_mutex);
+            _txq_head = (_txq_head + TXQ_FRAMES - 1) % TXQ_FRAMES;
+            _txq_count++;
+            memcpy(_txq[_txq_head].data, frame, (size_t)len);
+            _txq[_txq_head].len = len;
+            pthread_mutex_unlock(&_tx_mutex);
+            if (retry)
+                flow_ring_create(frame, len);
+            else
+                usleep(20000);
             break;
         }
         int tidx = tx_pkt_alloc();
@@ -1969,8 +1983,13 @@ static int hw_bringup(void) {
     pcie2_write(PCIE2_CONFIGDATA, cv);
 
     uint32_t fw_len = 0, sig_len = 0, nv_raw_len = 0;
-    uint32_t* fw = load_file("/etc/firmware/brcm/brcmfmac4388c2-pcie.apple,sakhalin.bin", &fw_len);
-    uint32_t* sig = load_file("/etc/firmware/brcm/brcmfmac4388c2-pcie.apple,sakhalin.sig", &sig_len);
+    char fw_path[128], sig_path[128];
+    snprintf(fw_path, sizeof(fw_path),
+            "/etc/firmware/brcm/brcmfmac4388c2-pcie.apple,%s.bin", brcmf_fw_variant());
+    snprintf(sig_path, sizeof(sig_path),
+            "/etc/firmware/brcm/brcmfmac4388c2-pcie.apple,%s.sig", brcmf_fw_variant());
+    uint32_t* fw = load_file(fw_path, &fw_len);
+    uint32_t* sig = load_file(sig_path, &sig_len);
     uint8_t* nv_raw = (uint8_t*)load_file("/etc/firmware/brcm/brcmfmac4388c2-pcie.txt", &nv_raw_len);
     if (!fw || !sig || !nv_raw) {
         slog("wland: fw file load failed\n");
@@ -2299,9 +2318,12 @@ int m4_wifi_connect(const char* ssid, const char* pmk_hex) {
 }
 
 void m4_wifi_disconnect(void) {
-    if (_flow_open) {
-        send_flow_delete();
+    if (_flow_open || _flow_creating) {
+        if (_flow_open)
+            send_flow_delete();
         _flow_open = 0;
+        _flow_creating = 0;
+        _flow_failed = 0;
     }
     if (_link_state == LINK_CONNECTED || _link_state == LINK_CONNECTING) {
         brcmf_fil_cmd_data_set(0, BRCMF_C_DISASSOC, NULL, 0);

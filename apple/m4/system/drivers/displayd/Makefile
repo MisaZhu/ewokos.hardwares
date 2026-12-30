@@ -1,8 +1,12 @@
 # Shared displayd build for both SKUs.  Sources resolve SKU-first through
-# VPATH: the SKU tree holds displayd.c/dcp.c/atc_phy.c/... (panel + ATC
-# tuning differs per board), the shared pool holds the common DCP/AFK/ASC
-# plumbing.  The MacBook Pro links after libbsp (SMC server), hence the
-# conditional prerequisite keyed on BSP_DISPLAYD_EXTRA.
+# VPATH: the SKU tree holds the board-divergent sources (displayd.c, dcp.c,
+# atc_phy.c, adt_stub.c, smc.c, pmgr_stub.c, sio.c, dcp/dcp_audio.c - panel,
+# ATC tuning, SMC keys and audio routing differ per board), the shared pool
+# holds the common DCP/AFK/ASC plumbing plus the unified rtkit.c, m4_dart.c,
+# dcp_iboot.c and dcp/dptx_phy.c (macbookpro superset/hardened versions,
+# behaviour-identical on macmini).  The MacBook Pro links after libbsp
+# (SMC server), hence the conditional prerequisite keyed on
+# BSP_DISPLAYD_EXTRA.
 include ../../../skus/sku.mk
 SYS_DIR=$(ewokos)/system
 include $(SYS_DIR)/platform/$(ARCH)/make.rule

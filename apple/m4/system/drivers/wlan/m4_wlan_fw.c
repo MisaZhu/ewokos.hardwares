@@ -9,9 +9,20 @@
 #include <types.h>
 #include "brcm/firmware.h"
 
+/* displayd/adt.h pulls displayd/types.h, whose u64/s64 clash with wlan's
+ * types.h; declare the one ADT entry point we need instead (plat_adt_stub.o
+ * is linked into wland). */
+extern bool adt_is_compatible(const void* adt, int nodeoffset, const char* compat);
+
 #define FW_DIR "/etc/firmware/brcm/"
-#define FW_CLM FW_DIR "brcmfmac4388c2-pcie.apple,guam.clm_blob"
-#define FW_TXCAP FW_DIR "brcmfmac4388c2-pcie.apple,guam.txcap_blob"
+
+const char* brcmf_fw_variant(void) {
+    /* Runtime board identity from the ADT stub (m1n1 device tree when
+     * present): MacBook Pro J604/J713 -> guam, Mac mini J773g -> sakhalin. */
+    if (adt_is_compatible(NULL, 0, "J604") || adt_is_compatible(NULL, 0, "J713"))
+        return "guam";
+    return "sakhalin";
+}
 
 static uint8_t* _clm;
 static uint32_t _clm_len;
@@ -50,8 +61,11 @@ static uint8_t* load_blob(const char* path, uint32_t* len) {
 
 uint8_t* brcmf_fw_get_clm(uint32_t* len) {
     if (!_clm_tried) {
+        char path[128];
+        snprintf(path, sizeof(path), FW_DIR "brcmfmac4388c2-pcie.apple,%s.clm_blob",
+                brcmf_fw_variant());
         _clm_tried = 1;
-        _clm = load_blob(FW_CLM, &_clm_len);
+        _clm = load_blob(path, &_clm_len);
     }
     if (len)
         *len = _clm ? _clm_len : 0;
@@ -60,8 +74,11 @@ uint8_t* brcmf_fw_get_clm(uint32_t* len) {
 
 uint8_t* brcmf_fw_get_txcap(uint32_t* len) {
     if (!_txcap_tried) {
+        char path[128];
+        snprintf(path, sizeof(path), FW_DIR "brcmfmac4388c2-pcie.apple,%s.txcap_blob",
+                brcmf_fw_variant());
         _txcap_tried = 1;
-        _txcap = load_blob(FW_TXCAP, &_txcap_len);
+        _txcap = load_blob(path, &_txcap_len);
     }
     if (len)
         *len = _txcap ? _txcap_len : 0;
