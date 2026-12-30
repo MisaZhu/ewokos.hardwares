@@ -32,3 +32,7 @@ efi/kernel.bin
 efi/boot.elf
 initramfs_aarch64.img
 gaokun3-usb.img
+# Apple M4 target-captured firmware (copyrighted blobs / per-device calibration):
+# active SKU layout is ignored by apple/m4/.gitignore, legacy tree kept here.
+apple/m4/firmware/
+apple/macbookpro.m4/firmware/
