@@ -1396,10 +1396,14 @@ static void program_payload_sizes(uintptr_t cfg, uint8_t cap) {
 		return;
 	devcap = rd(cfg + cap + 0x04);
 	mps_cap = devcap & 0x7u;             /* 0=128B .. 5=4096B */
-	mps = mps_cap > 1u ? 1u : mps_cap;  /* 256B, the largest the RC needs */
+	/* Match the Linux pci bus defaults observed on this platform
+	 * (DevCtl MPS=128B, MRRS=512B).  A 4096B MRRS from the endpoint made
+	 * NVMe WRITE data fetches fail with Data Transfer Error (sc=0x04)
+	 * while reads and SQE fetches worked. */
+	mps = 0;                             /* 128B */
 	ctl = (uint16_t)rd(cfg + cap + 0x08);
 	ctl &= (uint16_t)~((7u << 5) | (7u << 12));
-	ctl |= (uint16_t)(mps << 5) | (uint16_t)(5u << 12);  /* MRRS 4096B */
+	ctl |= (uint16_t)(mps << 5) | (uint16_t)(2u << 12);  /* MRRS 512B */
 	*(volatile uint16_t *)(cfg + cap + 0x08) = ctl;
 	__asm__ volatile("dsb sy" ::: "memory");
 	klog("pcie: payload mps_cap=%u devctl=%04x->%04x\n", mps_cap,
@@ -1902,6 +1906,12 @@ static int start_pcie2a(unsigned generation) {
 	update(GCC_VA + 0x52010, 0, BIT(10) | BIT(11) | BIT(12) |
 			BIT(13) | BIT(14) | BIT(15));
 	update(GCC_VA + 0x52018, 0, BIT(12) | BIT(22));
+	/* Shared PCIe interconnect/DDR clocks from the pcie2a DT clock list
+	 * (gcc-sc8280xp.c): aggre_noc_pcie_4_axi, ddrss_pcie_sf_tbu and
+	 * aggre_noc_pcie_south_sf_axi.  They are normally enabled by whichever
+	 * PCIe controller comes up first; pcie2a must not depend on pcie4. */
+	update(GCC_VA + 0x52000, 0, BIT(12) | BIT(19));
+	update(GCC_VA + 0x52018, 0, BIT(13));
 	update(GCC_VA + 0x8c034, 0, BIT(0));
 	if (wait_bits(GCC_VA + 0x9d024, BIT(31), 0, 100) ||
 			wait_bits(GCC_VA + 0x9d028, BIT(31), 0, 100) ||
@@ -1959,6 +1969,9 @@ static int start_pcie2a(unsigned generation) {
 		goto fail;
 	configure_root_at(PARF2A_VA, DBI2A_VA, PCIE2A_DBI, generation, 1,
 			four_lane ? 4 : 2);
+	/* Linux's sc8280xp config does not set override_no_snoop; leave the
+	 * controller's default NO_SNOOP policy instead of forcing it. */
+	update(PARF2A_VA + PARF_NO_SNOOP_OVERRIDE, BIT(1) | BIT(3), 0);
 	configure_equalization(DBI2A_VA, generation);
 	/* Linux's "config" resource is 0x3c100000.  CFG0 translates that CPU
 	 * window to PCI bus 1; 0x3c200000 is the separate IO range. */
