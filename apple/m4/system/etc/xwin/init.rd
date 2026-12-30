@@ -10,6 +10,10 @@
 @/bin/ipcserv /drivers/logd /dev/log
 @/bin/ipcserv /drivers/m4/wland /dev/wl0
 @/bin/ipcserv /drivers/netd /dev/net0 /dev/wl0
+# Wired BCM57762 (tg3) Ethernet on a second netd instance; Wi-Fi stays
+# the primary stack on /dev/net0 so SSH and setup keep working.
+@/bin/ipcserv /drivers/m4/net /dev/eth0
+@/bin/ipcserv /drivers/netd /dev/net1 /dev/eth0
 # Mount /dev/sound0 before exposing SSH so early sessions never race the
 # vdevice mount (m4soundd has no hardware bring-up at start).
 @/bin/ipcserv /drivers/m4/m4soundd /dev/sound0

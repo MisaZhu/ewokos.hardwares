@@ -79,8 +79,10 @@ desktop_sys: basic_sys
 	@mkdir -p ${TARGET_DIR}/usr/system/fonts ${TARGET_DIR}/usr/system/icons \
 		${TARGET_DIR}/usr/system/images ${TARGET_DIR}/usr/x/themes \
 		${TARGET_DIR}/usr/x/xlauncher ${TARGET_DIR}/usr/x/xwm/misa \
-		${TARGET_DIR}/etc/x ${TARGET_DIR}/home/misa ${TARGET_DIR}/tmp
+		${TARGET_DIR}/etc/x ${TARGET_DIR}/etc/network \
+		${TARGET_DIR}/home/misa ${TARGET_DIR}/tmp
 	@chmod 1777 ${TARGET_DIR}/tmp
+	@chmod 0777 ${TARGET_DIR}/etc/network
 	@cp -Rp $(SYS_ROOT_DIR)/xwin/usr/system/images/. ${TARGET_DIR}/usr/system/images/
 	@cp -Rp $(SYS_ROOT_DIR)/xwin/usr/system/icons/. ${TARGET_DIR}/usr/system/icons/
 	@cp -Rp $(SYS_ROOT_DIR)/gui/usr/system/icons/. ${TARGET_DIR}/usr/system/icons/
