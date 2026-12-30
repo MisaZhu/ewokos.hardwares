@@ -94,11 +94,13 @@ desktop_sys: basic_sys
 	$(MAKE) -C $(SYS_ROOT_DIR)/xwin/apps
 	$(MAKE) -C $(SYS_ROOT_DIR)/xwin/sbin
 	$(MAKE) -C $(SYS_ROOT_DIR)/xwin/xwm/misa
+	$(MAKE) -C $(SYS_ROOT_DIR)/xwin/xwm/opencde
 	@cp -p $(SYS_ROOT_DIR)/build_$(ARCH)/$(HW)/rootfs/apps/sysmonitor/sysmonitor \
 		$(TARGET_DIR)/bin/x/sysmonitor
 	@mkdir -p $(TARGET_DIR)/usr/system/fonts $(TARGET_DIR)/usr/system/icons \
 		$(TARGET_DIR)/usr/system/images $(TARGET_DIR)/usr/x/themes \
 		$(TARGET_DIR)/usr/x/xlauncher $(TARGET_DIR)/usr/x/xwm/misa \
+		$(TARGET_DIR)/usr/x/xwm/opencde \
 		$(TARGET_DIR)/etc/x $(TARGET_DIR)/home/misa $(TARGET_DIR)/tmp
 	@chmod 1777 $(TARGET_DIR)/tmp
 	@cp -Rp $(SYS_ROOT_DIR)/xwin/usr/system/images/. $(TARGET_DIR)/usr/system/images/
