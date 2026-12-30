@@ -8,6 +8,11 @@
  *
  * The reboot path uses the same WD1 programming as the Linux apple_wdt
  * driver and loader guard: CUR=0, BITE=0, CTRL=RESET_EN, wait for reset.
+ *
+ * The loader arms WD1 as a boot guard before entering the kernel. powerd
+ * keeps it suppressed from startup: ping immediately once mapped, then on
+ * every loop step. If EwokOS ever wedges, the SoC resets into the default
+ * EwokOS boot path.
  */
 #include <stdarg.h>
 #include <stdbool.h>
@@ -1684,7 +1689,8 @@ static void power_wdt_guard_start(void) {
     if (r != (ewokos_addr_t)POWER_WDT_VA)
         return;
     _wdt_regs = (volatile uint32_t*)(uintptr_t)POWER_WDT_VA;
-    slog("apple-m4 powerd: WD1 guard mapped, waiting for display ready\n");
+    power_wdt_guard_ping();
+    slog("apple-m4 powerd: WD1 guard mapped, pinging\n");
 }
 
 static volatile int _reboot_pending;
@@ -1715,13 +1721,13 @@ static void power_charge_policy_restore(void) {
 
 static int power_loop_step(vdevice_t* dev, void* p) {
     (void)dev; (void)p;
-    /* Only take over the loader's WD1 guard after displayd has actually
-     * completed bring-up. A black screen or a wedged displayd leaves the 77s
-     * loader guard armed so the machine resets and re-enters EwokOS. */
     if (_reboot_pending) {
         proc_block_timeout(0, 250000);
         return 0;
     }
+    /* Keep the loader's WD1 guard suppressed from startup; if EwokOS wedges
+     * or a driver hangs, pings stop and the SoC resets into EwokOS. */
+    power_wdt_guard_ping();
     (void)power_wake_reason_status(0);
     power_charge_policy_restore();
     power_critical_refresh(0);
@@ -1737,8 +1743,6 @@ static int power_loop_step(vdevice_t* dev, void* p) {
         }
         return 0;
     }
-    if (access("/tmp/display_ok", F_OK) == 0)
-        power_wdt_guard_ping();
     power_magsafe_refresh(0);
     power_lid_refresh(0);
     if (_sleep_pending >= 0) {

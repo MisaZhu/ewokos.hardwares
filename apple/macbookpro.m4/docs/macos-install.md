@@ -164,7 +164,7 @@ diskutil unmount "$ESP"
 
 1. 保持供电并正常重启目标机；
 2. 第二引导进入 UEFI 环境后加载 `BOOTAA64.EFI`，默认直接进入 EwokOS，bootstrap 挂载 NVMe ext3 rootfs 并启动持久桌面；
-3. 首次启动若在显示就绪前失败，77 秒 WD1 守卫会整机复位并重新进入 EwokOS；修复 rootfs/ESP 后重启即可；
+3. powerd 启动后会持续 ping WD1 守卫；若 EwokOS 卡死或驱动挂起，约 77 秒看门狗会整机复位并重新进入 EwokOS；修复 rootfs/ESP 后重启即可；
 4. 可在 EwokOS 终端执行 `/bin/uname -a` 验证系统标识，`/bin/ps` 确认服务存活。
 
 当前 MacBook Pro 板级状态：`displayd` 已验证 J604 内建面板 DCP（接管 iBoot 运行态会话，3024×1964@120Hz，74 行刘海可见区偏移；含软件调光回退/持久化及 `status` 查询）与外接 USB-C DP/HDMI 拓扑代码（含 AOP GPIO41 HDMI HPD、J604 ATC CIO 校准表、DCP RTKit 残留消息容错、外部显示 sleep/wake 与外接 DP 音频 OSSerialize 元素协商），失败时回退固件 framebuffer；内建键盘/触控板通过 DockChannel MTP 驱动 `mtphid` 接入 HID 输入栈并已上机验证（触控板需按 [firmware.md](firmware.md) 第 5 节准备 `tpmtfw-j604.bin`，支持 descriptor Report ID 分流、actuator device-controlled/host 波形、`haptic`、尺寸/工具分辨率、状态化手掌过滤、物理左右中键、两指水平/垂直滚动、三指中键、实体点击抖动抑制与 hoststate 查询）；已同步 Mac mini 基线的 AGX/G2D/G3D/NVMe 优化；音频六功放（含 AP GPIO15 SDZ、每功放 TDM slot 映射、ADT `amp-tx-zd-config` SDOUT 空闲槽配置、speaker-id 读取与 DP 音频休眠处理）、双 SPMI USB-PD（含 MagSafe 3 hpm5 初始化/状态）、三路 USB-C 主机、SMC 电池状态/充电限值与 93 路 J604 电源轨、键盘背光 PWM、GL9755 SD 读卡器驱动（含 SDHCI 分频修正、4-bit/high-speed、UHS SDR50/SDR104 1.8V、CMD19 调谐/周期重调谐、dart-apcie2 SDMA/PIO 回退与失败重试）已按 J604 拓扑调整；蓝牙校准优先从运行时 FDT 提取；合盖/电源键短按的 display sleep/wake 扇出已接入；硬件级系统深睡/唤醒、硬件面板背光、MagSafe 充电合约与 SD 电源复位时序实机验证、内部麦克风/相机/Touch ID 等仍待移植，详见 [driver-progress.md](driver-progress.md)。
