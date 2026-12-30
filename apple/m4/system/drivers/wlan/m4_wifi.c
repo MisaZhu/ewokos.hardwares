@@ -930,8 +930,7 @@ static volatile int _last_error;
 static char _state_reason[64];
 static struct m4_ap_info _aps[M4_WIFI_MAX_APS];
 static int _ap_count;
-static int _fwcon_logged;
-static int _pkt_log_once;
+static uint32_t _self_teardown_ms;
 
 static int dart_alloc(uint32_t size, uint8_t** va_out, uint64_t* iova_out) {
     if (!_dart.inited)
@@ -1357,18 +1356,28 @@ static void log_fwcon_new(void) {
     _fwcon_boot_idx = idx;
 }
 
+/*
+ * connect() always starts with escan abort + BRCMF_C_DISASSOC, and every
+ * dcmd pumps service_d2h() while waiting for its completion. Verdicts of
+ * the PREVIOUS join aborted by that teardown (SET_SSID status=ABORT,
+ * deauth, link down) are therefore delivered inside the new attempt's
+ * CONNECTING window and used to kill the new join before its own verdict
+ * arrives -- a self-perpetuating "join failed status=4" loop. Ignore
+ * failure/link-loss events inside a short window after our own teardown;
+ * the new join's definitive verdict arrives later, and the connect
+ * timeout still bounds a genuinely dead attempt. Same guard as the
+ * raspix/raspi5 brcmf_self_disassoc_active() fix.
+ */
+#define SELF_TEARDOWN_WINDOW_MS 3000u
+static int self_teardown_active(void) {
+    return _self_teardown_ms != 0 &&
+        (kernel_tic_ms(0) - _self_teardown_ms) < SELF_TEARDOWN_WINDOW_MS;
+}
+
 static void handle_fw_event(const uint8_t* data, uint32_t len) {
     if (len < 72) {
         slog("wland: short event len=%u\n", len);
         return;
-    }
-    uint16_t etype = be16r(data + 12);
-    if (etype != 0x886c) {
-        if (!_pkt_log_once) {
-            _pkt_log_once = 1;
-            slog("wland: event ethtype=0x%x len=%u b0=%02x %02x %02x %02x\n",
-                    etype, len, data[0], data[1], data[2], data[3]);
-        }
     }
     const uint8_t* m = data + 24; /* after eth(14) + brcm_ethhdr(10) */
     uint16_t flags = be16r(m);
@@ -1433,14 +1442,11 @@ static void handle_fw_event(const uint8_t* data, uint32_t len) {
                 slog("wland: link up\n");
             }
         } else if (status != 0) {
-            if (_link_state == LINK_CONNECTING) {
-                _conn_ok = 0;
-                _conn_done = 1;
-                _last_error = -EIO;
-                _link_state = LINK_IDLE;
-                snprintf(_state_reason, sizeof(_state_reason),
-                        "link failed status=%u", status);
-            } else if (_link_state == LINK_CONNECTED) {
+            /* Link loss only on a live session. During CONNECTING a link
+             * failure/down is a byproduct of our own DISASSOC teardown or
+             * of the firmware supplicant's internal retries; aborting the
+             * join on it killed every auto-connect (raspix/raspi5 loop). */
+            if (_link_state == LINK_CONNECTED && !self_teardown_active()) {
                 _link_state = LINK_IDLE;
                 snprintf(_state_reason, sizeof(_state_reason),
                         "link down status=%u", status);
@@ -1451,7 +1457,11 @@ static void handle_fw_event(const uint8_t* data, uint32_t len) {
             event_code == 0 /* SET_SSID */ ||
             event_code == 7 /* ASSOC */) {
         if (status != 0) {
-            if (_link_state == LINK_CONNECTING) {
+            /* Definitive join verdict -- but not while the self-teardown
+             * guard is active: a SET_SSID status=ABORT delivered there
+             * belongs to the PREVIOUS join our own escan abort/DISASSOC
+             * just cancelled, not to the join in flight. */
+            if (_link_state == LINK_CONNECTING && !self_teardown_active()) {
                 _conn_ok = 0;
                 _conn_done = 1;
                 _last_error = -EBADE;
@@ -1463,14 +1473,12 @@ static void handle_fw_event(const uint8_t* data, uint32_t len) {
         }
     } else if (event_code == 5 || event_code == 6 ||
             event_code == 11 || event_code == 12) {
-        if (_link_state == LINK_CONNECTING) {
-            _conn_ok = 0;
-            _conn_done = 1;
-            _last_error = -ECONNREFUSED;
-            _link_state = LINK_IDLE;
-            snprintf(_state_reason, sizeof(_state_reason),
-                    "deauth/disassoc ev=%u reason=%u", event_code, reason);
-        } else if (_link_state == LINK_CONNECTED) {
+        /* Only a live session loses the link here. While CONNECTING these
+         * events are normal join byproducts: our own DISASSOC teardown, or
+         * the AP answering deauth reason 2 mid-handshake while the firmware
+         * supplicant retries auth internally. The definitive join verdict
+         * is the failure-status event above plus the connect timeout. */
+        if (_link_state == LINK_CONNECTED && !self_teardown_active()) {
             _link_state = LINK_IDLE;
             snprintf(_state_reason, sizeof(_state_reason),
                     "disconnected ev=%u reason=%u", event_code, reason);
@@ -1590,10 +1598,6 @@ static void service_d2h(void) {
         drain_d2h(&_rings[RING_RX_COMPL]);
         drain_d2h(&_rings[RING_TX_COMPL]);
         drain_d2h(&_rings[RING_CTL_COMPL]);
-    }
-    if (!_fwcon_logged) {
-        _fwcon_logged = 1;
-        log_fwcon_new();
     }
 }
 
@@ -1882,10 +1886,6 @@ void m4_wifi_get_mac(uint8_t mac[6]) {
 
 bool m4_wifi_mac_ready(void) {
     return brcm_mac_ready() != 0;
-}
-
-void m4_wifi_dump_fwcon(void) {
-    log_fwcon_new();
 }
 
 void m4_wifi_abort_scan(void) {
@@ -2288,6 +2288,10 @@ int m4_wifi_connect(const char* ssid, const char* pmk_hex) {
     _conn_ok = 0;
     _last_error = 0;
     _link_state = LINK_CONNECTING;
+    /* connect() opens with escan abort + DISASSOC whose events are pumped
+     * by the dcmd wait loops; guard the new join against those stale
+     * verdicts of the previous association. */
+    _self_teardown_ms = kernel_tic_ms(0);
     snprintf(_state_reason, sizeof(_state_reason), "connecting");
     int err = connect(ssid, pmk_hex);
     if (err != 0) {
@@ -2306,6 +2310,12 @@ int m4_wifi_connect(const char* ssid, const char* pmk_hex) {
     }
     if (!_conn_done) {
         _link_state = LINK_IDLE;
+        /* Tear down the still-pending firmware join. Leaving it alive let
+         * the next attempt's DISASSOC abort it inside the new CONNECTING
+         * window (stale SET_SSID status=ABORT verdict), and a late success
+         * was dropped by the CONNECTING state gate. Drop state first so
+         * events pumped by the teardown dcmd are ignored. */
+        brcmf_fil_cmd_data_set(0, BRCMF_C_DISASSOC, NULL, 0);
         _last_error = -ETIMEDOUT;
         snprintf(_state_reason, sizeof(_state_reason), "connect timeout");
         return -ETIMEDOUT;
@@ -2326,9 +2336,10 @@ void m4_wifi_disconnect(void) {
         _flow_failed = 0;
     }
     if (_link_state == LINK_CONNECTED || _link_state == LINK_CONNECTING) {
-        brcmf_fil_cmd_data_set(0, BRCMF_C_DISASSOC, NULL, 0);
+        _self_teardown_ms = kernel_tic_ms(0);
         _link_state = LINK_IDLE;
         snprintf(_state_reason, sizeof(_state_reason), "disconnecting");
+        brcmf_fil_cmd_data_set(0, BRCMF_C_DISASSOC, NULL, 0);
     }
 }
 

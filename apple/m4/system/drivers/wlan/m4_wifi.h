@@ -42,7 +42,6 @@ bool m4_wifi_mac_ready(void);
 int m4_wifi_last_event(uint32_t* event, uint32_t* status, uint32_t* reason);
 int m4_wifi_last_error(void);
 const char* m4_wifi_state_reason(void);
-void m4_wifi_dump_fwcon(void);
 
 /* hook implemented by brcm/command.c */
 int m4_wlan_dcmd(int ifidx, uint32_t cmd, void* buf, uint32_t len,

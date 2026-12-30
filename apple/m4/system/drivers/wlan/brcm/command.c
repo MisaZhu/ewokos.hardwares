@@ -169,41 +169,6 @@ void brcmf_cmd_init(void)
     pthread_mutex_init(&brcmf_cmd_mutex, NULL);
 }
 
-
-void
-hexdump(const char* lable, const void *data, size_t size)
-{
-    unsigned char *src;
-    int offset, index;
-    src = (unsigned char *)data;
-    brcm_log("%s %d:\n", lable, size);
-    brcm_log("+------+-------------------------------------------------+------------------+\n");
-    for(offset = 0; offset < (int)size; offset += 16) {
-        brcm_log("| %04x | ", offset);
-        for(index = 0; index < 16; index++) {
-            if(offset + index < (int)size) {
-                brcm_log("%02x ", 0xff & src[offset + index]);
-            } else {
-                brcm_log("   ");
-            }
-        }
-        brcm_log("| ");
-        for(index = 0; index < 16; index++) {
-            if(offset + index < (int)size) {
-            if(src[offset + index] >= 32  && src[offset + index] <= 126) {
-                    brcm_log("%c", src[offset + index]);
-                } else {
-                    brcm_log(".");
-                }
-            } else {
-                brcm_log(" ");
-            }
-        }
-        brcm_log(" |\n");
-    }
-    brcm_log("+------+-------------------------------------------------+------------------+\n");
-}
-
 static int
 brcmf_proto_bcdc_set_dcmd(int ifidx, uint cmd,
               void *buf, uint len, int32_t *fwerr)
