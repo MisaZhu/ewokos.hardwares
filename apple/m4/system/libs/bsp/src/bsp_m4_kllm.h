@@ -16,7 +16,11 @@ enum {
 	M4_KLLM_VA_FB,
 	M4_KLLM_VA_DEPTH,
 	M4_KLLM_VA_CL0,   /* CL0 .. CL0+15: bsp_cl SSBO args, indexed by binding */
-	M4_KLLM_VA_SLOTS = M4_KLLM_VA_CL0 + 16
+	M4_KLLM_VA_SLOTS = M4_KLLM_VA_CL0 + 16,
+	/* g3d scatter-bin buffer aliases CL arg slot 8: bsp_cl and bsp_g3d
+	 * never dispatch concurrently (gpu lock) and each verb rebinds the
+	 * slots it uses, so the alias only costs a remap when alternating. */
+	M4_KLLM_VA_BIN = M4_KLLM_VA_CL0 + 8
 };
 
 /* Register (or reuse, keyed by a content hash) one VERSION 2 kernel package

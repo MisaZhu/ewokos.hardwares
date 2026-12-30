@@ -48,6 +48,16 @@
 #define M4_G3D_SUB_POS_VA 0x78000000ULL
 #define M4_G3D_SUB_COL_VA 0x78200000ULL
 
+/* Daemon-owned candidate-bin buffer for the GLES scatter pixord kernel
+   (kind 7, uPass last uniform).  The client depth slot only fits 4 chunks
+   of masks, which silently forced the full-walk fallback on large particle
+   draws; this cached buffer grows on demand up to M4_G3D_BIN_MAX.  Layout:
+   tiles*binStride mask words followed by tiles per-tile summary words. */
+#define M4_G3D_BIN_MAX (32u * 1024u * 1024u)
+static uint8_t* g_bin_cpu;
+static ewokos_addr_t g_bin_phy;
+static uint32_t g_bin_cap;
+
 typedef struct {
 	int used;
 	int v2;              /* VERSION 2: real compiled kind-5 pair (Vulkan) */
@@ -717,13 +727,24 @@ static int32_t bsp_g3d_draw_v2(int32_t prog_handle, ewokos_addr_t fb_phy,
 	jobs[1].gz = 1;
 	/* kind 6: one raster kernel, dispatched twice with the daemon-patched
 	   uPass uniform (0 = depth prepass, 1 = colour pass).  kind 7: the same
-	   double-dispatch rides the pixel-ordered binning (0 = publish per-tile
-	   candidate masks into the depth slot, 1 = ordered colour walk); when
-	   the mask buffer would not fit the depth allocation, a single dispatch
-	   with uPass 2 walks every triangle instead. */
+	   double-dispatch rides the pixel-ordered binning (0 = scatter bin pass,
+	   one lane per triangle on a ceil(ntris/256) grid, atomicOr'ing candidate
+	   bits into the bin buffer; 1 = ordered colour walk on the pixel-tile
+	   grid); when the bin buffer would not fit or could not be allocated, a
+	   single dispatch with uPass 2 walks every triangle instead. */
 	uint32_t p0[64], p1[64];
 	const uint32_t *rparams = (const uint32_t *)unif + split;
 	int dual = 0;
+	/* Scatter binning applies ONLY to the GLES pixel-ordered texcol kernel,
+	   identified by the uScatter marker uniform right after uPass (runif ==
+	   reserved+2; the serializer guarantees that layout): that kernel never
+	   depth-tests, so binding 2 is pure bin storage and the daemon substitutes
+	   its own zeroed bin buffer.  Older GLES builds (uPass last, runif ==
+	   reserved+1) keep the legacy per-tile GATHER bin pass on the pixel grid
+	   in the client depth slot, and the Vulkan pix_ord kernel (uDispatchOffset
+	   after uPass, runif == reserved+3) does too — a depth-tested Vulkan draw
+	   must NOT lose its depth. */
+	int scatter = (kind == 7u && runif == b->reserved + 2u);
 	if(kind == 6u || kind == 7u) {
 		if(runif == 0 || b->reserved >= runif)
 			goto done;
@@ -739,9 +760,58 @@ static int32_t bsp_g3d_draw_v2(int32_t prog_handle, ewokos_addr_t fb_phy,
 			uint64_t tiles = (uint64_t)((w + 15) / 16) *
 				(uint64_t)((h + 15) / 16);
 			uint64_t chunks = (ntris + 2047u) / 2048u;
-			if(tiles * 64u * chunks * 4u <= z_bytes) {
+			int bin_ready;
+			if(scatter) {
+				/* Scatter bin pass only SETS bits (atomicOr), so the
+				   daemon-owned bin buffer starts zeroed every draw:
+				   cached memset + clean + dsb ahead of the batch.
+				   Layout: tiles*(64*chunks) mask words + tiles
+				   summary words; chunks capped at 32 (one summary
+				   bit each).  Too big / alloc failure -> uPass 2. */
+				bin_ready = 0;
+				if(chunks <= 32u) {
+					uint64_t bin_bytes = tiles * (64u * chunks + 1u) * 4u;
+					if(bin_bytes <= M4_G3D_BIN_MAX) {
+						if(bin_bytes > g_bin_cap) {
+							if(g_bin_cpu != NULL) {
+								dma_free((ewokos_addr_t)(uintptr_t)g_bin_cpu);
+								g_bin_cpu = NULL;
+								g_bin_phy = 0;
+								g_bin_cap = 0;
+							}
+							uint32_t want = (uint32_t)((bin_bytes +
+										0x1fffffu) & ~0x1fffffu);
+							ewokos_addr_t va = dma_alloc_cached(want);
+							if(va) {
+								g_bin_cpu = (uint8_t*)(uintptr_t)va;
+								g_bin_phy = dma_phy_addr(va);
+								g_bin_cap = want;
+							}
+						}
+						if(g_bin_cpu != NULL) {
+							memset(g_bin_cpu, 0, (size_t)bin_bytes);
+							(void)sys_cache_op(g_bin_cpu,
+									(uint32_t)bin_bytes, SYS_CACHE_OP_CLEAN);
+							__asm__ volatile("dsb sy" ::: "memory");
+							bin_ready = 1;
+						}
+					}
+				}
+			} else {
+				/* Legacy gather bin pass (old GLES builds and Vulkan
+				   pix_ord) in the client depth slot: it publishes every
+				   word, so no zeroing is needed there. */
+				bin_ready = (tiles * 64u * chunks * 4u <= z_bytes);
+			}
+			if(bin_ready) {
 				p0[b->reserved] = 0u;
 				p1[b->reserved] = 1u;
+				if(scatter) {
+					/* uScatter marker (reserved+1): enables the colour
+					   pass's per-tile summary skip. */
+					p0[b->reserved + 1u] = 1u;
+					p1[b->reserved + 1u] = 1u;
+				}
 				dual = 1;
 			} else {
 				p0[b->reserved] = 2u;
@@ -755,6 +825,15 @@ static int32_t bsp_g3d_draw_v2(int32_t prog_handle, ewokos_addr_t fb_phy,
 	jobs[1].res_va[0] = fb_va;
 	jobs[1].res_va[1] = vout_va;
 	jobs[1].res_va[2] = z_va;
+	if(dual && scatter) {
+		/* The scatter kernel bins into the daemon-owned buffer, not
+		   the client depth slot (too small for large draws); jobs[2]
+		   inherits the binding through the copy below. */
+		uint64_t bin_va = m4_kllm_bind(M4_KLLM_VA_BIN, g_bin_phy, g_bin_cap);
+		if(!bin_va)
+			goto done;
+		jobs[1].res_va[2] = bin_va;
+	}
 	for(uint32_t i = 0; i < rk->resource_count; i++) {
 		uint32_t rb = rk->resource_binding[i];
 		if(rb >= 4u)
@@ -765,6 +844,13 @@ static int32_t bsp_g3d_draw_v2(int32_t prog_handle, ewokos_addr_t fb_phy,
 		jobs[2] = jobs[1];
 		jobs[2].params = p1;
 		njobs = 3;
+		if(scatter) {
+			/* Scatter bin pass runs one lane per triangle: its grid
+			   is ceil(ntris/256) x 1 while the colour pass (jobs[2])
+			   keeps the pixel-tile grid copied above. */
+			jobs[1].gx = (ntris + 255u) / 256u;
+			jobs[1].gy = 1;
+		}
 	}
 	int rc = agx_dispatch_kllm(jobs, njobs);
 	if(rc != AGX_OK) {

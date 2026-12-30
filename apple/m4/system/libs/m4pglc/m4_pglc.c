@@ -755,22 +755,31 @@ uint32_t pglc_program_serialize(const struct pglc_program *main_prog,
 				return 0;
 		} else {
 			/* kind 7 (pixel-ordered, two-pass tiled binning): raster
-			 * is 16x16 with one lane per pixel; geom_tpw 0 makes the
-			 * daemon launch the pixel grid.  Record the uPass dword
-			 * offset so the daemon can dispatch the bin pass (0) and
-			 * the colour pass (1) separately. */
+			 * is 16x16; geom_tpw 0 marks the pixel-grid colour pass.
+			 * Record the uPass dword offset so the daemon can dispatch
+			 * the bin pass (0) and the colour pass (1) separately.  The
+			 * GLES scatter kernel carries a uScatter marker right after
+			 * uPass (the daemon gates its triangle-grid bin pass on that
+			 * layout); enforce it here so the count-based gate is sound.
+			 * Older gather-only builds (uPass last) and the Vulkan kernel
+			 * (uDispatchOffset after uPass) keep the legacy pixel-grid
+			 * bin pass. */
 			if (opts->geom_tpw != 0u ||
 			    r->sh.profile.local_size[0] != 16 ||
 			    r->sh.profile.local_size[1] != 16 ||
 			    r->sh.profile.local_size[2] != 1)
 				return 0;
+			uint32_t scatter_off = 0xffffffffu;
 			for (uint32_t i = 0; i < r->sh.num_uniforms; i++) {
-				if (strcmp(r->sh.uniforms[i].name, "uPass") == 0) {
+				if (strcmp(r->sh.uniforms[i].name, "uPass") == 0)
 					reserved = r->sh.uniforms[i].dword_offset;
-					break;
-				}
+				else if (strcmp(r->sh.uniforms[i].name, "uScatter") == 0)
+					scatter_off = r->sh.uniforms[i].dword_offset;
 			}
 			if (reserved >= r->sh.uniform_blob_dwords)
+				return 0;
+			if (scatter_off != 0xffffffffu &&
+			    scatter_off != reserved + 1u)
 				return 0;
 		}
 		if (!m4_v2_ssbo_set(x, 2) || !m4_v2_ssbo_set(r, 3))
