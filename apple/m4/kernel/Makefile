@@ -1,13 +1,25 @@
-# Apple M4 Mac mini kernel build.
+# Apple M4 family kernel build, shared by both SKUs.
+# Select the board with SKU=macmini|macbookpro (or HW=m4|macbookpro.m4);
+# objects are keyed by MACHINE ($(HW) + variant) so the two boards never
+# share a .o, and the images land in skus/<sku>/build/kernel/.
+include ../skus/sku.mk
+# The kernel is freestanding: drop the userspace SDK flags that the SKU
+# make.inc appends for system modules.  config.mk, make.bsp and the platform
+# make.rule supply everything the kernel needs.
+CFLAGS =
+CXXFLAGS =
+LDFLAGS =
+
 KERNEL_DIR := $(dir $(abspath $(lastword $(MAKEFILE_LIST))))
 include config.mk
 
 LDS = mkos.lds.S
 
-CFLAGS += -I../include
+CFLAGS += -I$(SKU_INC_DIR) $(SKU_CFLAGS)
 
-OS_IMG = kernel$(KERNEL_VARIANT).bin
-OS_ELF = kernel$(KERNEL_VARIANT).elf
+KERNEL_OUT = ../skus/$(SKU)/build/kernel
+OS_IMG = $(KERNEL_OUT)/kernel$(KERNEL_VARIANT).bin
+OS_ELF = $(KERNEL_OUT)/kernel$(KERNEL_VARIANT).elf
 
 # Direct-map VA window (not a RAM cap): covers the real DRAM span above 1TiB
 # with headroom; actual allocable top comes from the UEFI memory map.
@@ -17,11 +29,7 @@ else
 ARCH_CFLAGS = -Wa,-march=armv8-a -DMAX_USABLE_MEM_SIZE='(16ull*GB)'
 endif
 
-ifeq ($(ewokos),)
-ewokos := $(shell cd $(KERNEL_DIR)/../../../.. && pwd)
-endif
 EWOKOS_ROOT_DIR = $(ewokos)
-FINAL_SYS_DIR = ../system
 
 ARCH_LD_FLAGS = --defsym=start_address=$(LOAD_ADDRESS)
 ifeq ($(PAGE_SIZE),16k)
@@ -37,12 +45,16 @@ include $(EWOKOS_ROOT_DIR)/kernel/platform/${ARCH}/make.rule
 
 ARCH_LD_FLAGS += --defsym=phys_base=$(RAM_BASE)
 
+$(OS_IMG): | $(KERNEL_OUT)
+$(KERNEL_OUT):
+	mkdir -p $@
+
 .PHONY: all asm run clean
 
 all: $(OS_IMG)
 
 asm:
-	$(OBJDUMP) -D $(OS_ELF) > kernel.asm
+	$(OBJDUMP) -D $(OS_ELF) > $(KERNEL_OUT)/kernel.asm
 
 run:
-	@echo "Apple M4 Mac mini is a real board: deploy via the EFI loader on the ESP."
+	@echo "Apple M4 boards are real hardware: deploy via the EFI loader on the ESP."

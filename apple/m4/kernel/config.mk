@@ -1,4 +1,5 @@
-#----- Apple M4 Mac mini (Mac16,10 / J773g / T8132) -----
+#----- Apple M4 family (T8132): Mac mini (Mac16,10) / MacBook Pro (Mac16,1) -----
+# HW (m4 / macbookpro.m4) comes from the SKU make.inc through ../skus/sku.mk.
 ARCH        = aarch64
 ARCH_VER    = v8
 
@@ -19,8 +20,8 @@ endif
 QEMU_MACHINE = apple-m4
 
 # Real-board kernel defaults to 10-core SMP (kernel.bin); `make SMP=no` still
-# produces the single-core kernel_up.bin variant in m4_up.  The offline QEMU
-# validation variant keeps the UP build unless explicitly overridden.
+# produces the single-core kernel_up.bin variant in $(HW)_up.  The offline
+# QEMU validation variant keeps the UP build unless explicitly overridden.
 ifeq ($(TEST_QEMU),1)
 SMP=no
 endif
@@ -30,13 +31,13 @@ endif
 CFLAGS += -DAPPLE_M4_BOARD
 CFLAGS += -DAPPLE_M4_LOAD_ADDRESS=$(LOAD_ADDRESS)
 ifeq ($(TEST_QEMU),1)
-MACHINE = m4_qemu
+MACHINE = $(HW)_qemu
 KERNEL_VARIANT = _qemu
 else ifeq ($(SMP),no)
-MACHINE = m4_up
+MACHINE = $(HW)_up
 KERNEL_VARIANT = _up
 else
-MACHINE = m4
+MACHINE = $(HW)
 KERNEL_VARIANT =
 endif
 

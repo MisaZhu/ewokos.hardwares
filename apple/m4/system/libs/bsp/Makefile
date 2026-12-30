@@ -1,4 +1,9 @@
-include ../../make.inc
+# Shared libbsp build for both SKUs.  Most backends are SKU-private (board
+# wiring differs); the common DART/PCIe/eth/ANE plumbing lives in the shared
+# pool and resolves through VPATH.  SKU differences are knobs from make.inc:
+#   BSP_SKU_OBJS       - SKU-only backends (mini: bsp_m4_kllm; mbp: sdhci+smc)
+#   BSP_DISPLAYD_EXTRA - extra displayd-derived objects (mbp: smc)
+include ../../../skus/sku.mk
 SYS_DIR=$(ewokos)/system
 include $(SYS_DIR)/platform/$(ARCH)/make.rule
 
@@ -12,54 +17,58 @@ CFLAGS += -I $(SYS_DIR)/basic/libc/libewoksys/ewoksys/include \
 	-I $(SYS_DIR)/basic/libs/gpio/include \
 	-I $(SYS_DIR)/gui/libs/usb/include \
 	-I $(SYS_DIR)/gui/libs/hid/include \
-	-I $(MAKEINC_DIR)/../include \
-	-I ../../drivers/displayd \
+	-I $(SKU_INC_DIR) \
+	$(call m4inc,system/drivers/displayd) \
+	$(call m4inc,system/drivers/displayd/dcp) \
 	-I $(SYS_DIR)/gui/libs/g2dclient/include \
 	-I $(SYS_DIR)/gui/libs/bt/include \
-	-I ../agx/include \
-	-I include -I $(TARGET_DIR)/include -std=gnu11
+	$(call m4inc,system/libs/agx/include) \
+	$(call m4inc,system/libs/bsp/include) \
+	$(call m4inc,system/libs/bsp/src) \
+	-I $(TARGET_DIR)/include -std=gnu11 $(SKU_CFLAGS)
 
-LIB_BSP_OBJS = $(ARCH)/src/bsp_init.o \
-	$(ARCH)/src/bsp_bootfs.o \
-	$(ARCH)/src/bsp_sd.o \
-	$(ARCH)/src/bsp_nvme.o \
-	$(ARCH)/src/bsp_gpio.o \
-	$(ARCH)/src/bsp_dart_pt.o \
-	$(ARCH)/src/bsp_dart_hw.o \
-	$(ARCH)/src/bsp_m4_dart_shared.o \
-	$(ARCH)/src/bsp_pci.o \
-	$(ARCH)/src/bsp_eth.o \
-	$(ARCH)/src/bsp_eth_virtio.o \
-	$(ARCH)/src/xhci.o \
-	$(ARCH)/src/dwc3.o \
-	$(ARCH)/src/bsp_usb.o \
-	$(ARCH)/src/bsp_usbbt_stub.o \
-	$(ARCH)/src/bsp_bt.o \
-	$(ARCH)/src/bsp_sart.o \
-	$(ARCH)/src/bsp_m4_rtkit_support.o \
-	$(ARCH)/src/m4_plat.o \
-	$(ARCH)/src/m4_dart.o \
-	$(ARCH)/src/adt_stub.o \
-	$(ARCH)/src/kboot_stub.o \
-	$(ARCH)/src/iova.o \
-	$(ARCH)/src/asc.o \
-	$(ARCH)/src/rtkit.o \
-	$(ARCH)/src/bsp_g2d.o \
-	$(ARCH)/src/bsp_g3d.o \
-	$(ARCH)/src/bsp_m4_kllm.o \
-	$(ARCH)/src/bsp_ane.o \
-	$(ARCH)/src/bsp_cl.o \
-	$(ARCH)/src/bsp_i2c.o \
-	$(ARCH)/src/bsp_cs42l84.o \
-	$(ARCH)/src/bsp_tas2764.o \
-	$(ARCH)/src/bsp_spmi.o \
-	$(ARCH)/src/bsp_usbpd.o \
-	$(ARCH)/src/bsp_aop.o \
-	$(ARCH)/src/bsp_admac.o \
-	$(ARCH)/src/bsp_usbc.o \
-	$(ARCH)/src/bsp_acio.o \
-	$(ARCH)/src/afk.o \
-	$(ARCH)/src/parser.o
+OBJDIR = $(SKU_OBJ_ROOT)/libs/bsp
+VPATH = $(SKU_SYSTEM)/libs/bsp:$(M4_SYSTEM)/libs/bsp:$(SKU_SYSTEM)/drivers/displayd:$(M4_SYSTEM)/drivers/displayd
+
+# displayd-derived objects (m4_plat/m4_dart/adt_stub/... resolve through
+# VPATH into the displayd dirs; parser comes from displayd/dcp).
+DISPLAYD_SRCS = m4_plat m4_dart adt_stub kboot_stub iova asc rtkit afk $(BSP_DISPLAYD_EXTRA)
+
+LIB_BSP_OBJS = $(addprefix $(OBJDIR)/src/, \
+	bsp_init.o \
+	bsp_bootfs.o \
+	bsp_sd.o \
+	bsp_nvme.o \
+	bsp_gpio.o \
+	bsp_dart_pt.o \
+	bsp_dart_hw.o \
+	bsp_m4_dart_shared.o \
+	bsp_pci.o \
+	bsp_eth.o \
+	bsp_eth_virtio.o \
+	xhci.o \
+	dwc3.o \
+	bsp_usb.o \
+	bsp_usbbt_stub.o \
+	bsp_bt.o \
+	bsp_sart.o \
+	bsp_m4_rtkit_support.o \
+	$(patsubst %,%.o,$(DISPLAYD_SRCS)) \
+	parser.o \
+	bsp_g2d.o \
+	bsp_g3d.o \
+	bsp_ane.o \
+	bsp_cl.o \
+	bsp_i2c.o \
+	bsp_cs42l84.o \
+	bsp_tas2764.o \
+	bsp_spmi.o \
+	bsp_usbpd.o \
+	bsp_aop.o \
+	bsp_admac.o \
+	bsp_usbc.o \
+	bsp_acio.o) \
+	$(addprefix $(OBJDIR)/,$(BSP_SKU_OBJS))
 
 BSP = $(TARGET_DIR)/lib/libbsp.a
 
@@ -67,15 +76,22 @@ $(BSP): $(LIB_BSP_OBJS) $(BUILD_DIR)/lib/libagx.a
 	@mkdir -p $(TARGET_DIR)/lib
 	$(AR) rcs $(BSP) $(LIB_BSP_OBJS) $(BUILD_DIR)/lib/libagx.a
 	mkdir -p $(TARGET_DIR)/include
-	cp -r include/* $(TARGET_DIR)/include
+	@for d in $(M4_SYSTEM)/libs/bsp/include $(SKU_SYSTEM)/libs/bsp/include; do \
+		if [ -d $$d ]; then cp -r $$d/* $(TARGET_DIR)/include/; fi; \
+	done
 
-$(ARCH)/src/m4_plat.o $(ARCH)/src/m4_dart.o $(ARCH)/src/adt_stub.o \
-$(ARCH)/src/kboot_stub.o $(ARCH)/src/iova.o $(ARCH)/src/asc.o $(ARCH)/src/rtkit.o \
-$(ARCH)/src/afk.o: $(ARCH)/src/%.o: ../../drivers/displayd/%.c
+$(OBJDIR)/%.o: %.c
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(ARCH)/src/parser.o: $(ARCH)/src/%.o: ../../drivers/displayd/dcp/%.c
+# displayd-derived objects: the source sits flat in the displayd dirs, not
+# under bsp/src, so map them explicitly (VPATH resolves SKU-first).
+DISPLAYD_OBJS = $(addprefix $(OBJDIR)/src/,$(patsubst %,%.o,$(DISPLAYD_SRCS)))
+$(DISPLAYD_OBJS): $(OBJDIR)/src/%.o: %.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(OBJDIR)/src/parser.o: dcp/parser.c
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c $< -o $@
 

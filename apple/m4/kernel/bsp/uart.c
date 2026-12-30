@@ -14,7 +14,8 @@
  *      SetVariable + the identity-mapped RuntimeServices, giving a persistent
  *      remote-readable boot log without a serial port.
  *
- * The framebuffer is the only interactive channel on the Mac mini; EFI vars
+ * The framebuffer is the only interactive channel on these boards (no
+ * external debug header); EFI vars
  * are the crash breadcrumb that survives a watchdog reset into the next boot.
  */
 

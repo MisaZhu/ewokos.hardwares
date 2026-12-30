@@ -1,7 +1,8 @@
 /*
- * EwokOS AArch64 linker script for the Apple M4 Mac mini.
+ * EwokOS AArch64 linker script for the Apple M4 family (Mac mini / MacBook
+ * Pro, T8132).
  *
- * DRAM starts at 0x10001384000 (above 1TiB):
+ * DRAM starts at 0x10001384000 (above 1TiB), shared by both SKUs:
  *   - .init is linked at its physical load address (0x10011384000) so the
  *     pre-MMU code works unchanged;
  *   - the rest of the kernel is linked in the high half at

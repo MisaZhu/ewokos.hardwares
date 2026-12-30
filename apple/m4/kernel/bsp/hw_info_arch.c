@@ -65,7 +65,11 @@ void sys_info_init_arch(void) {
             _sys_info.machine[i] = _bi.model[i];
         _sys_info.machine[i] = 0;
     } else {
+#ifdef APPLE_M4_MACBOOKPRO
+        strcpy(_sys_info.machine, "Apple MacBook Pro (M4, 2024)");
+#else
         strcpy(_sys_info.machine, "Apple Mac mini (M4, 2024)");
+#endif
     }
     strcpy(_sys_info.arch, "aarch64");
 
@@ -121,6 +125,8 @@ void sys_info_init_arch(void) {
         memcpy(pd.bt_mac, _bi.bt_mac, 6);
         pd.eth_pci_bus = _bi.eth_pci_bus;
         pd.eth_pci_bus_end = _bi.eth_pci_bus_end;
+        pd.dtb_addr = _bi.dtb_addr;
+        pd.dtb_size = (uint32_t)_bi.dtb_size;
     }
     memcpy(_sys_info.platform_data, &pd,
             sizeof(pd) < PLATFORM_DATA_SIZE ? sizeof(pd) : PLATFORM_DATA_SIZE);
@@ -300,6 +306,13 @@ static uint32_t memory_exclusions(apple_m4_mem_range_t* ex) {
     ADD_EXCL(APPLE_M4_KERNEL_PHYS,
             V2P(KMALLOC_BOOT_END) > APPLE_M4_KERNEL_PHYS ?
             V2P(KMALLOC_BOOT_END) - APPLE_M4_KERNEL_PHYS : 0);
+    if (_bi_valid && _bi.dtb_addr && _bi.dtb_size)
+        ADD_EXCL(_bi.dtb_addr, _bi.dtb_size);
+#ifdef APPLE_M4_MACBOOKPRO
+#ifndef APPLE_M4_QEMU_TEST
+    ADD_EXCL(APPLE_M4_FLASH_PHYS, APPLE_M4_FLASH_SIZE);
+#endif
+#endif
     if (_bi_valid) {
         for (uint32_t i = 0; i < _bi.resv_count && i < APPLE_M4_MAX_RESV; i++)
             ADD_EXCL(_bi.resv[i].base, _bi.resv[i].size);
@@ -360,7 +373,15 @@ int32_t arch_map_allocable_pages(page_dir_entry_t* vm) {
     if (!memory_map_valid()) {
         return -1;
     }
+#ifdef APPLE_M4_MACBOOKPRO
+    /* The reclaimed prefix below the kernel core is already linearly mapped
+       by set_kernel_vm() (KERNEL_BASE..kernel image end). Map only from the
+       core top so this pass cannot overwrite special kernel-core PTEs such
+       as the user-accessible vsyscall page. */
+    ewokos_addr_t base = V2P(KMALLOC_BOOT_END);
+#else
     ewokos_addr_t base = _sys_info.allocable_phy_mem_base;
+#endif
     ewokos_addr_t top = _sys_info.allocable_phy_mem_top;
     for (uint32_t m = 0; m < _bi.memmap_count; m++) {
         uint64_t db, dt;
@@ -383,6 +404,21 @@ void arch_kernel_core_range(ewokos_addr_t* base, ewokos_addr_t* top) {
     *base = APPLE_M4_BOOTINFO_PHYS;
     *top = V2P(KMALLOC_BOOT_END);
 }
+
+#ifdef APPLE_M4_MACBOOKPRO
+/*
+ * The fixed kernel load address sits 256 MiB above RAM_BASE, leaving the
+ * prefix below the core as ordinary System RAM (Apple DT memory node starts
+ * at RAM_BASE; UEFI marks only the flash/reserved holes non-usable). The weak
+ * default starts the heap after KMALLOC_BOOT_END, which silently dropped
+ * that prefix as a "hand-off gap" (255.9 MiB). Start at RAM_BASE and let
+ * memory_exclusions() carve out the kernel core, bootinfo/EFI_IO, ramdisk,
+ * firmware fb, DT/flash reservations and UEFI resv[] entries.
+ */
+ewokos_addr_t arch_allocable_phy_base(void) {
+    return _sys_info.phy_offset;
+}
+#endif
 
 ewokos_addr_t arch_allocable_pt_span(void) {
     return _sys_info.total_usable_mem_size;

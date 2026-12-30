@@ -1,5 +1,6 @@
-# hardwares/apple/m4/system/libs/agxcompiler - the Apple9 GPU compute compiler
-# (vendored GravityLinux engine + FE glue + launch-blob synthesis).
+# apple/m4/system/libs/agxcompiler - the Apple9 GPU compute compiler
+# (vendored GravityLinux engine + FE glue + launch-blob synthesis), shared
+# by both SKUs (the engine is board-independent).
 #
 # What is here: the GravityLinux Apple9 compute engine (src/asahi/compiler,
 # see VENDORED.txt for the pin + the 2 documented FE-compat patches), the
@@ -19,9 +20,9 @@
 #     OBJDIR=<out>/backend LIB=<out>/libbackend.a CC=clang ...
 # Command-line OBJDIR/LIB/CC/CFLAGS override the device defaults below, the
 # same mechanism the raspi5 v3dcompiler host flow uses.  The device mode
-# (plain `make`, SDK toolchain from make.inc) produces libagxcompiler.a for
+# (plain `make`, SDK toolchain from sku.mk) produces libagxcompiler.a for
 # any on-device compiler consumer; the m4 BSP image path does not need it.
-include ../../make.inc
+include ../../../skus/sku.mk
 SYS_DIR=$(ewokos)/system
 include $(SYS_DIR)/platform/$(ARCH)/make.rule
 
@@ -34,7 +35,7 @@ PGLC_FE_DIR ?= $(ewokos)/projects/opengl/libs/gles/pglcompiler
 LIB ?= $(TARGET_DIR)/lib/libagxcompiler.a
 
 PORT_DIR = port
-OBJDIR   = $(ARCH)
+OBJDIR   = $(SKU_OBJ_ROOT)/libs/agxcompiler
 
 AC = src/asahi/compiler
 
@@ -69,7 +70,7 @@ AGX_FORCEINC = -include $(PORT_DIR)/mesa_config.h
 # mismatch leaves undefined nir_validate_* references at link).  -std=gnu11
 # appended LAST overrides make.rule's -std=c99.  The glue is C, not C++:
 # agx_nir_options is a C99 designated-initializer static const.
-CFLAGS := $(AGX_INC) $(AGX_FORCEINC) $(CFLAGS) -w -DNDEBUG -std=gnu11
+CFLAGS := $(AGX_INC) $(AGX_FORCEINC) $(CFLAGS) $(SKU_CFLAGS) -w -DNDEBUG -std=gnu11
 
 # === sources ================================================================
 # Engine: every .c except agx_nir_lower_texture.c (graphics texture lowering,

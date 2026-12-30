@@ -1,12 +1,7 @@
-# Build outputs for the Apple M4 machine (same discipline as qcom/8gen3).
-/kernel/kernel*.bin
-/kernel/kernel*.elf
-/efi/*.o
-/efi/*.elf
-/efi/*.EFI
-/efi/*.fd
-/efi/*.BIN
-/efi/*.IMG
-/efi/build/
-/system/build_aarch64/
+# Build outputs for the Apple M4 family: everything lands in the per-SKU
+# build trees (kernel/efi objects, initramfs staging, final rootfs).
+/skus/*/build/
+/skus/*/build_aarch64/
 /firmware/
+__pycache__/
+*.pyc

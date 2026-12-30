@@ -6,7 +6,8 @@
 #include "apple_m4_platform.h"
 
 /*
- * Apple M4 Mac mini (Mac16,10 / J773g / T8132) hardware map.
+ * Apple M4 (T8132) hardware map, shared by the Mac mini (Mac16,10 / J773g)
+ * and the MacBook Pro (Mac16,1 / J604AP).
  *
  * Boot chain: m1n1 -> U-Boot EFI -> \EFI\BOOT\BOOTAA64.EFI ->
  * \EFI\EWOKOS\KERNEL.BIN copied to APPLE_M4_KERNEL_PHYS.

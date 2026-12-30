@@ -1,4 +1,4 @@
-include ../../make.inc
+include ../../../skus/sku.mk
 SYS_DIR=$(ewokos)/system
 include $(SYS_DIR)/platform/$(ARCH)/make.rule
 
@@ -6,27 +6,33 @@ BUILD_DIR = $(SYS_DIR)/build_$(ARCH)/$(HW)
 TARGET_DIR = $(BUILD_DIR)/rootfs
 TARGET = $(TARGET_DIR)/drivers/$(HW)/wland
 
-BASE_CFLAGS = $(CFLAGS) -I. -I $(BUILD_DIR)/include -I $(SYS_DIR)/network/libs/socket/include
+OBJDIR = $(SKU_OBJ_ROOT)/drivers/wlan
+VPATH = $(SKU_SYSTEM)/drivers/wlan:$(M4_SYSTEM)/drivers/wlan:$(SKU_SYSTEM)/drivers/displayd:$(M4_SYSTEM)/drivers/displayd
+
+CFLAGS += $(SKU_CFLAGS)
+BASE_CFLAGS = $(CFLAGS) $(call m4inc,system/drivers/wlan) \
+        -I $(BUILD_DIR)/include -I $(SYS_DIR)/network/libs/socket/include
 LDFLAGS = -L $(BUILD_DIR)/lib
 
 WLAN_OBJS = \
-	$(ARCH)/main.o \
-	$(ARCH)/m4_wifi.o \
-	$(ARCH)/m4_wlan_fw.o \
-	$(ARCH)/brcm/command.o \
-	$(ARCH)/utils/config.o \
-	$(ARCH)/utils/log.o \
-	$(ARCH)/utils/utils.o \
-	$(ARCH)/utils/pbkdf2.o \
-	$(ARCH)/utils/skb.o \
-	$(ARCH)/plat_smc.o \
-	$(ARCH)/plat_asc.o \
-	$(ARCH)/plat_rtkit.o \
-	$(ARCH)/plat_m4_plat.o \
-	$(ARCH)/plat_m4_dart.o \
-	$(ARCH)/plat_adt_stub.o \
-	$(ARCH)/plat_kboot_stub.o \
-	$(ARCH)/plat_iova.o
+	$(OBJDIR)/main.o \
+	$(OBJDIR)/m4_wifi.o \
+	$(OBJDIR)/m4_wlan_fw.o \
+	$(OBJDIR)/brcm/command.o \
+	$(OBJDIR)/utils/config.o \
+	$(OBJDIR)/utils/log.o \
+	$(OBJDIR)/utils/utils.o \
+	$(OBJDIR)/utils/pbkdf2.o \
+	$(OBJDIR)/utils/skb.o \
+	$(OBJDIR)/plat_smc.o \
+	$(OBJDIR)/plat_asc.o \
+	$(OBJDIR)/plat_rtkit.o \
+	$(OBJDIR)/plat_m4_plat.o \
+	$(OBJDIR)/plat_m4_dart.o \
+	$(OBJDIR)/plat_adt_stub.o \
+	$(OBJDIR)/plat_kboot_stub.o \
+	$(OBJDIR)/plat_iova.o
+PLAT_OBJS = $(filter $(OBJDIR)/plat_%,$(WLAN_OBJS))
 
 $(TARGET): $(WLAN_OBJS) $(BUILD_DIR)/lib/libewoksys.a \
 		$(BUILD_DIR)/lib/libbsp.a $(BUILD_DIR)/lib/libtinyjson.a
@@ -34,26 +40,20 @@ $(TARGET): $(WLAN_OBJS) $(BUILD_DIR)/lib/libewoksys.a \
 	$(LD) -Ttext=100 $(WLAN_OBJS) -o $@ $(LDFLAGS) -ltinyjson $(BSP_LFLAGS) $(EWOK_LIBC)
 	@mkdir -p $(TARGET_DIR)/etc/wlan
 	@if [ ! -f $(TARGET_DIR)/etc/wlan/network.json ]; then \
-		cp network.json $(TARGET_DIR)/etc/wlan/; \
+		cp $(call m4src,system/drivers/wlan/network.json) $(TARGET_DIR)/etc/wlan/; \
 	fi
 	@chmod 0777 $(TARGET_DIR)/etc/wlan
 	@chmod 0666 $(TARGET_DIR)/etc/wlan/network.json
 
-$(ARCH)/%.o: %.c
+$(OBJDIR)/%.o: %.c
 	@mkdir -p $(dir $@)
 	$(CC) $(BASE_CFLAGS) -c $< -o $@
 
-$(ARCH)/brcm/%.o: brcm/%.c
-	@mkdir -p $(dir $@)
-	$(CC) $(BASE_CFLAGS) -c $< -o $@
+# displayd-derived platform objects (smc/asc/rtkit/... resolve through VPATH).
+PLAT_CFLAGS = $(CFLAGS) -I $(BUILD_DIR)/include \
+        $(call m4inc,system/drivers/displayd) $(call m4inc,kernel/bsp) -std=gnu11
 
-$(ARCH)/utils/%.o: utils/%.c
-	@mkdir -p $(dir $@)
-	$(CC) $(BASE_CFLAGS) -c $< -o $@
-
-PLAT_CFLAGS = $(CFLAGS) -I $(BUILD_DIR)/include -I../displayd -I../../../kernel/bsp -std=gnu11
-
-$(ARCH)/plat_%.o: ../displayd/%.c
+$(PLAT_OBJS): $(OBJDIR)/plat_%.o: %.c
 	@mkdir -p $(dir $@)
 	$(CC) $(PLAT_CFLAGS) -c $< -o $@
 

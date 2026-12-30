@@ -1,6 +1,8 @@
 /*
  * apple_m4_platform.h - shared constants and hand-off structures for the
- * Apple M4 Mac mini (Mac16,10 / J773g / T8132) port.
+ * Apple M4 family (T8132): Mac mini (Mac16,10 / J773g) and MacBook Pro
+ * 14-inch (Mac16,1 / J604AP).  APPLE_M4_MACBOOKPRO selects the few
+ * board-specific values; everything else is the shared T8132 baseline.
  *
  * Included by both the UEFI loader (efi/) and the EwokOS kernel (kernel/).
  * Keep in sync with the captured device tree / memory map documented in
@@ -66,6 +68,14 @@ extern "C" {
  * and fails closed (arms the watchdog and returns to Linux) otherwise.
  */
 #define APPLE_M4_KERNEL_PHYS       (APPLE_M4_RAM_BASE + 0x10000000ULL)
+/*
+ * The 256 MiB prefix below the fixed kernel load address is ordinary System
+ * RAM in Apple's DT memory node and the UEFI map (only the SPI flash window
+ * below is DT-reserved); on the MacBook Pro it is reclaimed by
+ * arch_allocable_phy_base().
+ */
+#define APPLE_M4_FLASH_PHYS        0x1000290c000ULL
+#define APPLE_M4_FLASH_SIZE        0x70000ULL
 #define APPLE_M4_BOOTINFO_PHYS     (APPLE_M4_KERNEL_PHYS - 0x10000ULL)
 #define APPLE_M4_BOOTINFO_SIZE     0x10000ULL
 /* Dedicated identity page for UEFI RuntimeServices call arguments (SetVariable
@@ -89,7 +99,7 @@ extern "C" {
 #define APPLE_M4_WDT_SIZE          0x4000ULL
 #define APPLE_M4_WDT_REF_HZ        24000000ULL
 
-/* Apple S5L UART (no external debug header on the Mac mini). */
+/* Apple S5L UART (no external debug header on these boards). */
 #define APPLE_M4_UART_PHYS         0x3ad200000ULL
 #define APPLE_M4_UART_SIZE         0x1000ULL
 #define APPLE_M4_UART_IRQ          1046u
@@ -104,7 +114,12 @@ extern "C" {
 #define APPLE_M4_WDT_WIN_OFF       0x00200000ULL
 #define APPLE_M4_UART_WIN_OFF      0x00300000ULL
 #define APPLE_M4_FB_WIN_OFF        0x00400000ULL
+#ifdef APPLE_M4_MACBOOKPRO
+/* 14" MacBook Pro panel 3024x1964x4 is ~24 MiB; 28 MiB fits before scratch at 0x02000000. */
+#define APPLE_M4_FB_MAX_SIZE       (28ULL * 1024 * 1024)
+#else
 #define APPLE_M4_FB_MAX_SIZE       (16ULL * 1024 * 1024)
+#endif
 
 /* ---- Apple AGX GPU (M4 T8132 / G16G) hardware windows ---------------- */
 #define APPLE_M4_GPU_SGX_PHYS      0x300000000ULL
@@ -292,6 +307,9 @@ typedef struct {
     uint8_t bt_mac[6];
     uint8_t eth_pci_bus;
     uint8_t eth_pci_bus_end;
+    uint64_t dtb_addr;
+    uint32_t dtb_size;
+    uint32_t _pad_dtb;
 } apple_m4_platform_data_t;
 
 /* ---- kernel-internal helpers (implemented in kernel/bsp) -------------- */

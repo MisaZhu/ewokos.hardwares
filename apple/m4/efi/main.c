@@ -1,22 +1,27 @@
 /*
- * Apple M4 Mac mini UEFI boot loader (EFI/BOOT/BOOTAA64.EFI).
+ * Apple M4 family UEFI boot loader (EFI/BOOT/BOOTAA64.EFI), shared by the
+ * Mac mini (Mac16,10 / J773g) and MacBook Pro (Mac16,1 / J604AP) SKUs.
+ * APPLE_M4_MACBOOKPRO selects the board-specific bits.
  *
- * Default boot is permanently EwokOS.  The optional request marker
+ * Boot is permanently EwokOS.  On the Mac mini an optional request marker
  * (\EFI\EWOKOS\request) selects a boot target before the marker is consumed
  * and rewritten to "cleared\n":
  *   - "ewokos\n" -> boot EwokOS;
  *   - "linux\n"  -> chainload the original GRUB (\EFI\BOOT\grubaa64.efi)
  *                    for the maintenance environment;
  *   - absent/other -> boot EwokOS.
+ * The MacBook Pro consults no ESP marker or boot selection.
  *
  * On the EwokOS path:
  *   - load KERNEL.BIN and INITRAMFS.IMG from the ESP (\EFI\EWOKOS\);
  *   - collect GOP framebuffer, UEFI memory map, device tree model and
  *     runtime services pointers into the bootinfo page;
  *   - ExitBootServices, then in jump_no_mmu disable MMU/caches and jump to
- *     the kernel .init entry. The boot chain's WD1 guard (60s) is left
- *     armed and powerd pings it; the loader itself only programs WD1 for
- *     explicit fatal resets, never while UEFI MMU page tables are active.
+ *     the kernel .init entry. On the Mac mini the boot chain's WD1 guard
+ *     (60s) is left armed and powerd pings it; the loader itself only
+ *     programs WD1 for explicit fatal resets. On the MacBook Pro the
+ *     loader arms WD1 (77s kernel guard) with physical addresses. WD1 is
+ *     never touched while UEFI MMU page tables are active.
  *
  * On any fatal EwokOS error it forces a hardware reset so the next boot
  * returns to the default EwokOS path.
@@ -34,6 +39,10 @@ _Static_assert(APPLE_M4_KERNEL_PHYS == 0x10011384000ULL,
 #endif
 
 #define WDT_BASE            0x3882b0000ULL
+#ifdef APPLE_M4_MACBOOKPRO
+#define WDT_REF_HZ          24000000ULL
+#define WDT_KERNEL_S        77
+#endif
 
 #define KERNEL_CORE_LEN     (0x2000000ULL) /* 32MB core + pools estimate */
 #define KERNEL_MAX_SIZE     (16ULL * 1024 * 1024)
@@ -135,8 +144,10 @@ static void con_dec(uint64_t v) {
 /*
  * WD1 writes are only safe once our own MMU is off (U-Boot's UEFI page tables
  * do not have to map SoC MMIO such as 0x3882b0000). no_mmu_force_reset()
- * therefore programs WD1 with physical addresses after clearing SCTLR.M.
- * The boot chain's WD1 guard stays armed; powerd keeps it suppressed.
+ * therefore programs WD1 with physical addresses after clearing SCTLR.M;
+ * on the MacBook Pro jump_no_mmu() arms the kernel guard the same way.
+ * On the Mac mini the boot chain's WD1 guard stays armed; powerd keeps it
+ * suppressed.
  */
 
 typedef struct {
@@ -308,6 +319,7 @@ static void* read_file_sfs(const char* path, uint64_t* out_size,
     return p;
 }
 
+#ifndef APPLE_M4_MACBOOKPRO
 /* ---- boot dispatcher: one-shot request + start original GRUB --------- */
 
 typedef struct {
@@ -490,6 +502,7 @@ static void start_grub(void) {
     con_hex(st);
     con_puts("\n");
 }
+#endif /* !APPLE_M4_MACBOOKPRO */
 
 /* ---- FDT helpers (model + chosen simple framebuffer fallback) -------- */
 
@@ -811,6 +824,31 @@ static void cache_sync_icache(void) {
 }
 
 static void __attribute__((noreturn)) jump_no_mmu(uint64_t entry) {
+#if defined(APPLE_M4_MACBOOKPRO) && !defined(APPLE_M4_QEMU_TEST)
+    register uint64_t x1 __asm__("x1") = entry;
+    register uint64_t wdt __asm__("x2") = WDT_BASE;
+    register uint32_t bite __asm__("w3") =
+        (uint32_t)(WDT_REF_HZ * WDT_KERNEL_S);
+    register uint32_t ctrl __asm__("w4") = 4u; /* RESET_EN */
+    __asm__ volatile(
+        "msr daifset, #0xf\n"
+        "mrs x0, sctlr_el1\n"
+        "bic x0, x0, #1\n"
+        "bic x0, x0, #(1 << 2)\n"
+        "bic x0, x0, #(1 << 12)\n"
+        "msr sctlr_el1, x0\n"
+        "isb\n"
+        "dsb sy\n"
+        /* Arm WD1 with MMU/caches off (physical write, no mapping needed). */
+        "str wzr, [x2, #0x10]\n"
+        "str w3, [x2, #0x14]\n"
+        "dsb sy\n"
+        "str w4, [x2, #0x1c]\n"
+        "dsb sy\n"
+        "br x1\n"
+        :: "r"(x1), "r"(wdt), "r"(bite), "r"(ctrl)
+        : "x0", "memory");
+#else
     register uint64_t x1 __asm__("x1") = entry;
     __asm__ volatile(
         "msr daifset, #0xf\n"
@@ -823,6 +861,7 @@ static void __attribute__((noreturn)) jump_no_mmu(uint64_t entry) {
         "dsb sy\n"
         "br x1\n"
         :: "r"(x1) : "x0", "memory");
+#endif
     for (;;) __asm__ volatile("wfi");
 }
 
@@ -842,6 +881,7 @@ uint64_t efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE* SystemTable) {
     else
         gImageInfo = 0;
 
+#ifndef APPLE_M4_MACBOOKPRO
     int req = request_take();
     if (req == REQ_LINUX) {
         con_puts("[am4] maintenance request -> starting GRUB\n");
@@ -853,6 +893,10 @@ uint64_t efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE* SystemTable) {
         con_puts("[am4] ewokos request consumed -> EwokOS\n");
     else
         con_puts("[am4] default boot -> EwokOS\n");
+#else
+    con_puts("\n[am4] EwokOS boot loader\n");
+    con_puts("[am4] permanent boot -> EwokOS\n");
+#endif
 
     if (get_memory_map() != 0)
         fatal_reset("GetMemoryMap failed");
@@ -951,7 +995,11 @@ uint64_t efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE* SystemTable) {
                   eth_mac, wifi_mac, bt_mac, &eth_bus, &eth_bus_end,
                   &fdtcpus);
     if (model[0] == 0) {
+#ifdef APPLE_M4_MACBOOKPRO
+        const char* def = "Apple MacBook Pro (M4, 2024)";
+#else
         const char* def = "Apple Mac mini (M4, 2024)";
+#endif
         uint32_t i = 0;
         for (; i + 1 < sizeof(model) && def[i]; i++) model[i] = def[i];
         model[i] = 0;
