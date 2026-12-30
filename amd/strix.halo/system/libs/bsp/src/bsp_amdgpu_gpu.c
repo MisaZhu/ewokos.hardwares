@@ -7845,21 +7845,17 @@ static int wait_fence(volatile uint32_t *fence, uint32_t fv, int timeout_ms) {
 /* Monotonic fence wait: later releases may overwrite the same word before a
  * caller reaps an older token, so equality is not enough. */
 static int wait_fence_ge(volatile uint32_t *fence, uint32_t fv, int timeout_ms) {
-    for(uint32_t i = 0; i < 2000u; i++) {
+    uint64_t deadline = kernel_tic_ms(0) + (uint64_t)timeout_ms;
+    uint32_t spins = 0;
+    for(;;) {
         if((int32_t)(*fence - fv) >= 0)
             return 0;
 #if defined(__x86_64__)
         __asm__ __volatile__("pause");
 #endif
+        if((++spins & 0x3ffffu) == 0u && kernel_tic_ms(0) >= deadline)
+            break;
     }
-    uint64_t deadline = kernel_tic_ms(0) + (uint64_t)timeout_ms;
-    while(kernel_tic_ms(0) < deadline) {
-        if((int32_t)(*fence - fv) >= 0)
-            return 0;
-        usleep(500);
-    }
-    if((int32_t)(*fence - fv) >= 0)
-        return 0;
     return -3;
 }
 
