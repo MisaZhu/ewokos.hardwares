@@ -13,8 +13,10 @@
  *
  * Parameter placement mirrors the v3d image (v3d_kuda_image.h):
  *   pointer arg -> SSBO at its declared binding (profile.resource_binding,
- *                  native package-argument order); the launcher binds buffer
- *                  VAs in pointer_ordinals[] order through agx_kjob.res_va.
+ *                  native package-argument order; dense pointer order with
+ *                  binding 3 skipped: m4_kuda_ssbo_binding); the launcher
+ *                  binds buffer VAs in pointer_ordinals[] order through
+ *                  agx_kjob.res_va.
  *   scalar arg  -> default-block uniform "p<ordinal>", lowered into the params
  *                  UBO at binding 3 (AGX_PARAMS_VA); rec.scalars[] carries the
  *                  reflected dword offset so the launcher packs the per-job
@@ -49,6 +51,20 @@
 /* resource_kind values (enum agx_apple9_compute_resource_kind) */
 #define M4_KUDA_RESOURCE_SSBO 0u
 #define M4_KUDA_RESOURCE_UBO  1u
+
+/* AGX binding 3 is reserved for the per-job params page (agx_dispatch_kllm
+ * resolves binding 3 to AGX_PARAMS_VA).  Buffer SSBOs therefore take dense
+ * bindings with 3 skipped: pointer p binds at m4_kuda_ssbo_binding(p), and
+ * the inverse maps a declared SSBO binding back to its pointer ordinal. */
+static inline uint32_t m4_kuda_ssbo_binding(uint32_t pointer)
+{
+    return pointer < 3u ? pointer : pointer + 1u;
+}
+
+static inline uint32_t m4_kuda_binding_pointer(uint32_t binding)
+{
+    return binding < 3u ? binding : binding - 1u;
+}
 
 struct m4_kuda_header {
     uint32_t magic;

@@ -25,9 +25,10 @@ extern "C" {
 #endif
 
 /* Default-block uniform reflection snapshot (name -> params-UBO dword), taken
- * BEFORE nir_lower_uniforms_to_ubo: the lowered UBO keeps the dense byte
- * layout, so the launcher packs the params page exactly like the v3d uniform
- * blob (scalars "p<ordinal>", u_gdimxyz / u_bdimxyz, u_null_mask). */
+ * BEFORE the load_uniform -> load_ubo lowering: that lowering preserves the
+ * dense BYTE layout (dword = byte / 4), so the launcher packs the params page
+ * exactly like the v3d uniform blob (scalars "p<ordinal>", u_gdimxyz /
+ * u_bdimxyz, u_null_mask). */
 #define M4_PGLC_MAX_UNIFORMS 64u
 #define M4_PGLC_UNIF_NAME 64u
 
@@ -49,11 +50,17 @@ struct m4_pglc_shader {
 };
 
 /* Compile one compute shader. version/is_es select the GLSL profile (kudacc
- * codegen: 320/true; kllm corpus: 450/false). On success out owns the binary
- * and profile; on failure returns false and appends diagnostics to log.
- * Unsupported NIR (barrier/subgroup/shared/private arrays/...) is rejected
- * by the Apple9 subset with a static reason string in the log. */
+ * codegen: 320/true; kllm corpus: 450/false). params_as_ssbo selects the
+ * default-block params route: false lowers to the params UBO at binding 3
+ * (kudacc/kllm, byte-identical to the historical lowering); true lowers to a
+ * params SSBO at binding 3 (Vulkan geom) because Apple9 indexes a UBO argument
+ * in vec4 units but an SSBO argument in dword units, and the compiler emits a
+ * dword index. agx_dispatch_kllm binds binding 3 -> AGX_PARAMS_VA either way.
+ * On success out owns the binary and profile; on failure returns false and
+ * appends diagnostics to log. Unsupported NIR (barrier/subgroup/shared/private
+ * arrays/...) is rejected by the Apple9 subset with a static reason string. */
 bool m4_pglc_compile_compute(const char *src, unsigned version, bool is_es,
+                             bool params_as_ssbo,
                              struct m4_pglc_shader *out,
                              char *log, size_t logsz);
 

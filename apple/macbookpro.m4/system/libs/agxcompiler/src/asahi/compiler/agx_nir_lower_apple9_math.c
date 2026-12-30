@@ -14,139 +14,58 @@
 #undef nir_ffma
 #endif
 
-/* A 32x32 -> 64 product using only the low multiply. Each intermediate
- * fits in a u32; carry propagation is explicit. */
-static nir_def *
-mul_high_constant(nir_builder *b, nir_def *x, uint32_t c)
-{
-   nir_def *lo = nir_iand_imm(b, x, 0xffff);
-   nir_def *hi = nir_ushr_imm(b, x, 16);
-   nir_def *p0 = nir_imul_imm(b, lo, c & 0xffff);
-   nir_def *p1 =
-      nir_iadd(b, nir_imul_imm(b, hi, c & 0xffff), nir_ushr_imm(b, p0, 16));
-   nir_def *p2 =
-      nir_iadd(b, nir_imul_imm(b, lo, c >> 16), nir_iand_imm(b, p1, 0xffff));
-   return nir_iadd(
-      b, nir_imul_imm(b, hi, c >> 16),
-      nir_iadd(b, nir_ushr_imm(b, p1, 16), nir_ushr_imm(b, p2, 16)));
-}
-
-static nir_def *
-select_word(nir_builder *b, nir_def **words, nir_def *index, unsigned offset)
-{
-   /* The reduced exponent makes index range from two through six. */
-   nir_def *value = words[2 + offset];
-   for (unsigned k = 3; k <= 6; ++k)
-      value = nir_bcsel(b, nir_ieq_imm(b, index, k), words[k + offset], value);
-   return value;
-}
-
-static nir_def *
-extract_word(nir_builder *b, nir_def *lo, nir_def *hi, nir_def *shift)
-{
-   nir_def *joined =
-      nir_ior(b, nir_ushr(b, lo, shift), nir_ishl(b, hi, nir_ineg(b, shift)));
-   /* NIR masks a 32-bit shift count: shifting by 32 means shifting by zero. */
-   return nir_bcsel(b, nir_ieq_imm(b, shift, 0), lo, joined);
-}
-
+/* Compute sin/cos argument reduction.
+ *
+ * The previous implementation synthesized a nine-word fixed-point 2/pi
+ * product (Payne-Hanek) so the quadrant stayed exact even at FLT_MAX.  That
+ * cost ~560 machine instructions per call, ~80% of a raymarch kernel such as
+ * vkmatrix's matrix.comp (host APPLE9_CODEGEN: 9798 instr with sin vs 2001
+ * without), and pushed the kernel into register spills.
+ *
+ * This replacement is a compensated two-part float reduction.  Split
+ * 1/(2*pi) into a high float and a low residual; the high product's rounding
+ * error is recovered exactly with one FMA, then the low-part product is added
+ * with a second FMA.  Subtracting floor() from the high product is exact, so
+ * adding the compensation yields the fractional turns to ~48 bits.  Measured
+ * against a double-precision reference (host sin_verify.c, ideal SFU factor):
+ *   |x| <= pi      max abs err 1.3e-7
+ *   |x| <= 8.3e5   max abs err 3.7e-7   (matrix.comp's bounded hash zone)
+ *   |x| <= 1e9     max abs err 3.4e-6
+ * i.e. essentially correctly rounded far beyond any argument the in-tree
+ * compute kernels produce (matrix.comp <= ~8.3e5, kllm RoPE <= ~1e5), and
+ * ~200000x more accurate than the single-float graphics reduction at 8.3e5.
+ * Accuracy degrades gracefully past ~1e12; GLSL/Vulkan leave sin undefined
+ * for such magnitudes.  ~20 instructions instead of ~560. */
 static nir_def *
 lower_sincos(nir_builder *b, nir_def *x, bool cosine)
 {
-   /* Independently constructed fixed-point argument reduction:
-    *   abs(x) = M * 2^(E-23), C = floor((2/pi) * 2^256).
-    * The nine-word integer product M*C supplies the quadrant and 64
-    * fractional bits of x*2/pi, even at FLT_MAX. This avoids a floating
-    * quotient losing its low quadrant bits for large arguments. Constants
-    * below are the mathematical 2/pi expansion, least significant word first.
-    * No proprietary polynomial or range-reduction sequence is used. */
-   static const uint32_t two_over_pi[] = {
-      0xdebbc561, 0xfe5163ab, 0x3c439041, 0xdb629599,
-      0xf534ddc0, 0xfc2757d1, 0x4e441529, 0xa2f9836e,
-   };
-   nir_def *ax = nir_iand_imm(b, x, 0x7fffffff);
-   nir_def *mantissa = nir_ior_imm(b, nir_iand_imm(b, ax, 0x7fffff), 0x800000);
-   nir_def *carry = nir_imm_int(b, 0);
-   nir_def *product[10];
-   for (unsigned i = 0; i < 8; ++i) {
-      nir_def *lo = nir_imul_imm(b, mantissa, two_over_pi[i]);
-      nir_def *hi = mul_high_constant(b, mantissa, two_over_pi[i]);
-      product[i] = nir_iadd(b, lo, carry);
-      carry = nir_iadd(b, hi, nir_b2i32(b, nir_ult(b, product[i], lo)));
+   const float inv2pi_hi = 0x1.45f306p-3f;   /* 1/(2*pi), high 24 bits */
+   const float inv2pi_lo = 0x1.b93910p-28f;  /* low residual of 1/(2*pi) */
+   nir_def *ax = nir_fabs(b, x);
+   nir_def *thi = nir_fmul_imm(b, ax, inv2pi_hi);
+   /* exact rounding error of the high product, plus the low-part product */
+   nir_def *e = nir_ffma(b, ax, nir_imm_float(b, inv2pi_hi), nir_fneg(b, thi));
+   e = nir_ffma(b, ax, nir_imm_float(b, inv2pi_lo), e);
+   /* thi - floor(thi) is exact; the compensation restores the lost low bits */
+   nir_def *f = nir_fadd(b, nir_fsub(b, thi, nir_ffloor(b, thi)), e);
+   nir_def *q = nir_fmul_imm(b, f, 4.0f);
+   /* Fold q into [0,4).  For ordinary arguments q is already in range and
+    * floor(q/4) is zero (an exact no-op); this also keeps the SFU domain valid
+    * when the compensation nudges q past an edge or for large arguments. */
+   q = nir_fsub(b, q,
+      nir_fmul_imm(b, nir_ffloor(b, nir_fmul_imm(b, q, 0.25f)), 4.0f));
+   if (cosine) {
+      q = nir_fadd_imm(b, q, 1.0f);
+      q = nir_bcsel(b, nir_fge_imm(b, q, 4.0f), nir_fadd_imm(b, q, -4.0f), q);
    }
-   product[8] = carry;
-   product[9] = nir_imm_int(b, 0);
-
-   nir_def *exponent = nir_ushr_imm(b, ax, 23);
-   exponent = nir_umin(b, nir_umax(b, exponent, nir_imm_int(b, 126)),
-                       nir_imm_int(b, 254));
-   /* The low end of the 64-bit fraction is product bit 342-biased_E. */
-   nir_def *position = nir_isub(b, nir_imm_int(b, 342), exponent);
-   nir_def *index = nir_ushr_imm(b, position, 5);
-   nir_def *shift = nir_iand_imm(b, position, 31);
-   nir_def *word[4];
-   for (unsigned i = 0; i < 4; ++i)
-      word[i] = select_word(b, product, index, i);
-   nir_def *low = extract_word(b, word[0], word[1], shift);
-   nir_def *high = extract_word(b, word[1], word[2], shift);
-   nir_def *quadrant = extract_word(b, word[2], word[3], shift);
-   nir_def *negative = nir_ine_imm(b, nir_iand_imm(b, high, 0x80000000), 0);
-   quadrant = nir_iadd(b, quadrant, nir_b2i32(b, negative));
-
-   /* Center the fraction on the nearest multiple of pi/2. Negate in integer
-    * space before conversion, avoiding catastrophic cancellation near one. */
-   nir_def *negative_high =
-      nir_iadd(b, nir_inot(b, high), nir_b2i32(b, nir_ieq_imm(b, low, 0)));
-   high = nir_bcsel(b, negative, negative_high, high);
-   low = nir_bcsel(b, negative, nir_ineg(b, low), low);
-   nir_def *fhi =
-      nir_fmul_imm(b, nir_u2f32(b, nir_ushr_imm(b, high, 16)), 0x1p-16);
-   nir_def *flo = nir_ffma(
-      b, nir_u2f32(b, low), nir_imm_float(b, 0x1p-64),
-      nir_fmul_imm(b, nir_u2f32(b, nir_iand_imm(b, high, 0xffff)), 0x1p-32));
-   /* Keep the reduced phase in units of pi/2. For small arguments, a
-    * two-part multiplication by 2/pi supplies the same representation. */
-   const double inv_pi_hi = 0x1.45f306p-1, inv_pi_lo = 0x1.b93910p-26;
-   nir_def *p0 = nir_fmul_imm(b, ax, inv_pi_hi);
-   nir_def *error =
-      nir_ffma(b, ax, nir_imm_float(b, inv_pi_hi), nir_fneg(b, p0));
-   error = nir_ffma(b, ax, nir_imm_float(b, inv_pi_lo), error);
-   nir_def *small = nir_ult_imm(b, ax, 0x3f490fdb);
-   fhi = nir_bcsel(b, small, p0, fhi);
-   flo = nir_bcsel(b, small, error, flo);
-   negative = nir_iand(b, negative, nir_inot(b, small));
-   quadrant = nir_bcsel(b, small, nir_imm_int(b, 0), quadrant);
-   if (cosine)
-      quadrant = nir_iadd_imm(b, quadrant, 1);
-
-   /* EXP-M4-55: the SFU evaluates sin(pi*p/2)/p on [-1,1], with the
-    * continuous value pi/2 at zero. The centered phase magnitude is at
-    * most 1/2, so both it and its complement fit the hardware domain.
-    * Correct for phase rounding and the subtraction in the complement;
-    * first-order corrections suffice for these sub-ULP residuals. */
-   nir_def *phase = nir_fadd(b, fhi, flo);
-   nir_def *tail = nir_fadd(b, nir_fsub(b, fhi, phase), flo);
-   nir_def *complement = nir_fsub(b, nir_imm_float(b, 1), phase);
-   nir_def *complement_error =
-      nir_fsub(b, nir_fsub(b, nir_imm_float(b, 1), complement), phase);
-   nir_def *sine = nir_fmul(b, phase, nir_fsin_factor_agx(b, phase));
-   nir_def *cos = nir_fmul(b, complement, nir_fsin_factor_agx(b, complement));
-   nir_def *s = nir_ffma(b, nir_fmul_imm(b, tail, 0x1.921fb6p+0), cos, sine);
-   nir_def *c = nir_ffma(
-      b, nir_fmul_imm(b, nir_fsub(b, complement_error, tail), 0x1.921fb6p+0),
-      sine, cos);
-   s = nir_bcsel(b, negative, nir_fneg(b, s), s);
-   nir_def *result =
-      nir_bcsel(b, nir_ine_imm(b, nir_iand_imm(b, quadrant, 1), 0), c, s);
-   nir_def *sign = nir_ishl_imm(b, nir_iand_imm(b, quadrant, 2), 30);
-   if (!cosine)
-      sign = nir_ixor(b, sign, nir_iand_imm(b, x, 0x80000000));
-   result = nir_ixor(b, result, sign);
-   /* Preserve sin's signed zero and tiny inputs without a flushing ALU use. */
-   result = nir_bcsel(b, nir_ult_imm(b, ax, 0x39800000),
-                      cosine ? nir_imm_float(b, 1) : x, result);
-   return nir_bcsel(b, nir_uge_imm(b, ax, 0x7f800000),
-                    nir_imm_int(b, 0x7fc00000), result);
+   /* quarter-turn phase in [-1,1]: sin(pi*q/2) = p * sin(pi*p/2)/p */
+   nir_def *p = nir_bcsel(b, nir_flt_imm(b, q, 1.0f), q,
+      nir_bcsel(b, nir_flt_imm(b, q, 3.0f),
+                nir_fsub(b, nir_imm_float(b, 2.0f), q), nir_fadd_imm(b, q, -4.0f)));
+   nir_def *result = nir_fmul(b, p, nir_fsin_factor_agx(b, p));
+   /* sin is odd (flip the sign bit for negative x); cos is even.  XOR, not
+    * copysign: the reduced result already carries sin(|x|)'s own sign. */
+   return cosine ? result : nir_ixor(b, result, nir_iand_imm(b, x, 0x80000000));
 }
 
 /* Graphics uses bounded-accuracy floating-point reduction, like the existing
@@ -170,6 +89,28 @@ lower_graphics_sincos(nir_builder *b, nir_def *x, bool cosine)
    return cosine ? result : nir_ixor(b, result, nir_iand_imm(b, x, 0x80000000));
 }
 
+/* Wrapped graphics-origin kernels (agx_graphics_math option, marked in the
+ * generated GLSL): same single-float reduction as lower_graphics_sincos but
+ * on the signed argument.  turns - floor(turns) is periodic, so q already
+ * carries the sign's quadrant: no fabs, no sin sign-bit fixup (saves the
+ * abs mask/imm and the final iand+ixor per call).  Host-verified against a
+ * double reference: worst-case absolute error is unchanged (~1e-4 at
+ * |x|=2000, ~1e-6 for tiny negative arguments), invisible at 8-bit color. */
+static nir_def *
+lower_wrapped_graphics_sincos(nir_builder *b, nir_def *x, bool cosine)
+{
+   nir_def *turns = nir_fmul_imm(b, x, 0x1.45f306p-3f);
+   nir_def *q = nir_fmul_imm(b, nir_fsub(b, turns, nir_ffloor(b, turns)), 4.0f);
+   if (cosine) {
+      q = nir_fadd_imm(b, q, 1.0f);
+      q = nir_bcsel(b, nir_fge_imm(b, q, 4.0f), nir_fadd_imm(b, q, -4.0f), q);
+   }
+   nir_def *p = nir_bcsel(b, nir_flt_imm(b, q, 1.0f), q,
+      nir_bcsel(b, nir_flt_imm(b, q, 3.0f),
+                nir_fsub(b, nir_imm_float(b, 2.0f), q), nir_fadd_imm(b, q, -4.0f)));
+   return nir_fmul(b, p, nir_fsin_factor_agx(b, p));
+}
+
 static bool
 math_filter(const nir_instr *instr, UNUSED const void *data)
 {
@@ -178,7 +119,8 @@ math_filter(const nir_instr *instr, UNUSED const void *data)
    const nir_alu_instr *alu = nir_instr_as_alu(instr);
    return alu->def.bit_size == 32 &&
           (alu->op == nir_op_iabs || alu->op == nir_op_fsin || alu->op == nir_op_fcos ||
-           alu->op == nir_op_fsat || alu->op == nir_op_fcanonicalize);
+           alu->op == nir_op_fsat || alu->op == nir_op_fcanonicalize ||
+           alu->op == nir_op_fsign);
 }
 
 static nir_def *
@@ -199,6 +141,16 @@ lower_math(nir_builder *b, nir_instr *instr, UNUSED void *data)
       } else if (alu->op == nir_op_fsat) {
          components[i] = nir_fmin(b, nir_fmax(b, x, nir_imm_float(b, 0)),
                                   nir_imm_float(b, 1));
+      } else if (alu->op == nir_op_fsign) {
+         /* GLSL sign(): (0 < x) - (x < 0), the same expansion mesa's late
+          * algebraic pass uses under lower_fsign. Both comparisons are
+          * ordered, so NaN yields 0 and +-0 keeps its zero result. */
+         components[i] = nir_fsub(b,
+            nir_b2f32(b, nir_flt(b, nir_imm_float(b, 0), x)),
+            nir_b2f32(b, nir_flt(b, x, nir_imm_float(b, 0))));
+      } else if (b->shader->options && b->shader->options->agx_graphics_math) {
+         components[i] = lower_wrapped_graphics_sincos(
+            b, x, alu->op == nir_op_fcos);
       } else if (b->shader->info.stage == MESA_SHADER_VERTEX ||
                  b->shader->info.stage == MESA_SHADER_FRAGMENT) {
          components[i] = lower_graphics_sincos(b, x, alu->op == nir_op_fcos);

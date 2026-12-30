@@ -77,6 +77,7 @@ enum agx_apple9_vir_opcode {
    AGX_APPLE9_VIR_FROUND_EVEN,
    AGX_APPLE9_VIR_DERIVATIVE,
    AGX_APPLE9_VIR_SELECT,
+   AGX_APPLE9_VIR_SHUFFLE,
    AGX_APPLE9_VIR_COLLECT,
    AGX_APPLE9_VIR_PHI,
    AGX_APPLE9_VIR_PHI_SRC,
@@ -184,6 +185,12 @@ enum agx_apple9_select_condition {
 };
 
 #define AGX_APPLE9_SELECT_EQUALITY (1u << 8)
+
+/* SHUFFLE immediate: bits 0..1 select the lane permutation (0 = index,
+ * 1 = xor, 2 = up, 3 = down, the agx_opcodes.py {window}shuffle* order);
+ * bit 8 selects the full 32-lane SIMD window (clear = 4-lane quad window).
+ * src[0] is the exchanged value, src[1] the lane selector/delta. */
+#define AGX_APPLE9_SHUFFLE_SIMD (1u << 8)
 
 /*
  * Apple9 asynchronous producers publish through a six-entry scoreboard.

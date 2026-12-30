@@ -5,13 +5,19 @@
  * - g2d (default, -DKUDA_M4_G2D): rides g2dd's kllm IPC like the kllm
  *   engine, so the client coexists with the desktop's GPU offload.
  *   Registration goes through G2D_DEV_CNTL_KLLM_REGISTER, mappings through
- *   KLLM_MAP and launches through KLLM_SUBMIT; g2dd owns libagx and every
- *   dispatch runs to completion inside its agx_dispatch_kllm.
+ *   KLLM_MAP and launches through KLLM_SUBMIT; g2dd owns libagx.  Launches
+ *   are queued into a per-context batch command buffer and flushed as one
+ *   KLLM_SUBMIT (up to 195 chained jobs in a single firmware Work, which
+ *   g2dd runs to completion inside its agx_dispatch_kllm); the queue is
+ *   flushed at every sync, device-memory access or when full.  A per-launch
+ *   submit was measured at ~1.4 ms (44 launches/token = ~60 ms/token for
+ *   llm decode), so batching the whole token into one round trip is what
+ *   makes the compute path usable.
  * - direct: links libagx and owns the AGX driver in-process: agx_init boots
  *   the firmware, m4k kernels register lazily at first launch through
- *   agx_shader_register (code copied into free slots of the 1MB compute
+ *   agx_shader_register (code copied into free slots of the dynamic compute
  *   code region) and every launch runs to completion inside
- *   agx_dispatch_kllm (synchronous retire-stamp wait, no deferred ring).
+ *   agx_dispatch_kllm (synchronous retire-stamp wait, no queue).
  *   The client must therefore be the sole AGX owner: do not run it
  *   alongside g2dd GPU offload on the same boot.
  *
@@ -22,7 +28,7 @@
  * CUdeviceptr is the GPU VA; memcpy translates through the allocation
  * table to the CPU alias (NOCACHE, so no cache maintenance).  GPU VAs are
  * never reused: freed runs keep their stale PTEs but no launch can name
- * them again, and dispatches are synchronous so nothing is in flight.
+ * them again (a free flushes the pending batch first).
  *
  * Launch packing mirrors the v3d backend: pointer args bind res_va[declared
  * binding] (null pointers ride the context scratch page + u_null_mask),
@@ -49,6 +55,20 @@
 #define M4_TOTAL_MEM_FALLBACK ((uint64_t)8 << 30)
 /* AGX user UAT page: agx_kllm_map demands 16KiB-aligned VA and physical */
 #define M4_MAP_ALIGN 0x4000u
+#ifdef KUDA_M4_G2D
+/* Deferred kllm batch: g2dd's submit command carries up to 195 chained jobs
+   in one firmware Work (agx_dispatch_kllm), each with its own params page
+   (<= 256 bytes at AGX binding 3).  Layout of the per-context dma command
+   buffer: header, then the fixed 195-job array, then one 256-byte params
+   slot per job. */
+#define M4_KLLM_BATCH_MAX 195u
+#define M4_KLLM_PARAMS_MAX 256u
+#define M4_KLLM_JOBS_OFF ((uint32_t)sizeof(g2d_kllm_cmd_hdr_t))
+#define M4_KLLM_PARAMS_OFF (M4_KLLM_JOBS_OFF + \
+        M4_KLLM_BATCH_MAX * (uint32_t)sizeof(g2d_kllm_job_t))
+#define M4_KLLM_CMD_BYTES (M4_KLLM_PARAMS_OFF + \
+        M4_KLLM_BATCH_MAX * M4_KLLM_PARAMS_MAX)
+#endif
 /* Dedicated GPU VA window for kuda allocations: above every static AGX
    buffer slot (0x200000000..0x3080000000) and the code region
    (0x10000000000), below the 42-bit UAT ceiling.  Bump-only: the window
@@ -72,10 +92,11 @@ struct m4_ctx {
     uint8_t *null_cpu;
     uint64_t null_gpu;
 #ifdef KUDA_M4_G2D
-    /* per-context kllm submit command buffer (dma): header + one job +
-       params page, rewritten per launch (dispatches are synchronous) */
+    /* per-context kllm batch command buffer (dma): header + job array +
+       params slots; launches append here and m4_flush submits the batch */
     uint8_t *cmd_cpu;
     uint64_t cmd_va;
+    uint32_t pending;      /* jobs queued in cmd_cpu, not yet submitted */
 #endif
 };
 
@@ -301,12 +322,40 @@ static CUresult m4_device_total_mem(CUdevice dev, size_t *bytes)
     return KUDA_SUCCESS;
 }
 
-/* Every launch runs to completion inside agx_dispatch_kllm (retire-stamp
-   wait), so a sync point has nothing to drain. */
+/* Submit the queued launch batch as one KLLM_SUBMIT command; g2dd chains
+   every job of the batch into a single firmware Work and waits for it, so
+   this is the ONLY per-round-trip cost for the launches between two sync
+   points (one per decoded token).  Idempotent when nothing is pending. */
+static CUresult m4_flush(struct m4_ctx *mc)
+{
+#ifdef KUDA_M4_G2D
+    if (mc->pending == 0)
+        return KUDA_SUCCESS;
+    uint32_t n = mc->pending;
+    g2d_kllm_cmd_hdr_t hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.magic = G2D_KLLM_CMD_MAGIC;
+    hdr.count = n;
+    hdr.total_bytes = M4_KLLM_PARAMS_OFF + n * M4_KLLM_PARAMS_MAX;
+    memcpy(mc->cmd_cpu, &hdr, sizeof(hdr));
+    int rc = g2d_kllm_submit(mc->cmd_va, hdr.total_bytes);
+    mc->pending = 0;
+    if (rc != G2D_OK) {
+        slog("kuda-m4: batch submit rc=%d jobs=%u\n", rc, n);
+        return rc == G2D_ERR_NOT_SUPPORTED ? KUDA_ERROR_NOT_SUPPORTED
+                                           : KUDA_ERROR_LAUNCH_FAILED;
+    }
+#else
+    (void)mc;
+#endif
+    return KUDA_SUCCESS;
+}
+
+/* Flush the pending batch: every launch between two sync points runs inside
+   one agx_dispatch_kllm Work (retire-stamp wait), so flushing IS the sync. */
 static CUresult m4_finish(struct m4_ctx *mc)
 {
-    (void)mc;
-    return KUDA_SUCCESS;
+    return m4_flush(mc);
 }
 
 /* Map a dma run into the AGX UAT at the next bump VA.  Returns the GPU VA
@@ -351,9 +400,10 @@ static CUresult m4_ctx_create(CUcontext ctx)
     }
     memset(mc->null_cpu, 0, M4_MAP_ALIGN);
 #ifdef KUDA_M4_G2D
-    /* submit command buffer: header + one job + a 256-byte params page fit
-       with room to spare; CPU-only (g2dd reads it through the dma window) */
-    ewokos_addr_t cva = dma_alloc(M4_MAP_ALIGN);
+    /* batch command buffer: header + up to 195 jobs + 256-byte params
+       slots; CPU-only (g2dd reads it through the dma window) */
+    ewokos_addr_t cva = dma_alloc((M4_KLLM_CMD_BYTES + M4_MAP_ALIGN - 1) &
+                                  ~(M4_MAP_ALIGN - 1));
     if (!cva) {
         dma_free(va);
         free(mc);
@@ -500,6 +550,9 @@ static CUresult m4_memcpy_h2d(CUcontext ctx, CUdeviceptr dst, const void *src,
                               size_t bytes)
 {
     size_t off;
+    CUresult fr = m4_finish((struct m4_ctx *)ctx->be_priv);
+    if (fr != KUDA_SUCCESS)
+        return fr;
     struct m4_alloc *a = find_range(ctx, dst, bytes, &off);
     if (!a)
         return KUDA_ERROR_INVALID_VALUE;
@@ -511,6 +564,9 @@ static CUresult m4_memcpy_d2h(CUcontext ctx, void *dst, CUdeviceptr src,
                               size_t bytes)
 {
     size_t off;
+    CUresult fr = m4_finish((struct m4_ctx *)ctx->be_priv);
+    if (fr != KUDA_SUCCESS)
+        return fr;
     struct m4_alloc *a = find_range(ctx, src, bytes, &off);
     if (!a)
         return KUDA_ERROR_INVALID_VALUE;
@@ -522,6 +578,9 @@ static CUresult m4_memcpy_d2d(CUcontext ctx, CUdeviceptr dst, CUdeviceptr src,
                               size_t bytes)
 {
     size_t doff, soff;
+    CUresult fr = m4_finish((struct m4_ctx *)ctx->be_priv);
+    if (fr != KUDA_SUCCESS)
+        return fr;
     struct m4_alloc *da = find_range(ctx, dst, bytes, &doff);
     struct m4_alloc *sa = find_range(ctx, src, bytes, &soff);
     if (!da || !sa)
@@ -534,6 +593,9 @@ static CUresult m4_memset_d8(CUcontext ctx, CUdeviceptr dst, unsigned char v,
                              size_t bytes)
 {
     size_t off;
+    CUresult fr = m4_finish((struct m4_ctx *)ctx->be_priv);
+    if (fr != KUDA_SUCCESS)
+        return fr;
     struct m4_alloc *a = find_range(ctx, dst, bytes, &off);
     if (!a)
         return KUDA_ERROR_INVALID_VALUE;
@@ -547,6 +609,9 @@ static CUresult m4_memset_d32(CUcontext ctx, CUdeviceptr dst, unsigned int v,
     size_t off;
     if ((dst & 3u) || count > SIZE_MAX / 4u)
         return KUDA_ERROR_INVALID_VALUE;
+    CUresult fr = m4_finish((struct m4_ctx *)ctx->be_priv);
+    if (fr != KUDA_SUCCESS)
+        return fr;
     struct m4_alloc *a = find_range(ctx, dst, count * 4u, &off);
     if (!a)
         return KUDA_ERROR_INVALID_VALUE;
@@ -628,13 +693,18 @@ static CUresult m4_launch(CUcontext ctx, CUfunction f,
     uint32_t null_mask = 0;
     for (unsigned i = 0; i < rec->pointer_count; i++) {
         unsigned ordinal = rec->pointer_ordinals[i];
+        /* the shader binds pointer i at its declared AGX binding (dense
+           order with binding 3 — the params page — skipped) */
+        unsigned bind = m4_kuda_ssbo_binding(i);
+        if (bind >= 8u)
+            return KUDA_ERROR_INVALID_VALUE;
         uint64_t ptr;
         memcpy(&ptr, (const uint8_t *)cfg->params + rec->params[ordinal].offset, 8);
         if (!ptr) {
             if (!rec->null_mask_present)
                 return KUDA_ERROR_INVALID_VALUE;
             null_mask |= 1u << i;
-            job.res_va[i] = mc->null_gpu;
+            job.res_va[bind] = mc->null_gpu;
             continue;
         }
         size_t off;
@@ -644,7 +714,7 @@ static CUresult m4_launch(CUcontext ctx, CUfunction f,
            needs dword alignment for the SSBO word loads */
         if (ptr & 3u)
             return KUDA_ERROR_INVALID_VALUE;
-        job.res_va[i] = ptr;
+        job.res_va[bind] = ptr;
     }
     uint32_t page[64];
     if (rec->uniform_dwords) {
@@ -671,16 +741,15 @@ static CUresult m4_launch(CUcontext ctx, CUfunction f,
         job.params_size = rec->uniform_dwords * 4u;
     }
 #ifdef KUDA_M4_G2D
-    /* pack header + one job + params into the context cmd dma buffer;
-       g2dd validates the layout and dispatches synchronously */
-    uint32_t params_off = (uint32_t)(sizeof(g2d_kllm_cmd_hdr_t) +
-                                     sizeof(g2d_kllm_job_t));
-    uint32_t total = params_off + job.params_size;
-    g2d_kllm_cmd_hdr_t hdr;
-    memset(&hdr, 0, sizeof(hdr));
-    hdr.magic = G2D_KLLM_CMD_MAGIC;
-    hdr.count = 1;
-    hdr.total_bytes = total;
+    /* append the job to the deferred batch; m4_flush submits it as one
+       KLLM_SUBMIT at the next sync, device-memory access, or full batch */
+    if (mc->pending >= M4_KLLM_BATCH_MAX) {
+        CUresult fr = m4_flush(mc);
+        if (fr != KUDA_SUCCESS)
+            return fr;
+    }
+    uint32_t idx = mc->pending;
+    uint32_t params_off = M4_KLLM_PARAMS_OFF + idx * M4_KLLM_PARAMS_MAX;
     g2d_kllm_job_t wj;
     memset(&wj, 0, sizeof(wj));
     wj.shader_id = (uint32_t)job.shader_id;
@@ -690,18 +759,11 @@ static CUresult m4_launch(CUcontext ctx, CUfunction f,
     wj.params_off = job.params_size ? params_off : 0;
     wj.params_size = job.params_size;
     memcpy(wj.res_va, job.res_va, sizeof(wj.res_va));
-    memcpy(mc->cmd_cpu, &hdr, sizeof(hdr));
-    memcpy(mc->cmd_cpu + sizeof(hdr), &wj, sizeof(wj));
+    memcpy(mc->cmd_cpu + M4_KLLM_JOBS_OFF + idx * sizeof(wj),
+           &wj, sizeof(wj));
     if (job.params_size)
         memcpy(mc->cmd_cpu + params_off, job.params, job.params_size);
-    int rc = g2d_kllm_submit(mc->cmd_va, total);
-    if (rc != G2D_OK) {
-        slog("kuda-m4: launch %s rc=%d groups=%u,%u,%u local=%u ptrs=%u unif=%u\n",
-             rec->name, rc, groups[0], groups[1], groups[2], local,
-             rec->pointer_count, rec->uniform_dwords);
-        return rc == G2D_ERR_NOT_SUPPORTED ? KUDA_ERROR_NOT_SUPPORTED
-                                           : KUDA_ERROR_LAUNCH_FAILED;
-    }
+    mc->pending = idx + 1;
 #else
     int rc = agx_dispatch_kllm(&job, 1);
     if (rc != AGX_OK) {
@@ -771,7 +833,7 @@ static CUresult m4_graph_exec(CUcontext ctx, struct CUgraphExec_st *exec,
         if (r)
             return r;
     }
-    return KUDA_SUCCESS;
+    return m4_finish((struct m4_ctx *)ctx->be_priv);
 }
 
 static void m4_graph_exec_destroy(CUcontext ctx, struct CUgraphExec_st *exec)

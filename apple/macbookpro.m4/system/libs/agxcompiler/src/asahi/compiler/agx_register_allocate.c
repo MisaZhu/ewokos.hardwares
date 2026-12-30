@@ -1615,8 +1615,11 @@ agx_ra(agx_context *ctx)
 
    /* If we need multiple waves, see if we can rematerialize constants to save
     * waves. If we only have a single wave regardless, this is pointless.
+    * Targets with an explicit register budget keep their full budget instead
+    * of trading instructions for occupancy.
     */
-   if (effective_demand > agx_round_registers(1) && !spilling) {
+   if (effective_demand > agx_round_registers(1) && !spilling &&
+       !ctx->ra_target.max_registers) {
       unsigned effective_demand_remat = agx_calc_register_demand(ctx, true);
 
       /* Worst-case assume we need 6 16-bit registers for constants, for a
@@ -1647,6 +1650,20 @@ agx_ra(agx_context *ctx)
 
       /* The resulting program can now be assigned registers */
       assert(effective_demand <= max_possible_regs && "spiller post-condition");
+   }
+
+   /* Rematerialized immediates and phi coupling created by the spiller have no
+    * Apple9 encoding constraints yet.  The widest immediate write (MOV_IMM32)
+    * only reaches r0..r63. */
+   agx_foreach_instr_global(ctx, I) {
+      if (I->op != AGX_OPCODE_MOV_IMM || I->reg_constraints || !I->nr_dests)
+         continue;
+      I->reg_constraints =
+         rzalloc_array(ctx, struct agx_reg_constraint, I->nr_dests);
+      I->reg_constraints[0] = (struct agx_reg_constraint){
+         .max = 126,
+         .align = 2,
+      };
    }
 
    /* Record all phi webs. First initialize the union-find data structure with

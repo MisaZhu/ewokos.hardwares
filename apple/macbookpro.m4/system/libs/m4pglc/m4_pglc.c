@@ -258,6 +258,16 @@ bool pglc_compile_compute_raw(const char *cs_src,
 	return true;
 }
 
+/* Never-real-compile variant of raw: portablegl calls this for the
+ * colour-modulated textured mesh pair.  This v1 backend (precompiled Apple9
+ * kernels in libagx, no on-device FE compile) already carries fixed texcol
+ * xform/raster kernels, so resolve them through the same fixed table. */
+bool pglc_compile_compute_real(const char *cs_src,
+                                 struct pglc_program *res)
+{
+	return pglc_compile_compute_raw(cs_src, res);
+}
+
 void pglc_compile_set_cs_local_size(unsigned x, unsigned y)
 {
 	(void)x; (void)y;

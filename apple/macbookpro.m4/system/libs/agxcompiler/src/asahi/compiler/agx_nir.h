@@ -21,6 +21,7 @@ bool agx_nir_fence_images(struct nir_shader *shader);
 bool agx_nir_lower_layer(struct nir_shader *s);
 bool agx_nir_lower_clip_distance(struct nir_shader *s);
 bool agx_nir_lower_subgroups(struct nir_shader *s);
+bool agx_nir_lower_subgroups_apple9(struct nir_shader *s);
 bool agx_nir_lower_fminmax(struct nir_shader *s);
 bool agx_nir_lower_accurate_frcp(struct nir_shader *s);
 

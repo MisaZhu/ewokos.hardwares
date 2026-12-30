@@ -176,6 +176,8 @@ agx_opt_trivial_phi(agx_context *ctx)
             bool all_same = true;
 
             agx_foreach_src(phi, s) {
+               agx_index src = phi->src[s];
+
                /* Only optimize trivial phis with normal sources. It is possible
                 * to optimize something like `phi #0, #0` but...
                 *
@@ -192,15 +194,21 @@ agx_opt_trivial_phi(agx_context *ctx)
                 *
                 * TODO: Handle cycles faster.
                 */
-               if (phi->src[s].type != AGX_INDEX_NORMAL ||
-                   agx_is_null(remap[phi->src[s].value])) {
+               if (src.type != AGX_INDEX_NORMAL) {
                   all_same = false;
                   break;
                }
 
+               while (!agx_is_null(remap[src.value]))
+                  src = remap[src.value];
+
                /* Same value or self-reference */
-               if (agx_is_equiv(phi->src[s], same) ||
-                   agx_is_equiv(phi->src[s], phi->dest[0]))
+               if (!agx_is_null(same) &&
+                   src.value == same.value && src.memory == same.memory)
+                  continue;
+
+               if (src.value == phi->dest[0].value &&
+                   src.memory == phi->dest[0].memory)
                   continue;
 
                if (!agx_is_null(same)) {
@@ -208,10 +216,10 @@ agx_opt_trivial_phi(agx_context *ctx)
                   break;
                }
 
-               same = phi->src[s];
+               same = src;
             }
 
-            if (all_same) {
+            if (all_same && !agx_is_null(same)) {
                remap[phi->dest[0].value] = same;
                agx_remove_instruction(phi);
                progress = true;
@@ -224,8 +232,13 @@ agx_opt_trivial_phi(agx_context *ctx)
 
       agx_foreach_instr_global(ctx, I) {
          agx_foreach_ssa_src(I, s) {
+            if (I->src[s].type != AGX_INDEX_NORMAL)
+               continue;
             if (!agx_is_null(remap[I->src[s].value])) {
-               agx_replace_src(I, s, remap[I->src[s].value]);
+               agx_index val = I->src[s];
+               while (!agx_is_null(remap[val.value]))
+                  val = remap[val.value];
+               agx_replace_src(I, s, val);
             }
          }
       }

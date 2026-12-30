@@ -16,7 +16,7 @@
  *   body 28B:          77 00 2a 41 00 00 00 00
  *                      77 01 <entry word> 00 00 00 02
  *                      80 00 f7 00 2a 00 00 00
- *                      00 00 00 00
+ *                      00 00 00 <frame size, 16-bit LE>
  *   argument_word x(2N+2): dst=i, src=18+i, wait=false (0x0b instruction,
  *                      moves reg18+ into the main's argument window)
  *   branch 10B:        0f 00 54 + 48-bit LE disp (relative to the branch
@@ -48,11 +48,17 @@ size_t m4_blob_launch_body_offset(unsigned resource_count);
 
 /* Synthesize a launch blob. entry_offset must be 64B-aligned and < 0x8000
  * (the 9-bit entry-word field); pass 0 when the runtime assigns it later.
+ * frame_size is the per-thread frame byte count at body bytes 23-24
+ * (16-bit LE): declare max(profile->atomic_frame_size, profile->scratch_size)
+ * so both the atomic-return frame (4 when the shader uses atomics; a shader
+ * with atomics never retires without it) and the register-spill scratch
+ * frame are reserved. Device-verified: an undersized frame corrupts
+ * SAVE/FILL spill data, and scratch > 255B needs the second byte.
  * resource_count <= 18. Returns a malloc-backed blob (caller frees) or NULL
  * on invalid arguments / OOM. All VA literals are zero placeholders patched
  * per dispatch by agx_dispatch_kllm. */
 uint8_t *m4_blob_launch(unsigned resource_count, uint32_t entry_offset,
-                        size_t *out_size);
+                        uint16_t frame_size, size_t *out_size);
 
 /* Rewrite the entry word of a synthesized launch in place (runtime shader
  * registration). Returns false on invalid entry_offset. */
@@ -69,10 +75,15 @@ bool m4_blob_patch_entry(uint8_t *launch, unsigned resource_count,
  * the preamble phase and never retires (device-verified timeout). This is
  * the minimal kllm_silu_mul preamble, byte-exact from the reference corpus:
  * a 16-byte prologue shared by every reference compute preamble (byte 6 =
- * resource_count-1, verified across rc=2/3/4) plus the shared 4-byte
- * epilogue and STOP. The Apple9 tiny subset (elementwise / grid-stride, no
- * shared memory / barriers / shuffle) needs no kernel-specific uniforms and
- * its mains consume no preamble registers, so this minimal form suffices.
+ * resource_count-1, verified across rc=2/3/4) plus a 4-byte epilogue that
+ * publishes r0 (the params pointer) at argument-window dword
+ * align4(2*resource_count+2) — the first slot past the launch argument
+ * window, rounded to a 4-dword boundary (rc=2/3 -> 8, rc=4 -> 12, verified
+ * across the reference corpus; a fixed dst=8 clobbers resource 3's VA for
+ * rc=4, device-verified) — and STOP. The Apple9 tiny subset (elementwise /
+ * grid-stride, no shared memory / barriers / shuffle) needs no
+ * kernel-specific uniforms and its mains consume no preamble registers, so
+ * this minimal form suffices.
  * resource_count <= 8. Returns a malloc-backed blob (caller frees) or NULL. */
 uint8_t *m4_blob_preamble(unsigned resource_count, size_t *out_size);
 

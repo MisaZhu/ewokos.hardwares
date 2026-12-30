@@ -80,9 +80,14 @@ apple9_source_constraint(const struct agx_apple9_vir_instr *ins, unsigned source
 static struct agx_reg_constraint
 apple9_register_constraint(const struct agx_apple9_operand_constraint *c)
 {
+   /* Device-verified bank: r0..r63 only.  The scattered dest bit-6 forms
+    * (compact float, extended logic) miscompile with r64+ destinations
+    * (q8_0_gemv got=0 at gprs=68; the full suite passes at cap 64), so the
+    * machine table's wider max_index claims stay unadmitted here. */
+   const unsigned cap = 64;
    return (struct agx_reg_constraint){
       .min = c ? 2 * c->min_index : 0,
-      .max = c ? 2 * MIN2(c->max_index, 63) : 126,
+      .max = c ? 2 * MIN2(c->max_index, cap) : 2 * cap,
       .align = c ? MAX2(c->alignment_halves, 2) : 2,
       .clobber = c && (c->flags & AGX_APPLE9_OPERAND_CLOBBER),
    };
@@ -275,7 +280,12 @@ apple9_shared_dataflow(struct apple9_shared_ra *ra, nir_shader *nir,
       if (components > 1 && !pub)
          ra->vectors[ins->dest] = dest;
       if (ins->op == AGX_APPLE9_VIR_IMM) {
-         agx_mov_imm_to(&b, dest, ins->immediate);
+         agx_instr *mov = agx_mov_imm_to(&b, dest, ins->immediate);
+         mov->reg_constraints = rzalloc_array(ctx, struct agx_reg_constraint,
+                                              mov->nr_dests);
+         mov->reg_constraints[0] = apple9_register_constraint(
+            agx_apple9_find_operand(AGX_APPLE9_ENC_MOV_IMM32,
+                                    AGX_APPLE9_OPERAND_DEST));
          continue;
       }
       agx_index sources[AGX_APPLE9_MAX_VIR_SRCS];
@@ -318,13 +328,27 @@ apple9_shared_dataflow(struct apple9_shared_ra *ra, nir_shader *nir,
       if (common->op != AGX_OPCODE_COLLECT) {
          common->reg_constraints = rzalloc_array(
             ctx, struct agx_reg_constraint, common->nr_dests + nr_srcs);
-         if (common->nr_dests)
-            common->reg_constraints[0] = apple9_register_constraint(
+         if (common->nr_dests) {
+            struct agx_reg_constraint dest_constraint = apple9_register_constraint(
                agx_apple9_find_operand(ins->encoding, AGX_APPLE9_OPERAND_DEST));
+            /* Extended logic keeps its destination one register below the
+             * bank top so a doubled-source copy form still fits. */
+            if (ins->encoding == AGX_APPLE9_ENC_LOGIC_EXTENDED)
+               dest_constraint.max = MIN2(dest_constraint.max, 126);
+            /* Tuple destinations and sources must end inside the field's
+             * proven bank, not just start inside it. */
+            if (components > 1)
+               dest_constraint.max = MAX2(dest_constraint.min,
+                                          dest_constraint.max - 2 * (components - 1));
+            common->reg_constraints[0] = dest_constraint;
+         }
          for (unsigned s = 0; s < nr_srcs; ++s) {
             unsigned source = first_source[s];
             struct agx_reg_constraint c =
                apple9_register_constraint(apple9_source_constraint(ins, source));
+            unsigned width = apple9_source_width(ins, source);
+            if (width > 1)
+               c.max = MAX2(c.min, c.max - 2 * (width - 1));
             unsigned fixed = p->fixed_phys[ins->src[source]];
             if (fixed != AGX_APPLE9_PHYS_INVALID && !ra->publication[ins->src[source]])
                c.min = c.max = fixed * 2;
@@ -618,6 +642,16 @@ apple9_can_fold_wait(const struct agx_apple9_vir_instr *ins,
     * which tuple components or later uses need the completed value. */
    if (apple9_identity(ins) && ins->src[0] == p->producer.dest)
       return true;
+   /* A wide load publishes a multi-register tuple. Only the explicit identity
+    * materialization above (LOGIC_EXTENDED MASK-form wait) is proven to order
+    * the whole tuple on device. Folding the completion into a partial-component
+    * consumer uses that consumer's own dependency form (e.g. FLOAT3_EXTENDED
+    * INDEX-form), which releases the slot without ordering the trailing
+    * components — the q8_0 vec4 x-load read stale registers. Materialize the
+    * wide load instead of folding it into an arbitrary consumer. */
+   if (p->producer.op == AGX_APPLE9_VIR_DEVICE_LOAD &&
+       p->producer.dest_components > 1)
+      return false;
    /* Texture tuple handoffs are validated here for compact float consumers,
     * including retained non-leading components (EXP-M4-63). */
    bool texture = p->producer.op == AGX_APPLE9_VIR_TEXTURE_SAMPLE;

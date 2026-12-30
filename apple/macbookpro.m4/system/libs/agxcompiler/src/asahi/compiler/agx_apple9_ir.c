@@ -4751,6 +4751,74 @@ pack_minmax(const struct agx_apple9_vir_instr *instruction, const uint8_t *phys,
 }
 
 static bool
+pack_shuffle(const struct agx_apple9_vir_instr *instruction, const uint8_t *phys,
+             struct agx_apple9_packed_instruction *packed)
+{
+   if (instruction->encoding != AGX_APPLE9_ENC_SHUFFLE ||
+       instruction->nr_srcs != 2 || instruction->dest_components != 1 ||
+       (instruction->immediate & ~(3u | AGX_APPLE9_SHUFFLE_SIMD | 0xff0000u)))
+      return false;
+
+   const unsigned dst = phys[instruction->dest];
+   const unsigned a = phys[instruction->src[0]];
+   const unsigned variant = instruction->immediate & 3;
+   /* Relative forms (xor/up/down) carry a constant lane delta in immediate
+    * bits 16..23, emitted as an ALU immediate (flags 0) exactly as the full
+    * driver's agx_immediate() xor delta (agx_compile.c quad_swap_*).  The
+    * index form (variant 0, read_invocation) reads a uniform lane-ID
+    * register from src[1]. */
+   const unsigned delta = (instruction->immediate >> 16) & 0xffu;
+   const unsigned b = variant == 0 ? phys[instruction->src[1]] : delta;
+   /* The 6-byte form scatters the register high bits at 40..45, but the
+    * proven GPR bank is r0..r63 (the shared RA cap); stay inside it. */
+   if (dst >= 64 || a >= 64 || b >= 64)
+      return false;
+
+   /* Six-byte lane exchange, cross-derived from three independent sources:
+    * agx_opcodes.py ({window}shuffle*: base 0x6f, window bit 26, variant
+    * bits 38..39), agx2_disasm.c print_shuffle (dst dalu at 7..14 + 44..45,
+    * src0 alu at 16..25 + 42..43, src1 alu at 28..37 + 40..41, rotate bit
+    * 47) and agx_pack.c agx_pack_alu_dst/agx_pack_alu_src (dst bit 1 =
+    * 32-bit size; src hint discard=3/cache=2/default=1 at descriptor bits
+    * 6..7, 32-bit size flag 2 at descriptor bits 8..9; an immediate src
+    * carries flags 0 with the value low six bits at 0..5 and high two at
+    * 10..11).  Synchronous ALU: the outer packer owns the (absent)
+    * dependency field. */
+   uint8_t bytes[6] = {0x6f, 0, 0, 0, 0, 0};
+   if (instruction->immediate & AGX_APPLE9_SHUFFLE_SIMD)
+      set_bits(bytes, 26, 1, 1);
+   set_bits(bytes, 38, 2, instruction->immediate & 3);
+   /* dst: cache=0, 32-bit size, register low six bits */
+   set_bits(bytes, 8, 1, 1);
+   set_bits(bytes, 9, 6, dst);
+   /* src0: register, cache hint, 32-bit size flag.  DEVICE-PROVEN on G16/M4:
+    * the exchange reads the register CACHE, and the src hint does NOT select
+    * register-file vs cache (hint 1==2==3 all return identical stale cache
+    * content).  The tiny engine's compact ALU / authored loads never write
+    * the cache, so load-fed sources read 0 and ALU-fed sources read stale
+    * ramps.  A full-form bitop IOR with dst.cache=1 (the full driver's
+    * agx_opt_register_cache mechanism) was tried as a bridge and did NOT fix
+    * it on this hardware.  Shuffle therefore stays fail-closed gated
+    * (KUDACC_M4_SHUFFLE) until a working cache-publish path is proven. */
+   set_bits(bytes, 16, 6, a);
+   set_bits(bytes, 22, 2, 2);
+   set_bits(bytes, 25, 1, 1);
+   if (variant == 0) {
+      /* src1: uniform lane-ID register (index form) */
+      set_bits(bytes, 28, 6, b);
+      set_bits(bytes, 34, 2, (instruction->live_after_mask & 2u) ? 1 : 3);
+      set_bits(bytes, 37, 1, 1);
+      set_bits(bytes, 40, 2, (b >> 6) & 3);
+   } else {
+      /* src1: constant lane delta as an ALU immediate (flags 0) */
+      set_bits(bytes, 28, 6, b & 0x3f);
+      set_bits(bytes, 40, 2, (b >> 6) & 3);
+   }
+   packed_init(packed, bytes, sizeof(bytes));
+   return true;
+}
+
+static bool
 pack_select(const struct agx_apple9_vir_instr *instruction, const uint8_t *phys,
             struct agx_apple9_packed_instruction *packed)
 {
@@ -4896,11 +4964,21 @@ pack_predicate_compare(const struct agx_apple9_vir_instr *instruction,
    /* EXP-M4-46's native loop latches use control 0x23 even when the compare
     * operands are dead at the latch.  The 0x08/0x10 source-release controls
     * are hardware-proven only for the ordinary 0xc0-tail predicate forms;
-    * do not extrapolate them to the loop-tail form. */
+    * do not extrapolate them to the loop-tail form.
+    *
+    * The controls were only probed for the combinations 0x22 (retain both),
+    * 0x32 (release src1) and 0x3a (release both).  Releasing only src0
+    * (control 0x2a, live_after_mask == 0x2) miscompiles on T8132: a short
+    * predicate compare at the vktuner scene gate selected 0x2a and every
+    * pixel fell out of the shading branch.  When only src0 is dead, retain
+    * both sources (0x22) instead; retaining a dead source is conservative
+    * and matches the proven both-live form. */
    if (!loop_form) {
-      if (!(instruction->live_after_mask & BITFIELD_BIT(0)))
-         control |= 0x08;
-      if (!(instruction->live_after_mask & BITFIELD_BIT(1)))
+      const bool keep_src0 = instruction->live_after_mask & BITFIELD_BIT(0);
+      const bool keep_src1 = instruction->live_after_mask & BITFIELD_BIT(1);
+      if (!keep_src0 && !keep_src1)
+         control |= 0x18;
+      else if (!keep_src1)
          control |= 0x10;
    }
 
@@ -5588,8 +5666,8 @@ pack_vir_instruction_body(const struct agx_apple9_vir_instr *instruction,
       return pack_cube(instruction, phys, packed);
    case AGX_APPLE9_VIR_IMAD:
       return pack_imad(instruction, phys, packed);
-   case AGX_APPLE9_VIR_IAND:
    case AGX_APPLE9_VIR_IOR:
+   case AGX_APPLE9_VIR_IAND:
    case AGX_APPLE9_VIR_IXOR:
       return pack_logic(instruction, phys, packed);
    case AGX_APPLE9_VIR_IMIN:
@@ -5611,6 +5689,8 @@ pack_vir_instruction_body(const struct agx_apple9_vir_instr *instruction,
       return pack_fma(instruction, phys, packed);
    case AGX_APPLE9_VIR_SELECT:
       return pack_select(instruction, phys, packed);
+   case AGX_APPLE9_VIR_SHUFFLE:
+      return pack_shuffle(instruction, phys, packed);
    case AGX_APPLE9_VIR_PREDICATE_COMPARE:
       return pack_predicate_compare(instruction, phys, packed);
    case AGX_APPLE9_VIR_EXEC_MASK_PUSH: {

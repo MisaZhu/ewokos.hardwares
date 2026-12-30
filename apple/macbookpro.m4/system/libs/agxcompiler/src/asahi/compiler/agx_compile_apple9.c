@@ -339,6 +339,15 @@ apple9_element_index(nir_intrinsic_instr *intr, nir_def *offset,
       return false;
    unsigned stride = components == 1 ? 1 : components == 2 ? 2 : 4;
    unsigned bytes = element_size * stride;
+   /* The tuple index below shifts the byte offset by log2(bytes): a base
+    * that is not a multiple of the whole tuple would truncate silently.
+    * Reject instead (fail-closed), matching the vectorizer callback. */
+   if (components > 1) {
+      unsigned align = nir_combined_align(nir_intrinsic_align_mul(intr),
+                                          nir_intrinsic_align_offset(intr));
+      if (align < bytes)
+         return false;
+   }
    nir_builder b = nir_builder_at(nir_before_instr(&intr->instr));
    nir_scalar scalar = apple9_chase_trivial(nir_get_scalar(offset, 0));
    uint32_t constant;
@@ -617,6 +626,11 @@ apple9_instruction_is_in_subset(nir_instr *instr, bool graphics)
              op == nir_intrinsic_load_subgroup_invocation ||
              op == nir_intrinsic_load_subgroup_id ||
              op == nir_intrinsic_load_subgroup_size ||
+             op == nir_intrinsic_shuffle_xor ||
+             op == nir_intrinsic_shuffle_up ||
+             op == nir_intrinsic_shuffle_down ||
+             op == nir_intrinsic_shuffle ||
+             op == nir_intrinsic_read_invocation ||
              op == nir_intrinsic_load_ssbo || op == nir_intrinsic_load_ubo ||
              op == nir_intrinsic_store_ssbo ||
              op == nir_intrinsic_ssbo_atomic ||
@@ -642,8 +656,26 @@ struct apple9_loop_context {
    unsigned mask_depth;
 };
 
+#define APPLE9_IMM_CACHE_SIZE 512
+/* Values materialized once in the prologue block and reused by every block. */
+#define APPLE9_GLOBAL_IMM_MAX 64
+
+struct apple9_imm_cache_entry {
+   uint32_t value;
+   uint32_t vreg_plus_one;
+   struct agx_apple9_block *block;
+};
+
+struct apple9_global_imm {
+   uint32_t value;
+   uint32_t vreg_plus_one;
+};
+
 struct apple9_dag_lower {
    struct agx_apple9_vir_program program;
+   struct apple9_imm_cache_entry imm_cache[APPLE9_IMM_CACHE_SIZE];
+   struct apple9_global_imm global_imms[APPLE9_GLOBAL_IMM_MAX];
+   unsigned global_imm_count;
    nir_shader *nir;
    uint32_t *ssa_to_vreg;
    struct agx_apple9_block **nir_blocks;
@@ -712,18 +744,47 @@ apple9_dag_emit(struct apple9_dag_lower *lower, enum agx_apple9_vir_opcode op,
 static uint32_t
 apple9_dag_imm(struct apple9_dag_lower *lower, uint32_t value)
 {
+   if (lower->structured_cf && value == 0 &&
+       lower->zero_vreg != AGX_APPLE9_VREG_INVALID)
+      return lower->zero_vreg;
+
+   /* Hot constants pre-materialized in the prologue block dominate all uses. */
+   for (unsigned i = 0; i < lower->global_imm_count; ++i) {
+      if (lower->global_imms[i].value == value)
+         return lower->global_imms[i].vreg_plus_one - 1;
+   }
+
+   unsigned slot = ((value * 2654435761u) >> 23) & (APPLE9_IMM_CACHE_SIZE - 1);
+   struct agx_apple9_block *block = lower->program.current_block;
+   if (block != NULL) {
+      struct apple9_imm_cache_entry *entry = &lower->imm_cache[slot];
+      if (entry->vreg_plus_one && entry->value == value &&
+          entry->block == block)
+         return entry->vreg_plus_one - 1;
+   }
+
    /* Metal normally folds a scalar literal into the consuming ALU operand
     * descriptor.  Until those immediate forms are selected generally, use
     * the independently executed mode-2 raw write.  EXP-M4-37 validates its
     * complete six-bit destination field, so the allocator may place the
     * result anywhere in r0..r63. */
+   uint32_t result;
    if (value > 0x7f)
-      return apple9_dag_emit(lower, AGX_APPLE9_VIR_IMM,
-                             AGX_APPLE9_ENC_MOV_IMM32, NULL, 0, value);
+      result = apple9_dag_emit(lower, AGX_APPLE9_VIR_IMM,
+                               AGX_APPLE9_ENC_MOV_IMM32, NULL, 0, value);
+   else
+      result = apple9_dag_emit(lower, AGX_APPLE9_VIR_IMM,
+                               AGX_APPLE9_ENC_MOV_IMM_COMPACT, NULL, 0, value);
 
-   return apple9_dag_emit(lower, AGX_APPLE9_VIR_IMM,
-                                      AGX_APPLE9_ENC_MOV_IMM_COMPACT, NULL, 0,
-                                      value);
+   block = lower->program.current_block;
+   if (result != AGX_APPLE9_VREG_INVALID && block != NULL) {
+      lower->imm_cache[slot] = (struct apple9_imm_cache_entry){
+         .value = value,
+         .vreg_plus_one = result + 1,
+         .block = block,
+      };
+   }
+   return result;
 }
 
 static uint32_t
@@ -732,6 +793,110 @@ apple9_dag_zero(struct apple9_dag_lower *lower)
    if (lower->zero_vreg == AGX_APPLE9_VREG_INVALID)
       lower->zero_vreg = apple9_dag_imm(lower, 0);
    return lower->zero_vreg;
+}
+
+/*
+ * The per-block immediate cache keeps NIR blocks independent, so a literal
+ * used inside a loop is re-materialized in every block of the body on every
+ * iteration.  Count scalar constants over the whole function and materialize
+ * the genuinely hot ones once in the prologue block; the prologue dominates
+ * every block, so apple9_dag_imm can reuse the vreg everywhere.  The count
+ * threshold keeps the extra persistent registers bounded, and values are only
+ * selected when re-materialization would clearly cost more instructions.
+ * fabs/fneg and the signed compares synthesize their own mask constants, so
+ * those are counted alongside the NIR literals they would otherwise emit.
+ */
+#define APPLE9_PRESEED_THRESHOLD 16
+#define APPLE9_PRESEED_TABLE 2048
+
+static void
+apple9_count_const(uint32_t *table, uint32_t value)
+{
+   if (value == 0)
+      return;
+   unsigned slot = ((value * 2654435761u) >> 21) & (APPLE9_PRESEED_TABLE - 1);
+   for (unsigned probe = 0; probe < APPLE9_PRESEED_TABLE; ++probe) {
+      unsigned i = (slot + probe) & (APPLE9_PRESEED_TABLE - 1);
+      if (table[2 * i] == 0)
+         table[2 * i] = value;
+      if (table[2 * i] == value) {
+         if (table[2 * i + 1] != UINT32_MAX)
+            table[2 * i + 1]++;
+         return;
+      }
+   }
+}
+
+static bool
+apple9_preseed_constants(struct apple9_dag_lower *lower, nir_shader *nir,
+                         nir_function_impl *impl)
+{
+   uint32_t *table = calloc(APPLE9_PRESEED_TABLE * 2, sizeof(uint32_t));
+   if (table == NULL)
+      return false;
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_load_const) {
+            nir_load_const_instr *load = nir_instr_as_load_const(instr);
+            if (load->def.bit_size > 32)
+               continue;
+            for (unsigned c = 0; c < load->def.num_components; ++c) {
+               uint32_t value =
+                  nir_const_value_as_uint(load->value[c], load->def.bit_size);
+               if (load->def.bit_size < 32)
+                  value &= BITFIELD_MASK(load->def.bit_size);
+               apple9_count_const(table, value);
+            }
+         } else if (instr->type == nir_instr_type_alu) {
+            switch (nir_instr_as_alu(instr)->op) {
+            case nir_op_fabs:
+               apple9_count_const(table, 0x7fffffffu);
+               break;
+            case nir_op_fneg:
+            case nir_op_ineg:
+               apple9_count_const(table, 0x80000000u);
+               break;
+            case nir_op_ilt:
+            case nir_op_ige:
+               apple9_count_const(table, 0x80000000u);
+               apple9_count_const(table, 0x80000000u);
+               apple9_count_const(table, 1u);
+               break;
+            case nir_op_flt:
+            case nir_op_fge:
+            case nir_op_feq:
+            case nir_op_fneu:
+            case nir_op_ieq:
+            case nir_op_ine:
+            case nir_op_ult:
+            case nir_op_uge:
+               apple9_count_const(table, 1u);
+               break;
+            default:
+               break;
+            }
+         }
+      }
+   }
+   for (unsigned i = 0; i < APPLE9_PRESEED_TABLE; ++i) {
+      uint32_t value = table[2 * i];
+      uint32_t count = table[2 * i + 1];
+      if (value == 0 || count < APPLE9_PRESEED_THRESHOLD)
+         continue;
+      if (lower->global_imm_count == APPLE9_GLOBAL_IMM_MAX)
+         break;
+      uint32_t vreg = apple9_dag_imm(lower, value);
+      if (vreg == AGX_APPLE9_VREG_INVALID) {
+         free(table);
+         return false;
+      }
+      lower->global_imms[lower->global_imm_count++] = (struct apple9_global_imm){
+         .value = value,
+         .vreg_plus_one = vreg + 1,
+      };
+   }
+   free(table);
+   return true;
 }
 
 static uint32_t
@@ -1398,7 +1563,8 @@ apple9_lower_dag_scalar(struct apple9_dag_lower *lower, nir_scalar scalar)
 
    uint32_t value = AGX_APPLE9_VREG_INVALID;
    uint32_t constant;
-   if (nir_scalar_is_const(scalar)) {
+   const bool const_value = nir_scalar_is_const(scalar);
+   if (const_value) {
       constant = nir_scalar_as_uint(scalar);
       if (scalar.def->bit_size < 32)
          constant &= BITFIELD_MASK(scalar.def->bit_size);
@@ -1606,6 +1772,64 @@ apple9_lower_dag_scalar(struct apple9_dag_lower *lower, nir_scalar scalar)
       } else if (subgroup_size) {
          /* Native Metal materializes the architectural SIMD width. */
          value = apple9_dag_imm(lower, 32);
+      } else if (intr && (intr->intrinsic == nir_intrinsic_shuffle_xor ||
+                          intr->intrinsic == nir_intrinsic_shuffle_up ||
+                          intr->intrinsic == nir_intrinsic_shuffle_down)) {
+         /* Fail-closed intake: 32-bit exchange with a compile-time-constant
+          * lane delta, which is uniform across the SIMD group by
+          * construction.  Runtime/divergent deltas keep the static reject
+          * (agx_lower_divergent_shuffle.c is the reference if ever needed).
+          * The full-SIMD window matches the 32-lane subgroup the launcher
+          * dispatches; quad-window forms stay unadmitted. */
+         if (scalar.def->bit_size != 32 ||
+             intr->src[0].ssa->bit_size != 32 ||
+             intr->src[1].ssa->bit_size != 32 ||
+             !nir_src_is_const(intr->src[1])) {
+            lower->reason =
+               "Apple9 shuffle requires a constant 32-bit lane delta";
+            return AGX_APPLE9_VREG_INVALID;
+         }
+         uint32_t data = apple9_lower_dag_scalar(lower,
+            nir_get_scalar(intr->src[0].ssa, scalar.comp));
+         if (data == AGX_APPLE9_VREG_INVALID)
+            return data;
+         uint32_t lane = apple9_dag_imm(lower, nir_src_as_uint(intr->src[1]));
+         const unsigned variant =
+            intr->intrinsic == nir_intrinsic_shuffle_xor ? 1 :
+            intr->intrinsic == nir_intrinsic_shuffle_up ? 2 : 3;
+         const uint32_t shuffle_srcs[2] = {data, lane};
+         /* The lane delta is a compile-time constant: carry it in the
+          * immediate (bits 16..23) so the packer emits src1 as an ALU
+          * immediate, exactly as the full driver's agx_immediate() xor
+          * delta (agx_compile.c quad_swap_*).  A register-encoded delta
+          * mis-selects lanes on the device. */
+         value = apple9_dag_emit(lower, AGX_APPLE9_VIR_SHUFFLE,
+            AGX_APPLE9_ENC_SHUFFLE, shuffle_srcs, 2,
+            variant | AGX_APPLE9_SHUFFLE_SIMD |
+            ((nir_src_as_uint(intr->src[1]) & 0xffu) << 16));
+      } else if (intr && intr->intrinsic == nir_intrinsic_read_invocation) {
+         /* Index-form shuffle (read_invocation): the lane ID is a uniform
+          * runtime register, matching the full driver's agx_shuffle_to
+          * (agx_compile.c).  Diagnostic path to characterize the index
+          * variant on the device. */
+         if (scalar.def->bit_size != 32 ||
+             intr->src[0].ssa->bit_size != 32 ||
+             intr->src[1].ssa->bit_size != 32) {
+            lower->reason = "Apple9 read_invocation requires 32-bit operands";
+            return AGX_APPLE9_VREG_INVALID;
+         }
+         uint32_t data = apple9_lower_dag_scalar(lower,
+            nir_get_scalar(intr->src[0].ssa, scalar.comp));
+         if (data == AGX_APPLE9_VREG_INVALID)
+            return data;
+         uint32_t lane = apple9_lower_dag_scalar(lower,
+            nir_get_scalar(intr->src[1].ssa, 0));
+         if (lane == AGX_APPLE9_VREG_INVALID)
+            return lane;
+         const uint32_t shuffle_srcs[2] = {data, lane};
+         value = apple9_dag_emit(lower, AGX_APPLE9_VIR_SHUFFLE,
+            AGX_APPLE9_ENC_SHUFFLE, shuffle_srcs, 2,
+            0 | AGX_APPLE9_SHUFFLE_SIMD);
       } else if (nir_def_instr_type(scalar.def) == nir_instr_type_intrinsic &&
                  nir_def_as_intrinsic(scalar.def)->intrinsic ==
                     nir_intrinsic_load_num_workgroups) {
@@ -1810,16 +2034,33 @@ apple9_lower_dag_scalar(struct apple9_dag_lower *lower, nir_scalar scalar)
          } else if (op == nir_op_bcsel) {
             uint32_t if_true = apple9_lower_dag_source(lower, scalar, 1);
             uint32_t if_false = apple9_lower_dag_source(lower, scalar, 2);
-            uint32_t condition = apple9_lower_bool_scalar(
-               lower, nir_scalar_chase_alu_src(scalar, 0));
-            uint32_t zero = apple9_dag_zero(lower);
             if (if_true != AGX_APPLE9_VREG_INVALID &&
-                if_false != AGX_APPLE9_VREG_INVALID &&
-                condition != AGX_APPLE9_VREG_INVALID &&
-                zero != AGX_APPLE9_VREG_INVALID)
-               value =
-                  apple9_emit_dag_select_raw(lower, zero, condition, if_true,
-                                             if_false, AGX_APPLE9_SELECT_ULT);
+                if_false != AGX_APPLE9_VREG_INVALID) {
+               nir_scalar cond_scalar = apple9_chase_trivial(
+                  nir_scalar_chase_alu_src(scalar, 0));
+               struct apple9_compare compare;
+               /* A direct comparison condition folds into SELECT's own
+                * compare field (compare+select in one instruction).  Going
+                * through apple9_lower_bool_scalar would materialize the
+                * Boolean as a 0/1 GPR with a first SELECT and then spend a
+                * second SELECT on zero<cond. */
+               if (nir_def_instr_type(cond_scalar.def) == nir_instr_type_alu &&
+                   apple9_normalize_compare(nir_scalar_alu_op(cond_scalar),
+                                            &compare))
+                  value = apple9_emit_dag_select(lower, cond_scalar, if_true,
+                                                 if_false);
+               if (value == AGX_APPLE9_VREG_INVALID) {
+                  lower->reason = NULL;
+                  uint32_t condition = apple9_lower_bool_scalar(
+                     lower, nir_scalar_chase_alu_src(scalar, 0));
+                  uint32_t zero = apple9_dag_zero(lower);
+                  if (condition != AGX_APPLE9_VREG_INVALID &&
+                      zero != AGX_APPLE9_VREG_INVALID)
+                     value = apple9_emit_dag_select_raw(
+                        lower, zero, condition, if_true, if_false,
+                        AGX_APPLE9_SELECT_ULT);
+               }
+            }
          } else if (op == nir_op_b2i32) {
             value = apple9_lower_bool_scalar(
                lower, nir_scalar_chase_alu_src(scalar, 0));
@@ -1975,7 +2216,7 @@ apple9_lower_dag_scalar(struct apple9_dag_lower *lower, nir_scalar scalar)
    if (value == AGX_APPLE9_VREG_INVALID && lower->reason == NULL)
       lower->reason =
          "Apple9 DAG compiler encountered an unsupported scalar operation";
-   if (value != AGX_APPLE9_VREG_INVALID)
+   if (value != AGX_APPLE9_VREG_INVALID && !const_value)
       lower->ssa_to_vreg[key] = value;
    return value;
 }
@@ -3426,6 +3667,37 @@ apple9_emit_cf_list(struct apple9_dag_lower *lower,
    return true;
 }
 
+/* Merge adjacent scalar buffer accesses into native tuples. The DAG load
+ * lowering keeps a multi-component access whole (one wide DEVICE_LOAD, one
+ * scoreboard slot), so admit exactly the shapes the memory format accepts:
+ * 32-bit lanes, up to a vec4, no holes. The wide index is offset >> log2(tuple
+ * bytes) with a fixed std430 scale, so the base offset must be a multiple of
+ * the whole tuple (16 B for vec3/vec4, 8 B for vec2) — element alignment alone
+ * would let the shift truncate a misaligned base silently (the q4_0 18 B
+ * block precedent). */
+static bool
+apple9_mem_vectorize_cb(unsigned align_mul, unsigned align_offset,
+                        unsigned bit_size, unsigned num_components,
+                        int64_t hole_size, nir_intrinsic_instr *low,
+                        nir_intrinsic_instr *high, void *data)
+{
+   if (hole_size > 0)
+      return false;
+
+   if (num_components > 4)
+      return false;
+
+   if (bit_size != 32)
+      return false;
+
+   unsigned stride = num_components == 2 ? 2 : 4;
+   unsigned align = nir_combined_align(align_mul, align_offset);
+   if (stride * (bit_size / 8) > align)
+      return false;
+
+   return true;
+}
+
 static bool
 apple9_compile_dag(nir_shader *nir, struct agx_shader_part *out,
                    struct agx_apple9_compute_profile *profile,
@@ -3437,6 +3709,10 @@ apple9_compile_dag(nir_shader *nir, struct agx_shader_part *out,
       .callback = apple9_memory_format,
    };
    nir_opt_load_store_update_alignments(nir);
+   nir_opt_load_store_vectorize(nir, &(const nir_load_store_vectorize_options){
+      .modes = nir_var_mem_ssbo | nir_var_mem_ubo,
+      .callback = apple9_mem_vectorize_cb,
+   });
    nir_lower_mem_access_bit_sizes(nir, &memory_options);
    /* Memory legalization can create pack/unpack operations after the common
     * preprocessing pipeline. Use Mesa's arithmetic lowering for Apple9's
@@ -3557,6 +3833,13 @@ apple9_compile_dag(nir_shader *nir, struct agx_shader_part *out,
     * bypassing that arm, even if its GPR remains live at the later use. */
    if (lower.structured_cf && apple9_dag_zero(&lower) == AGX_APPLE9_VREG_INVALID) {
       *reason = "could not initialize Apple9 control-flow zero";
+      goto fail;
+   }
+   /* Materialize hot scalar literals once in the prologue block. They dominate
+    * every block, so loop bodies no longer re-materialize them per iteration. */
+   if (lower.structured_cf &&
+       !apple9_preseed_constants(&lower, nir, impl)) {
+      *reason = "could not pre-seed Apple9 constants";
       goto fail;
    }
    /* System values are cached by selector across the whole shader. Read them
@@ -3981,9 +4264,33 @@ fail:
    return false;
 }
 
+/* Unsigned division by a power-of-two constant is a logical shift. Rewrite
+ * it before the generic quotient lowering: the reciprocal expansion hides
+ * the address divisibility that the memory vectorizer needs to prove wide
+ * tuple alignment. */
+static bool
+apple9_lower_udiv_pot(nir_builder *b, nir_alu_instr *alu, void *data)
+{
+   if (alu->op != nir_op_udiv || alu->def.bit_size != 32 ||
+       !nir_src_is_const(alu->src[1].src))
+      return false;
+
+   uint32_t divisor = nir_src_as_uint(alu->src[1].src);
+   if (divisor == 0 || !util_is_power_of_two_or_zero(divisor))
+      return false;
+
+   b->cursor = nir_before_instr(&alu->instr);
+   nir_def *source = nir_ssa_for_alu_src(b, alu, 0);
+   nir_def *value = nir_ushr_imm(b, source, util_logbase2(divisor));
+   nir_def_replace(&alu->def, value);
+   return true;
+}
+
 static void
 apple9_lower_idiv(nir_shader *nir)
 {
+   nir_shader_alu_pass(nir, apple9_lower_udiv_pot, nir_metadata_none, NULL);
+
    /* Integer division uses NIR's quotient/refinement lowering. The backend
     * has ordinary 32-bit multiplies; expand the high product into those
     * operations until a native high-product encoding is modeled. */
@@ -4005,6 +4312,96 @@ apple9_lower_idiv(nir_shader *nir)
    }
 }
 
+/* Apple9-local ALU cleanup run after scalarization. The shared NIR build only
+ * ships a focused nir_opt_algebraic() (V3D lowering), so a few cheap scalar
+ * identities survive the optimisation loop and inflate the bounded compiler's
+ * output: select-with-constant-condition (left behind when if-conversion was
+ * folded to a constant afterwards), identical-operand selects, multiply by
+ * 1.0, and unfused fmul+fadd pairs. Fold/fuse them here, after all passes
+ * that call nir_opt_algebraic() so the result reaches codegen untouched. */
+static bool
+apple9_fold_alu_cb(nir_builder *b, nir_alu_instr *alu, UNUSED void *data)
+{
+   unsigned first, second, pick;
+   nir_alu_instr *mul = NULL;
+
+   switch (alu->op) {
+   case nir_op_bcsel: {
+      nir_scalar cond = nir_scalar_resolved(alu->src[0].src.ssa,
+                                            alu->src[0].swizzle[0]);
+      bool pick_then;
+      if (nir_scalar_is_const(cond)) {
+         pick_then = nir_scalar_as_bool(cond);
+      } else {
+         nir_scalar t = nir_scalar_resolved(alu->src[1].src.ssa,
+                                            alu->src[1].swizzle[0]);
+         nir_scalar f = nir_scalar_resolved(alu->src[2].src.ssa,
+                                            alu->src[2].swizzle[0]);
+         if (!nir_scalar_equal(t, f))
+            return false;
+         pick_then = true;
+      }
+      b->cursor = nir_before_instr(&alu->instr);
+      nir_def_replace(&alu->def, nir_ssa_for_alu_src(b, alu,
+                                                     pick_then ? 1 : 2));
+      return true;
+   }
+   case nir_op_fmul: {
+      if (alu->def.bit_size != 16 && alu->def.bit_size != 32)
+         return false;
+      nir_scalar a = nir_scalar_resolved(alu->src[0].src.ssa,
+                                         alu->src[0].swizzle[0]);
+      nir_scalar c = nir_scalar_resolved(alu->src[1].src.ssa,
+                                         alu->src[1].swizzle[0]);
+      if (!nir_scalar_is_const(a) && nir_scalar_is_const(c) &&
+          nir_scalar_as_float(c) == 1.0) {
+         pick = 0;
+      } else if (!nir_scalar_is_const(c) && nir_scalar_is_const(a) &&
+                 nir_scalar_as_float(a) == 1.0) {
+         pick = 1;
+      } else {
+         return false;
+      }
+      b->cursor = nir_before_instr(&alu->instr);
+      nir_def_replace(&alu->def, nir_ssa_for_alu_src(b, alu, pick));
+      return true;
+   }
+   case nir_op_fadd: {
+      if (alu->def.bit_size != 32 || alu->fp_math_ctrl != 0)
+         return false;
+      for (first = 0; first < 2; first++) {
+         nir_def *src = alu->src[first].src.ssa;
+         nir_instr *src_instr = nir_def_instr(src);
+         if (src_instr->type != nir_instr_type_alu)
+            continue;
+         nir_alu_instr *cand = nir_instr_as_alu(src_instr);
+         if (cand->op != nir_op_fmul || cand->def.bit_size != 32 ||
+             cand->fp_math_ctrl != 0 || !list_is_singular(&src->uses))
+            continue;
+         mul = cand;
+         break;
+      }
+      if (mul == NULL)
+         return false;
+      second = 1 - first;
+      nir_alu_instr *ffma = nir_alu_instr_create(b->shader, nir_op_ffma);
+      nir_def_init(&ffma->instr, &ffma->def, 1, 32);
+      ffma->src[0].src = mul->src[0].src;
+      ffma->src[0].swizzle[0] = mul->src[0].swizzle[0];
+      ffma->src[1].src = mul->src[1].src;
+      ffma->src[1].swizzle[0] = mul->src[1].swizzle[0];
+      ffma->src[2].src = alu->src[second].src;
+      ffma->src[2].swizzle[0] = alu->src[second].swizzle[0];
+      b->cursor = nir_before_instr(&alu->instr);
+      nir_builder_instr_insert(b, &ffma->instr);
+      nir_def_replace(&alu->def, &ffma->def);
+      return true;
+   }
+   default:
+      return false;
+   }
+}
+
 bool
 agx_compile_apple9_tiny(nir_shader *nir, struct agx_shader_part *out,
                         struct agx_apple9_compute_profile *profile,
@@ -4020,16 +4417,25 @@ agx_compile_apple9_tiny(nir_shader *nir, struct agx_shader_part *out,
    nir_lower_vars_to_ssa(nir);
    bool progress;
    do {
-      progress = nir_opt_constant_folding(nir);
+      progress = nir_opt_algebraic(nir);
+      progress |= nir_opt_constant_folding(nir);
       progress |= nir_opt_copy_prop(nir);
       progress |= nir_opt_remove_phis(nir);
       progress |= nir_opt_dead_cf(nir);
       progress |= nir_opt_dce(nir);
+      progress |= nir_opt_cse(nir);
    } while (progress);
    apple9_lower_idiv(nir);
    agx_nir_lower_apple9_math(nir);
    nir_lower_alu_to_scalar(nir, NULL, NULL);
    nir_lower_all_phis_to_scalar(nir);
+   for (bool changed = true; changed;) {
+      changed = nir_shader_alu_pass(nir, apple9_fold_alu_cb,
+                                    nir_metadata_none, NULL);
+      changed |= nir_opt_constant_folding(nir);
+      changed |= nir_opt_copy_prop(nir);
+      changed |= nir_opt_dce(nir);
+   }
 
    if (getenv("AGX_APPLE9_TRACE_NIR") != NULL)
       nir_print_shader(nir, stderr);

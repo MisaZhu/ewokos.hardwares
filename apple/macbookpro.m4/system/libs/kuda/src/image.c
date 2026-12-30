@@ -84,15 +84,22 @@ CUresult m4_module_parse(CUmodule mod, const void *image, size_t size_hint)
             !range_ok(size, rec.launch_offset, rec.launch_bytes))
             goto invalid;
 
-        /* native package arguments: SSBOs resolve to declared pointer
-           bindings, the params UBO to the reserved AGX binding 3 */
+        /* native package arguments: the params UBO takes the reserved AGX
+           binding 3; SSBOs take dense pointer bindings with 3 skipped
+           (m4_kuda_ssbo_binding), so no resource can collide with the page */
+        unsigned ssbo_seen = 0;
         for (unsigned r = 0; r < rec.resource_count; r++) {
+            unsigned b = rec.resource_binding[r];
             if (rec.resource_kind[r] == M4_KUDA_RESOURCE_UBO) {
-                if (rec.resource_binding[r] != 3u)
+                if (b != 3u)
                     goto invalid;
             } else if (rec.resource_kind[r] == M4_KUDA_RESOURCE_SSBO) {
-                if (rec.resource_binding[r] >= rec.pointer_count)
+                if (b == 3u || b >= 8u)
                     goto invalid;
+                unsigned ptr = m4_kuda_binding_pointer(b);
+                if (ptr >= rec.pointer_count || (ssbo_seen & (1u << ptr)))
+                    goto invalid;
+                ssbo_seen |= 1u << ptr;
             } else {
                 goto invalid;
             }

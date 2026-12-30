@@ -235,3 +235,35 @@ agx_nir_lower_subgroups(nir_shader *s)
 
    return progress;
 }
+
+/* Apple9 compute-subset variant.  The tiny engine carries a native
+ * shuffle_xor/up/down intake (constant lane delta), so the specialized
+ * forms must NOT be rounded through the generic nir_intrinsic_shuffle:
+ * lower_relative_shuffle would turn them into index shuffles and the
+ * AGX-only pass above would expand those into read_invocation selects,
+ * which the subset declines.  Everything else matches the full driver. */
+bool
+agx_nir_lower_subgroups_apple9(nir_shader *s)
+{
+   nir_lower_subgroups_options opts = {
+      .filter = lower_subgroup_filter,
+      .lower_read_first_invocation = true,
+      .lower_inverse_ballot = true,
+      .lower_to_scalar = true,
+      .lower_relative_shuffle = false,
+      .lower_rotate_to_shuffle = true,
+      .lower_subgroup_masks = true,
+      .lower_reduce = true,
+      .lower_vote = true,
+      .ballot_components = 1,
+      .ballot_bit_size = 32,
+      .subgroup_size = 32,
+   };
+
+   bool progress = nir_lower_subgroups(s, &opts);
+
+   progress |=
+      nir_shader_intrinsics_pass(s, lower, nir_metadata_control_flow, NULL);
+
+   return progress;
+}

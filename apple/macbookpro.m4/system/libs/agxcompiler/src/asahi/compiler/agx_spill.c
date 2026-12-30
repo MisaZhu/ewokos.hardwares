@@ -295,10 +295,16 @@ remat_to(agx_builder *b, agx_index dst, struct spill_ctx *ctx, unsigned node)
    assert(can_remat(I));
 
    switch (I->op) {
-   case AGX_OPCODE_MOV_IMM:
-      return agx_mov_imm_to(b, dst, I->imm);
-   case AGX_OPCODE_GET_SR:
-      return agx_get_sr_to(b, dst, I->sr);
+   case AGX_OPCODE_MOV_IMM: {
+      agx_instr *R = agx_mov_imm_to(b, dst, I->imm);
+      R->reg_constraints = I->reg_constraints;
+      return R;
+   }
+   case AGX_OPCODE_GET_SR: {
+      agx_instr *R = agx_get_sr_to(b, dst, I->sr);
+      R->reg_constraints = I->reg_constraints;
+      return R;
+   }
    default:
       UNREACHABLE("invalid remat");
    }

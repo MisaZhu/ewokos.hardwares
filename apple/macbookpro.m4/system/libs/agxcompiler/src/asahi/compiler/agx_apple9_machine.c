@@ -436,6 +436,32 @@ static const struct agx_apple9_encoding_info encodings[] = {
                   AGX_APPLE9_EVIDENCE_HARDWARE),
             },
       },
+   [AGX_APPLE9_ENC_SHUFFLE] =
+      {
+         .name = "shuffle",
+         .length = 6,
+         .operand_count = 3,
+         .allocator_safe = true,
+         /* Byte layout cross-derived from agx_opcodes.py {window}shuffle*,
+          * agx2_disasm.c print_shuffle and agx_pack.c agx_pack_alu; the
+          * lane-exchange semantics stay BYTE_DIFF until the device probe. */
+         .evidence = AGX_APPLE9_EVIDENCE_BYTE_DIFF,
+         /* Synchronous ALU: a pending async source is materialized by the
+          * common scoreboard lowering before the exchange reads it. */
+         .dependency_layout = AGX_APPLE9_DEPENDENCY_NONE,
+         .operands =
+            {
+               GPR(AGX_APPLE9_OPERAND_DEST, AGX_APPLE9_WIDTH_32,
+                   95, 2, AGX_APPLE9_OPERAND_ALLOCATABLE,
+                   AGX_APPLE9_EVIDENCE_BYTE_DIFF),
+               GPR(AGX_APPLE9_OPERAND_SRC0, AGX_APPLE9_WIDTH_32,
+                   95, 2, AGX_APPLE9_OPERAND_ALLOCATABLE,
+                   AGX_APPLE9_EVIDENCE_BYTE_DIFF),
+               GPR(AGX_APPLE9_OPERAND_SRC1, AGX_APPLE9_WIDTH_32,
+                   95, 2, AGX_APPLE9_OPERAND_ALLOCATABLE,
+                   AGX_APPLE9_EVIDENCE_BYTE_DIFF),
+            },
+      },
    [AGX_APPLE9_ENC_CUBE] =
       {
          .name = "cube",
