@@ -308,13 +308,6 @@ static u64 displayd_prepare_fb(u32 w, u32 h) {
     return dva;
 }
 
-static u32 displayd_panel_notch(u32 mode_h) {
-    if (!g_internal_panel || fb_fw_height == 0 || mode_h <= fb_fw_height)
-        return 0;
-    u32 notch = mode_h - fb_fw_height;
-    return notch <= 160u ? notch : 0;
-}
-
 static void displayd_fill_layer(dcp_layer_t* layer, u64 fb_dva,
         const dcp_timing_mode_t* t) {
     memset(layer, 0, sizeof(*layer));
@@ -447,9 +440,9 @@ static int displayd_program_mode(int timing_cnt, int color_cnt) {
     g_panel_color_cnt = color_cnt;
     g_mode_change_cnt = 0;
     u32 fb_stride = (tbest.width * 4u + 63u) & ~63u;
-    u32 notch = displayd_panel_notch(tbest.height);
-    u32 visible_h = tbest.height - notch;
-    publish_fb_geometry(tbest.width, visible_h, cbest.bpp,
+    /* Scan out the full panel mode including the rows beside the notch;
+     * the physical notch only occludes its own center area, macOS-style. */
+    publish_fb_geometry(tbest.width, tbest.height, cbest.bpp,
             APPLE_M4_FB_FMT_BGRA);
     {
         /* timing fps is 16.16 fixed point: derive the final presentation
@@ -474,16 +467,13 @@ static int displayd_program_mode(int timing_cnt, int color_cnt) {
         printf("displayd: framebuffer CPU map failed\n");
         return -1;
     }
-    if (notch)
-        memset(fb_cpu, 0, (size_t)fb_stride * notch);
     memset(&_fb_info, 0, sizeof(_fb_info));
     _fb_info.width = tbest.width;
-    _fb_info.height = visible_h;
+    _fb_info.height = tbest.height;
     _fb_info.vwidth = tbest.width;
-    _fb_info.vheight = visible_h;
+    _fb_info.vheight = tbest.height;
     _fb_info.pitch = fb_stride;
     _fb_info.depth = 32;
-    _fb_info.yoffset = notch;
     _fb_info.pointer = (ewokos_addr_t)(uintptr_t)fb_cpu;
     _fb_info.size = (uint32_t)fb_size;
     _fb_info.size_max = (uint32_t)fb_size;
@@ -491,8 +481,7 @@ static int displayd_program_mode(int timing_cnt, int color_cnt) {
     _fb_info.phy_base = fb_phys;
     _fb_info.bus_base = fb_phys;
 
-    printf("displayd: done visible=%ux%u notch=%u\n",
-            tbest.width, visible_h, notch);
+    printf("displayd: done %ux%u\n", tbest.width, tbest.height);
     return 0;
 }
 

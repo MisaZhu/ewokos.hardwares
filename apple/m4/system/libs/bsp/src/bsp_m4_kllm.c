@@ -116,8 +116,14 @@ static int m4_kllm_valid(const m4_pgl_kernel2_t *k, uint32_t size)
 int m4_kllm_register(const m4_pgl_kernel2_t *k, const uint8_t *blob,
 		uint32_t size, const char *name)
 {
-	if(!m4_kllm_valid(k, size))
+	if(!m4_kllm_valid(k, size)) {
+		slog("m4 kllm: invalid kernel (size=%u main=%u launch=%u entry=%u "
+				"unif=%u rc=%u local=%u,%u,%u)\n",
+				size, k->main_size, k->launch_size, k->code_entry,
+				k->unif_dwords, k->resource_count,
+				k->local[0], k->local[1], k->local[2]);
 		return -1;
+	}
 	const uint8_t *main = blob + k->main_off;
 	const uint8_t *launch = blob + k->launch_off;
 	uint64_t hash = m4_kllm_hash(k, main, launch);
@@ -128,8 +134,10 @@ int m4_kllm_register(const m4_pgl_kernel2_t *k, const uint8_t *blob,
 		if(free_slot < 0 && g_shaders[i].hash == 0)
 			free_slot = i;
 	}
-	if(free_slot < 0)
+	if(free_slot < 0) {
+		slog("m4 kllm: shader cache full (%d)\n", M4_KLLM_SHADER_CACHE);
 		return -1;
+	}
 	struct agx_compute_shader cs;
 	memset(&cs, 0, sizeof(cs));
 	cs.name = name;
@@ -145,8 +153,11 @@ int m4_kllm_register(const m4_pgl_kernel2_t *k, const uint8_t *blob,
 	for(uint32_t i = 0; i < k->resource_count; i++)
 		cs.resource_binding[i] = (uint8_t)k->resource_binding[i];
 	int id = agx_shader_register(&cs);
-	if(id < 0)
+	if(id < 0) {
+		slog("m4 kllm: agx register '%s' failed (main=%u launch=%u entry=%u)\n",
+				name, k->main_size, k->launch_size, k->code_entry);
 		return -1;
+	}
 	g_shaders[free_slot].hash = hash;
 	g_shaders[free_slot].id = id;
 	return id;

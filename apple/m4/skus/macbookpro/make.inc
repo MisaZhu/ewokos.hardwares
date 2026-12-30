@@ -42,12 +42,14 @@ m4inc = $(addprefix -I,$(wildcard $(SKU_DIR)/$(patsubst system/%,%,$(1))) $(wild
 # after including it (the kernel/efi builds add it directly).
 export SKU_CFLAGS = -DAPPLE_M4_MACBOOKPRO
 
-# portablegl GPU path: fixed geometry and fullscreen compute kernels are
-# precompiled into libagx; libs/m4pglc maps GLSL sources to the embedded
-# Apple9 kernels (no on-device GLSL frontend on this SKU).
+# portablegl GPU path: same shared real-compile backend as the mini (fixed
+# geometry/fullscreen kernels plus FE + libs/agxcompiler for arbitrary GLSL
+# compute, e.g. the Vulkan GPU backend).  The backend needs the mesa FE
+# archive (GLSL->NIR plus the util symbols its objects reference), so the
+# frontend is built and merged on this SKU too.
 export PGL_G3D=yes
-export PGL_G3D_FRONTEND=no
-PGL_G3D_COMPILER_DIR := $(SKU_SYSTEM)/libs/m4pglc
+export PGL_G3D_FRONTEND=yes
+PGL_G3D_COMPILER_DIR := $(M4_SYSTEM)/libs/m4pglc
 export PGL_G3D_COMPILER_DIR
 
 # Shared-project capability hooks (platform-agnostic; projects/ carries no

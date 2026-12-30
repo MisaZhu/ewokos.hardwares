@@ -1,5 +1,5 @@
 # Apple M4 family UEFI loader / bootstrap initramfs build, shared by both
-# SKUs.  Select the board with SKU=macmini|macbookpro (or HW=m4|
+# SKUs.  Select the board with SKU=macmini|macbookpro (or HW=macmini.m4|
 # macbookpro.m4); main.c carries the board differences behind
 # APPLE_M4_MACBOOKPRO.  Outputs land in skus/<sku>/build/efi/.
 #

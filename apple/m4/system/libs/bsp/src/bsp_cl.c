@@ -39,15 +39,22 @@ int32_t bsp_cl_init(void)
 
 int32_t bsp_cl_program(const void* blob, uint32_t size)
 {
-	if(!blob || size < sizeof(m4_pgl_blob2_t))
+	if(!blob || size < sizeof(m4_pgl_blob2_t)) {
+		slog("m4 cl: blob too small (%u)\n", size);
 		return G2D_ERR_NOT_SUPPORTED;
+	}
 	m4_pgl_blob2_t b;
 	memcpy(&b, blob, sizeof(b));
 	if(b.hdr.magic != M4_PROG_MAGIC || b.hdr.version != M4_PROG_VERSION2 ||
-			b.hdr.geom_kind != 0 || b.nkernels != 1)
+			b.hdr.geom_kind != 0 || b.nkernels != 1) {
+		slog("m4 cl: bad hdr magic=%08x ver=%u kind=%u nk=%u\n",
+				b.hdr.magic, b.hdr.version, b.hdr.geom_kind, b.nkernels);
 		return G2D_ERR_NOT_SUPPORTED;
-	if(!bsp_m4_gpu_lock())
+	}
+	if(!bsp_m4_gpu_lock()) {
+		slog("m4 cl: gpu lock failed\n");
 		return G2D_ERR_NOT_SUPPORTED;
+	}
 	int sid = m4_kllm_register(&b.kern[0], (const uint8_t *)blob, size,
 			"vk_cl");
 	int slot = -1;
@@ -66,7 +73,11 @@ int32_t bsp_cl_program(const void* blob, uint32_t size)
 	}
 	bsp_m4_gpu_unlock();
 	if(sid < 0) {
-		klog("m4 cl: register failed\n");
+		const m4_pgl_kernel2_t *k = &b.kern[0];
+		slog("m4 cl: register failed main=%u launch=%u entry=%u unif=%u "
+				"local=%u,%u,%u rc=%u\n",
+				k->main_size, k->launch_size, k->code_entry, k->unif_dwords,
+				k->local[0], k->local[1], k->local[2], k->resource_count);
 		return G2D_ERR_NOT_SUPPORTED;
 	}
 	return slot >= 0 ? slot : G2D_ERR_FAILED;
@@ -121,7 +132,7 @@ int32_t bsp_cl_dispatch(int32_t handle, const bsp_cl_dispatch_t* d)
 		return G2D_ERR_TIMEOUT;
 	if(!ok)
 		return G2D_ERR_FAILED;   /* per-launch staging problem: CPU replay */
-	klog("m4 cl: dispatch fail sid=%d grid=%u,%u,%u rc=%d\n",
+	slog("m4 cl: dispatch fail sid=%d grid=%u,%u,%u rc=%d\n",
 			p->sid, d->wg_count[0], d->wg_count[1], d->wg_count[2], rc);
 	return G2D_ERR_FAILED;
 }

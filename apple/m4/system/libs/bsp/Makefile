@@ -1,7 +1,7 @@
 # Shared libbsp build for both SKUs.  Most backends are SKU-private (board
 # wiring differs); the common DART/PCIe/eth/ANE plumbing lives in the shared
 # pool and resolves through VPATH.  SKU differences are knobs from make.inc:
-#   BSP_SKU_OBJS       - SKU-only backends (mini: bsp_m4_kllm; mbp: sdhci+smc)
+#   BSP_SKU_OBJS       - SKU-only backends (mbp: sdhci+smc)
 #   BSP_DISPLAYD_EXTRA - extra displayd-derived objects (mbp: smc)
 include ../../../skus/sku.mk
 SYS_DIR=$(ewokos)/system
@@ -59,6 +59,7 @@ LIB_BSP_OBJS = $(addprefix $(OBJDIR)/src/, \
 	bsp_g3d.o \
 	bsp_ane.o \
 	bsp_cl.o \
+	bsp_m4_kllm.o \
 	bsp_i2c.o \
 	bsp_cs42l84.o \
 	bsp_tas2764.o \

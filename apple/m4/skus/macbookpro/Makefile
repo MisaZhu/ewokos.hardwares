@@ -139,7 +139,7 @@ clean:
 		$(MAKE) -C $(M4_SYSTEM)/$$dir clean; \
 	done
 	$(MAKE) -C $(SKU_SYSTEM)/libs/kuda clean
-	$(MAKE) -C $(SKU_SYSTEM)/libs/m4pglc clean
+	$(MAKE) -C $(M4_SYSTEM)/libs/m4pglc clean
 	$(MAKE) -C $(SKU_SYSTEM)/drivers/mtphid clean
 	$(MAKE) -C $(SKU_SYSTEM)/drivers/kbdlightd clean
 	$(MAKE) -C $(SYS_ROOT_DIR)/basic clean

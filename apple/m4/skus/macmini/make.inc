@@ -1,7 +1,7 @@
 # Apple M4 Mac mini (Mac16,10 / J773g / T8132) SKU build configuration.
 # Included through apple/m4/skus/sku.mk by the SKU Makefile, every shared module
 # Makefile, the kernel/efi builds and projects/make.inc's capability lookup.
-export HW=m4
+export HW=macmini.m4
 export ARCH=aarch64
 export ARCH_VER=v8
 export SKU=macmini
@@ -47,11 +47,11 @@ export SKU_CFLAGS =
 # merged into the m4pglc backend archive.
 export PGL_G3D=yes
 export PGL_G3D_FRONTEND=yes
-PGL_G3D_COMPILER_DIR := $(SKU_SYSTEM)/libs/m4pglc
+PGL_G3D_COMPILER_DIR := $(M4_SYSTEM)/libs/m4pglc
 export PGL_G3D_COMPILER_DIR
 
 # libbsp backends that only exist on this SKU (paths relative to libs/bsp).
-export BSP_SKU_OBJS = src/bsp_m4_kllm.o
+export BSP_SKU_OBJS =
 # displayd-derived bsp objects beyond the common set (smc on the MacBook Pro).
 export BSP_DISPLAYD_EXTRA =
 # powerd: the mini has no SMC server and needs no libbsp at link time.

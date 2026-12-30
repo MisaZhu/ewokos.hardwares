@@ -68,7 +68,7 @@ static const agx_shader_desc_t *agx_shader_desc(uint32_t id)
 #define CJ_DATA_VA 0x200000000ULL
 #define CJ_CDM_VA 0x200100000ULL
 #define AGX_CODE_VA 0x10000000000ULL
-#define AGX_CODE_SIZE 0x100000U
+#define AGX_CODE_SIZE 0x200000U
 #define AGX_DST_VA 0x3000000000ULL
 #define AGX_SRC_VA 0x3010000000ULL
 #define AGX_TMP_VA 0x3020000000ULL
@@ -1875,7 +1875,7 @@ static int agx_dispatch_jobs(const struct agx_job* jobs, uint32_t count,
 
 
 /* ---- Batched kllm dispatches (many launches in one firmware Work) ------- */
-#define AGX_KLLM_DYN_LAUNCH_BASE 0xf2500u
+#define AGX_KLLM_DYN_LAUNCH_BASE (AGX_CODE_SIZE - 0xdb00u)
 #define AGX_KLLM_DYN_LAUNCH_STRIDE 0x100u
 #define AGX_KLLM_MAX_JOBS 195u
 #define AGX_KLLM_GEOM_BASE 0x100u
@@ -1903,6 +1903,10 @@ static void agx_relocate_launch_branch(uint8_t* lp, uint32_t size, int64_t delta
 }
 
 /* ---- Dynamic compute shader registration (kuda m4 BSP) ---------------- */
+
+/* Dynamic bodies (mains + launches) live above the low entry-table window
+ * so first-fit body allocations cannot consume future entry-block slots. */
+#define AGX_CODE_BODY_LO 0x8000u
 
 /* 64B-granularity occupancy of the code region, built lazily from the shared
  * header, every static desc (entry block + main + launch) and the kllm
@@ -1957,18 +1961,30 @@ static uint32_t agx_code_find(uint32_t lo, uint32_t hi, uint32_t n) {
 }
 
 int agx_shader_register(const struct agx_compute_shader *cs) {
+    const char *name = (cs && cs->name) ? cs->name : "?";
     if (!g_agx_ready || g_agx_wedged || !g_code_cpu || !cs ||
             !cs->main || !cs->main_size || !cs->launch ||
             cs->launch_size == 0 ||
             cs->launch_size > AGX_KLLM_DYN_LAUNCH_STRIDE ||
-            cs->resource_count > 7u || g_dyn_count >= AGX_DYN_SHADER_MAX)
+            cs->resource_count > 7u || g_dyn_count >= AGX_DYN_SHADER_MAX) {
+        slog("agx: shader register %s: bad blob (ready=%d wedged=%d launch=%u rc=%u dyn=%u)\n",
+                name, g_agx_ready, g_agx_wedged,
+                cs ? cs->launch_size : 0, cs ? cs->resource_count : 0,
+                g_dyn_count);
         return AGX_ERR_FAILED;
+    }
     uint32_t lx = cs->local[0], ly = cs->local[1], lz = cs->local[2];
-    if (!lx || !ly || !lz || lx * ly * lz > 1024u)
+    if (!lx || !ly || !lz || lx * ly * lz > 1024u) {
+        slog("agx: shader register %s: bad local %ux%ux%u\n",
+                name, lx, ly, lz);
         return AGX_ERR_FAILED;
+    }
     for (unsigned i = 0; i < cs->resource_count; i++)
-        if (cs->resource_binding[i] > 7u)
+        if (cs->resource_binding[i] > 7u) {
+            slog("agx: shader register %s: bad binding %u at %u\n",
+                    name, cs->resource_binding[i], i);
             return AGX_ERR_FAILED;
+        }
     /* the launch must be the m4_blob branch form: the entry word sits at
      * body+8 (body = end of the (4+2N)*8 literal region), zero placeholder,
      * and the blob ends in a 10B relative branch (0f 00 54 + 48-bit disp)
@@ -1978,34 +1994,48 @@ int agx_shader_register(const struct agx_compute_shader *cs) {
     if (body + 28u + (2u * cs->resource_count + 2u) * 4u + 14u !=
             cs->launch_size ||
             cs->launch[body + 8u] != 0x77u || cs->launch[body + 9u] != 0x01u ||
-            cs->launch[body + 15u] != 0x02u)
+            cs->launch[body + 15u] != 0x02u) {
+        slog("agx: shader register %s: bad launch form (size=%u body=%u)\n",
+                name, cs->launch_size, body);
         return AGX_ERR_FAILED;
+    }
     const uint8_t* cbr = cs->launch + cs->launch_size - 14u;
-    if (cbr[0] != 0x0fu || cbr[2] != 0x54u)
+    if (cbr[0] != 0x0fu || cbr[2] != 0x54u) {
+        slog("agx: shader register %s: launch missing trailing branch\n", name);
         return AGX_ERR_FAILED;
+    }
 
     agx_code_occ_build();
     /* entry block: 0xc0 bytes, the branch point (entry = blk+0x80) must fit
      * the launch entry word's 9-bit 64B-unit field (entry < 0x8000). Slots
      * are found and marked one at a time so they cannot overlap; a failed
-     * search rolls the earlier marks back. */
+     * search rolls the earlier marks back. Mains and launches allocate from
+     * AGX_CODE_BODY_LO, above the entry table, so dynamic bodies can never
+     * starve the low entry window (macmini layout). */
     uint32_t blk = agx_code_find(0x340u, 0x7f80u, 3u);
-    if (blk == UINT32_MAX)
-        goto full;
+    if (blk == UINT32_MAX) {
+        slog("agx: shader register %s: entry table full (dyn=%u)\n",
+                name, g_dyn_count);
+        return AGX_ERR_FAILED;
+    }
     agx_code_mark(blk, 0xc0u);
-    uint32_t main_off = agx_code_find(0x340u, AGX_CODE_SIZE,
+    uint32_t main_off = agx_code_find(AGX_CODE_BODY_LO, AGX_CODE_SIZE,
             (cs->main_size + 63u) / 64u);
     if (main_off == UINT32_MAX) {
         agx_code_unmark(blk, 0xc0u);
-        goto full;
+        slog("agx: shader register %s: code space full (main=%u dyn=%u)\n",
+                name, cs->main_size, g_dyn_count);
+        return AGX_ERR_FAILED;
     }
     agx_code_mark(main_off, cs->main_size);
-    uint32_t launch_off = agx_code_find(0x340u, AGX_CODE_SIZE,
+    uint32_t launch_off = agx_code_find(AGX_CODE_BODY_LO, AGX_CODE_SIZE,
             (cs->launch_size + 63u) / 64u);
     if (launch_off == UINT32_MAX) {
         agx_code_unmark(blk, 0xc0u);
         agx_code_unmark(main_off, cs->main_size);
-        goto full;
+        slog("agx: shader register %s: code space full (launch=%u dyn=%u)\n",
+                name, cs->launch_size, g_dyn_count);
+        return AGX_ERR_FAILED;
     }
     agx_code_mark(launch_off, cs->launch_size);
     uint32_t entry = blk + 0x80u;
@@ -2052,13 +2082,10 @@ int agx_shader_register(const struct agx_compute_shader *cs) {
             cs->resource_count);
     int id = (int)(AGX_SHADER_TOTAL + g_dyn_count);
     g_dyn_count++;
-    klog("agx: shader %s registered id=%d entry=0x%x main=0x%x launch=0x%x\n",
-            sd->name, id, entry, main_off, launch_off);
+    slog("agx: shader %s registered id=%d entry=0x%x main=0x%x(%u) launch=0x%x(%u)\n",
+            sd->name, id, entry, main_off, cs->main_size,
+            launch_off, cs->launch_size);
     return id;
-full:
-    klog("agx: shader register %s: code region full\n",
-            cs->name ? cs->name : "?");
-    return AGX_ERR_FAILED;
 }
 
 int agx_shader_register_reference(uint32_t static_id) {

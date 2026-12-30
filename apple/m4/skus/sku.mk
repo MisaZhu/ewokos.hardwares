@@ -6,7 +6,7 @@
 # differs between the Mac mini and the MacBook Pro.
 # system/ deliberately has no Makefile/make.inc of its own: a module Makefile
 # includes this fragment, which selects the SKU from SKU= (explicit) or HW=
-# (m4 -> macmini, macbookpro.m4 -> macbookpro) and pulls in that SKU's
+# (macmini.m4 [legacy: m4] -> macmini, macbookpro.m4 -> macbookpro) and pulls in that SKU's
 # make.inc.  Source files resolve SKU-first through VPATH / $(call m4src,...),
 # objects are keyed by SKU so the two boards never share a .o.
 M4_DIR := $(patsubst %/,%,$(abspath $(dir $(lastword $(MAKEFILE_LIST)))/..))

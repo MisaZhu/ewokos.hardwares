@@ -1,4 +1,4 @@
-include ../../../sku.mk
+include ../../../skus/sku.mk
 SYS_DIR=$(ewokos)/system
 include $(SYS_DIR)/platform/$(ARCH)/make.rule
 

@@ -1,5 +1,5 @@
 # Apple M4 family kernel build, shared by both SKUs.
-# Select the board with SKU=macmini|macbookpro (or HW=m4|macbookpro.m4);
+# Select the board with SKU=macmini|macbookpro (or HW=macmini.m4|macbookpro.m4);
 # objects are keyed by MACHINE ($(HW) + variant) so the two boards never
 # share a .o, and the images land in skus/<sku>/build/kernel/.
 include ../skus/sku.mk
