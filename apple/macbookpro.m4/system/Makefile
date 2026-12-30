@@ -22,8 +22,6 @@ basic: basic_sys
 	@$(MAKE) final
 
 desktop: desktop_sys
-	@$(MAKE) 3d_apps
-	@$(MAKE) ai_stack
 	@$(MAKE) final
 	@chmod 1777 $(FINAL_DIR)/tmp
 
@@ -37,9 +35,6 @@ basic_sys: kernel_heads ewok_heads platform_headers
 	$(MAKE) -C libs
 	$(MAKE) -C $(SYS_ROOT_DIR)/basic
 	$(MAKE) -C $(SYS_ROOT_DIR)/gui/libs
-# kuda_vec_add/kuda_graph link libg2dclient (gui/libs phase) plus the
-# basic-phase libc archives, so they can only link after both phases.
-	$(MAKE) -C libs/kuda test
 	$(MAKE) -C $(SYS_ROOT_DIR)/gui/drivers/displaymand
 	$(MAKE) -C $(SYS_ROOT_DIR)/gui/drivers/g2dd
 	$(MAKE) -C $(SYS_ROOT_DIR)/gui/drivers/usbhostd BSP_LFLAGS=-lbsp
@@ -51,13 +46,6 @@ basic_sys: kernel_heads ewok_heads platform_headers
 	$(MAKE) -C drivers
 	$(MAKE) -C $(SYS_ROOT_DIR)/network HW=$(HW) ARCH=$(ARCH)
 	$(MAKE) -C $(SYS_ROOT_DIR)/gui/drivers/vncd
-	$(MAKE) -C $(EWOKOS_ROOT_DIR)/projects/kllm HW=$(HW) ARCH=$(ARCH)
-	$(MAKE) -C $(EWOKOS_ROOT_DIR)/projects/llm HW=$(HW) ARCH=$(ARCH)
-# llm's default --cubin is ops.cubin: stage the shared m4 image under that
-# name (the m4 backend sniffs the m4k magic, extension-independent; same
-# idiom as dgx.spark's ops.dgx.cubin -> /models/ops.cubin).
-	@mkdir -p $(TARGET_DIR)/models
-	@cp -p $(TARGET_DIR)/lib/kuda/ops.m4 $(TARGET_DIR)/models/ops.cubin
 	@if [ ! -d ../firmware/brcm ] || [ ! -f ../firmware/apple/avd-fw-v5-t1.bin ] || [ ! -f ../firmware/apple/tpmtfw-j604.bin ]; then \
 		echo "ERROR: missing Apple M4 firmware; obtain it per docs/firmware.md (MacBook Pro firmware must be captured from this target)"; exit 1; \
 	fi
@@ -111,23 +99,10 @@ desktop_sys: basic_sys
 	@cp -p $(SYS_ROOT_DIR)/xwin/etc/x/xtouchpad.json ${TARGET_DIR}/etc/x/xtouchpad.json
 	@cp -Rp etc/xwin/. ${TARGET_DIR}/etc/
 
-3d_apps:
-	$(MAKE) -C $(EWOKOS_ROOT_DIR)/projects/3dapps/opengl/ocean HW=$(HW) ARCH=$(ARCH)
-	$(MAKE) -C $(EWOKOS_ROOT_DIR)/projects/3dapps/opengl/teapot HW=$(HW) ARCH=$(ARCH)
-
-# CPython 3.12 + torch/vllm/sglang subsets.  _torch binds the staged
-# libkudabsp.a via the capability probe in projects/Python/3.12/Makefile
-# (no board-name gate), so GPU dispatch rides the same shared ops.m4
-# image (/lib/kuda/ops.m4, torch's kuda_dev.c fallback).  One make
-# invocation: projects/Makefile's ordering edges serialize
-# Python -> PyTorch -> vLLM -> SGLang under -j.
-ai_stack: basic_sys
-	$(MAKE) -C $(EWOKOS_ROOT_DIR)/projects HW=$(HW) ARCH=$(ARCH) Python PyTorch vLLM SGLang
-
 clean:
 	@for dir in libs bin drivers; do $(MAKE) -C $$dir clean; done
 	$(MAKE) -C $(SYS_ROOT_DIR)/basic clean
 	rm -rf $(BUILD_DIR)
 	rm -rf build_$(ARCH)
 
-.PHONY: all basic basic_sys desktop desktop_sys 3d_apps ai_stack platform_headers clean
+.PHONY: all basic basic_sys desktop desktop_sys platform_headers clean
