@@ -26,6 +26,7 @@
 #include <ewoksys/vdevice.h>
 #include <ewoksys/kernel_tic.h>
 #include <ewoksys/proto.h>
+#include <ewoksys/ipc.h>
 #include <x/xcntl.h>
 #include <hid/hid_defs.h>
 #include <hid/hid_srv.h>
@@ -2463,6 +2464,16 @@ static void actuator_init(void) {
 
 static int mtp_loop(vdevice_t* dev, void* p) {
     (void)p;
+    /*
+     * Single-task vdevice main context is hijackable at any preemption point
+     * for an IPC request. The loop and the hid_vdev_* handlers share the
+     * non-recursive libhid _hid_m mutex (and the heap lock); a hijack inside
+     * those sections self-deadlocks because the suspended loop frame can
+     * never resume to unlock. Mask inbound dispatch across the loop body,
+     * matching xserverd's single-task step pattern; handlers still run
+     * between ipc_enable() and the next iteration.
+     */
+    ipc_disable();
     if (!_inited)
         mtp_init();
     if (dev != NULL && dev->mnt_info.node != 0)
@@ -2520,6 +2531,7 @@ static int mtp_loop(vdevice_t* dev, void* p) {
         if (hid_backlog())
             hid_rewake_backlog();
     }
+    ipc_enable();
     usleep(1000);
     return 0;
 }
