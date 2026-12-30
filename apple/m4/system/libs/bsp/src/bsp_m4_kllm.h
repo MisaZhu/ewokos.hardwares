@@ -8,7 +8,7 @@
  * bsp_cl compute).  Every entry point runs under bsp_m4_gpu_lock(). */
 
 /* Fixed-role GPU VA slots in the AGX user UAT.  The window base is disjoint
- * from kuda's map window (0x4000000000+) and the g2d bench (0x3030000000);
+ * from kuda's map window (0x6000000000+) and the g2d bench (0x3030000000);
  * each slot owns a 256 MiB VA range so a remap never aliases another role. */
 enum {
 	M4_KLLM_VA_VOUT = 0,

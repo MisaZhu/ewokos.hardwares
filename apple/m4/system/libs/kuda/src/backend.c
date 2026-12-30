@@ -24,7 +24,8 @@
  * Device allocations are kernel sys_dma runs (dma_alloc): physically
  * contiguous NOCACHE memory, CPU-mapped at the dma window VA and GPU-mapped
  * through the kllm map verb at a bump-allocated VA in a dedicated window
- * (0x4000000000+, 16KiB aligned, clear of the static AGX buffer slots).
+ * (0x6000000000+, 16KiB aligned, clear of the AGX 2D alias window at
+ * 0x4000000000..0x40c0000000 and the bsp kllm slots at 0x5000000000+).
  * CUdeviceptr is the GPU VA; memcpy translates through the allocation
  * table to the CPU alias (NOCACHE, so no cache maintenance).  GPU VAs are
  * never reused: freed runs keep their stale PTEs but no launch can name
@@ -73,7 +74,7 @@
    buffer slot (0x200000000..0x3080000000) and the code region
    (0x10000000000), below the 42-bit UAT ceiling.  Bump-only: the window
    spans 3.75 TiB, far beyond any dma-backed workload. */
-#define M4_GPU_VA_BASE 0x4000000000ULL
+#define M4_GPU_VA_BASE 0x6000000000ULL
 #define M4_GPU_VA_END  (1ULL << 42)
 
 struct m4_alloc {
