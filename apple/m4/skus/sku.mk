@@ -10,5 +10,20 @@
 # make.inc.  Source files resolve SKU-first through VPATH / $(call m4src,...),
 # objects are keyed by SKU so the two boards never share a .o.
 M4_DIR := $(patsubst %/,%,$(abspath $(dir $(lastword $(MAKEFILE_LIST)))/..))
-SKU ?= $(if $(filter macbookpro.m4,$(HW)),macbookpro,macmini)
+# Explicit SKU= wins, then HW= (macmini.m4 [legacy: m4] -> macmini,
+# macbookpro.m4 -> macbookpro).  A bare `make` in the shared kernel/efi dirs
+# follows the SKU that already has build outputs on this machine (staged
+# rootfs first, then objects); macmini stays the last-resort default.
+ifeq ($(origin SKU),undefined)
+SKU := $(if $(filter macbookpro.m4,$(HW)),macbookpro,)
+ifeq ($(SKU),)
+SKU := $(firstword $(foreach s,macmini macbookpro,$(if $(wildcard $(M4_DIR)/skus/$(s)/build_$(if $(ARCH),$(ARCH),aarch64)/sbin/init),$(s),)))
+endif
+ifeq ($(SKU),)
+SKU := $(firstword $(foreach s,macmini macbookpro,$(if $(wildcard $(M4_DIR)/skus/$(s)/build/obj),$(s),)))
+endif
+ifeq ($(SKU),)
+SKU := macmini
+endif
+endif
 include $(M4_DIR)/skus/$(SKU)/make.inc

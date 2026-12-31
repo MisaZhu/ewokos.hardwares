@@ -143,6 +143,8 @@ clean:
 	$(MAKE) -C $(SKU_SYSTEM)/drivers/mtphid clean
 	$(MAKE) -C $(SKU_SYSTEM)/drivers/kbdlightd clean
 	$(MAKE) -C $(SYS_ROOT_DIR)/basic clean
+	$(MAKE) -C $(M4_DIR)/kernel SKU=$(SKU) clean
+	$(MAKE) -C $(M4_DIR)/efi SKU=$(SKU) clean
 	rm -rf $(BUILD_DIR)
 	rm -rf build_$(ARCH)
 	rm -rf $(SKU_BUILD)
