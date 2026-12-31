@@ -683,7 +683,7 @@ def main():
     if watchdog.count(call) != 1 or watchdog.index(call) >= watchdog.index("    if(interrupt_registered(interrupt))"):
         raise RuntimeError("watchdog must call the real abort helper exactly once before current unmask")
     exec_reset = function(source, "static void proc_exec_reset_handlers(proc_t* proc) {")
-    load = function(source, "int32_t proc_load_elf(proc_t *proc, const char* cmd, int32_t shm_id, uint32_t size) {")
+    load = function(source, "int32_t proc_load_image(proc_t *proc, const char* cmd, int32_t shm_id, const exec_img_t* img) {")
     if load.index("    proc_exec_reset_handlers(proc);") >= load.index("    proc->info.uuid = ++_proc_uuid;"):
         raise RuntimeError("exec must release registrations while the old owner uuid is still valid")
     frame_live = function(source, "static inline bool proc_frame_live(proc_t* proc) {")
