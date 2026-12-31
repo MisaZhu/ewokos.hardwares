@@ -516,6 +516,15 @@ Firmware: `system/firmware/rtw8822c_fw.bin` (linux-firmware `rtw88/`, binary-onl
 under `LICENSE.realtek`) is installed to `/usr/lib/firmware/rtw88/`; the efi
 packer needs it listed in `TASK_FILES` for RAMFS test images.
 
+## Display hotplug (HPD)
+
+Both Orin Nano (DP, displayId `0x100`) and Orin NX (HDMI/TMDS, displayId `0x200`)
+now stay on the DCE modeset path in `fbdisplayd` (the loader no longer adopts
+UEFI scan-out on NX) and poll HPD every second: disconnecting shuts the head
+down, reconnecting re-reads EDID/DPCD and re-runs the modeset.  TMDS enables
+HDMI before head shutdown, switches SOR0 to `SINGLE_TMDS_A` (`0x101`) and sends
+an AVI InfoFrame via `SET_OD_PACKET`.  See `docs/display-hotplug.md`.
+
 ## Peripheral drivers (I2C / GPIO / SDHCI / USB)
 
 All register layouts are from upstream Linux (`i2c-tegra.c`,

@@ -134,7 +134,11 @@ static disp_info_t* get_info(void) {
  * bring-up, so the two threads share no mutable DCE state. */
 static void* dce_drain_thread(void* arg) {
     (void)arg;
-    for (;;) { events_drain("hold"); sleep(1); }
+    for (;;) {
+        events_drain("hold");
+        dce_hpd_poll();
+        sleep(1);
+    }
     return NULL;
 }
 

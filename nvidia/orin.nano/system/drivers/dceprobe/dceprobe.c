@@ -757,6 +757,10 @@ static int opt_query = 0;  /* NV04_DISPLAY_COMMON queries: displays/EDID/DP link
 #define AUX_I2C_RD_MOT 0x5U
 #define AUX_I2C_RD     0x1U
 static uint32_t g_hDC, g_auxid;
+static uint32_t g_hRoot, g_hDev, g_hDisp, g_supp, g_conn;
+static int g_sink_proto;      /* NV0073 OR protocol: 1 TMDS_A, 8 DP_A */
+static int g_sink_tmds;
+static uint8_t g_edid_v2[2064];
 static uint8_t g_edid[512];
 static uint32_t g_edid_len;
 static int g_sink_connected;
@@ -830,15 +834,67 @@ static void aux_edid(void) {
     aux_xfer(AUX_I2C_RD, 0x50U, d, 1);   /* MOT=0: I2C stop */
 }
 
+static int dce_get_protocol(uint32_t id) {
+    uint8_t p[64];
+    memset(p, 0, sizeof(p));
+    *(uint32_t*)(p + 4) = id;
+    int r = rm_control(g_hRoot, g_hDC, 0x73028bU, p, 56);   /* OR_GET_INFO */
+    return (r == 0) ? (int)*(uint32_t*)(p + 16) : -1;
+}
+
+static int dce_read_edid_v2(uint32_t id) {
+    uint8_t* e = g_edid_v2;
+    memset(e, 0, sizeof(g_edid_v2));
+    *(uint32_t*)(e + 4) = id;
+    *(uint32_t*)(e + 8) = 2048U;                           /* bufferSize */
+    int r = rm_control(g_hRoot, g_hDC, 0x730245U, e, sizeof(g_edid_v2));
+    uint32_t n = *(uint32_t*)(e + 8);
+    klog("dceprobe: GET_EDID_V2 id=%08x result=%d size=%u\n", id, r, n);
+    if (r != 0 || n < 128U)
+        return -1;
+    if (n > sizeof(g_edid))
+        n = sizeof(g_edid);
+    memcpy(g_edid, e + 16, n);
+    g_edid_len = n;
+    return 0;
+}
+
+/* Refresh the connected sink's protocol/EDID/DPCD: HDMI/TMDS sinks read EDID
+ * through RM (DDC); DP sinks use AUX + DPCD caps. */
+static int dce_refresh_sink(uint32_t id) {
+    g_auxid = id;
+    int proto = dce_get_protocol(id);
+    if (proto < 0)
+        proto = (id == 0x200U) ? 1 : 8;
+    g_sink_proto = proto;
+    g_sink_tmds = (proto == 1 || proto == 2 || proto == 5);
+    memset(g_edid, 0, sizeof(g_edid));
+    g_edid_len = 0;
+    memset(g_dpcd_caps, 0, sizeof(g_dpcd_caps));
+    if (g_sink_tmds) {
+        int rr = dce_read_edid_v2(id);
+        klog("dceprobe: sink id=%08x protocol=%d TMDS, edid_len=%u\n",
+                id, proto, g_edid_len);
+        return rr;
+    }
+    aux_xfer(AUX_NATIVE_RD, 0x000U, g_dpcd_caps, 16);
+    aux_edid();
+    klog("dceprobe: sink id=%08x protocol=%d DP, edid_len=%u\n",
+            id, proto, g_edid_len);
+    return (g_edid_len >= 128U) ? 0 : -1;
+}
+
 /* Read-only NV04_DISPLAY_COMMON (0x73) queries, as nvkms does at device init.
  * Layouts from the r38.4 SDK (host-compiled sizeof/offsetof). */
 static int do_query(uint32_t hRoot, uint32_t hDev) {
-    static uint8_t e[2064];
     uint8_t p[64];
     uint32_t hDC = 0xc1d00005U;
     int r = rm_alloc(hRoot, hDev, hDC, 0x73U, 0, 0);
     klog("dceprobe: ALLOC display common (0x73) result=%d\n", r);
     if (r != 0) return r;
+    g_hRoot = hRoot;
+    g_hDev = hDev;
+    g_hDC = hDC;
 
     memset(p, 0, sizeof(p));
     r = rm_control(hRoot, hDC, 0x730102U, p, 12);    /* SYSTEM_GET_NUM_HEADS */
@@ -849,13 +905,15 @@ static int do_query(uint32_t hRoot, uint32_t hDev) {
     uint32_t supp = *(uint32_t*)(p + 4);
     klog("dceprobe: GET_SUPPORTED result=%d displayMask=%08x ddc=%08x\n", r, supp, *(uint32_t*)(p + 8));
     if (r != 0) return r;
+    g_supp = supp;
     g_query_done = 1;
 
     memset(p, 0, sizeof(p));
     *(uint32_t*)(p + 8) = supp;
     r = rm_control(hRoot, hDC, 0x730108U, p, 16);    /* SYSTEM_GET_CONNECT_STATE */
     uint32_t conn = (r == 0) ? *(uint32_t*)(p + 8) : 0;
-    g_sink_connected = conn != 0;
+    g_conn = conn;
+    g_sink_connected = (conn & supp) != 0;
     klog("dceprobe: GET_CONNECT_STATE result=%d connected=%08x\n", r, conn);
 
     for (uint32_t h = 0; h < 2U; h++) {
@@ -883,28 +941,8 @@ static int do_query(uint32_t hRoot, uint32_t hDev) {
         r = rm_control(hRoot, hDC, 0x731360U, p, 24);    /* DP_GET_LINK_CONFIG */
         klog("dceprobe: DP_GET_LINK_CONFIG id=%08x result=%d lanes=%u linkBW=%02x w16=%08x w20=%08x\n",
                 id, r, *(uint32_t*)(p + 8), *(uint32_t*)(p + 12), *(uint32_t*)(p + 16), *(uint32_t*)(p + 20));
-        memset(e, 0, sizeof(e));
-        *(uint32_t*)(e + 4) = id;
-        r = rm_control(hRoot, hDC, 0x730245U, e, sizeof(e));    /* SPECIFIC_GET_EDID_V2 */
-        uint32_t n = *(uint32_t*)(e + 8);
-        klog("dceprobe: GET_EDID_V2 id=%08x result=%d bufferSize=%u\n", id, r, n);
         g_hDC = hDC;
-        g_auxid = id;
-        aux_dump("caps", 0x000U, 16);
-        aux_xfer(AUX_NATIVE_RD, 0x000U, g_dpcd_caps, 16);
-        aux_dump("link", 0x100U, 8);
-        aux_dump("stat", 0x200U, 8);
-        aux_dump("dprx", 0x2200U, 16);
-        aux_edid();
-        if (r == 0) {
-            if (n > 512U) n = 512U;
-            for (uint32_t i = 0; i < n; i += 16U) {
-                const uint8_t* d = e + 16 + i;
-                klog("dceprobe: edid[%03x] %02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x\n", i,
-                        d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7],
-                        d[8], d[9], d[10], d[11], d[12], d[13], d[14], d[15]);
-            }
-        }
+        dce_refresh_sink(id);
     }
 
     memset(p, 0, sizeof(p));
@@ -1033,6 +1071,7 @@ static int ctxdma_bind(uint32_t handle, uint32_t off, uint32_t chn) {
 typedef struct {
     uint32_t pclk, hact, hfp, hsw, hbp, vact, vfp, vsw, vbp;
     int hneg, vneg;
+    int vic;                    /* CTA VIC when the mode came from the CEA list */
 } dmode_t;
 static int opt_mode = 0;   /* "mode": do the modeset after core channel alloc */
 static int opt_hold = 0;   /* "hold": keep the process (and its FB memory) alive */
@@ -1059,6 +1098,7 @@ static int edid_mode(dmode_t* m) {
     m->vbp = vbl - m->vfp - m->vsw;
     m->hneg = !(d[17] & 0x02);
     m->vneg = !(d[17] & 0x04);
+    m->vic = 0;
     return 0;
 }
 
@@ -1102,6 +1142,7 @@ static int cea_mode_for_vic(uint32_t vic, dmode_t* m) {
         m->hact = c->hact; m->hfp = c->hfp; m->hsw = c->hsw; m->hbp = c->hbp;
         m->vact = c->vact; m->vfp = c->vfp; m->vsw = c->vsw; m->vbp = c->vbp;
         m->hneg = c->hneg; m->vneg = c->vneg;
+        m->vic = (int)c->vic;
         return 0;
     }
     return -1;
@@ -1110,6 +1151,7 @@ static int cea_mode_for_vic(uint32_t vic, dmode_t* m) {
  * (pixel clock != 0), -1 for a monitor descriptor / empty slot. */
 static int parse_dtd(const uint8_t* d, dmode_t* m) {
     uint32_t pc = d[0] | ((uint32_t)d[1] << 8);
+    m->vic = 0;
     if (pc == 0) return -1;
     uint32_t hbl = d[3] | ((uint32_t)(d[4] & 0xF) << 8);
     uint32_t vbl = d[6] | ((uint32_t)(d[7] & 0xF) << 8);
@@ -1182,7 +1224,7 @@ static int pick_mode(dmode_t* m) {
     m->pclk = 65000000U;
     m->hact = 1024; m->hfp = 24; m->hsw = 136; m->hbp = 160;
     m->vact = 768; m->vfp = 3; m->vsw = 6; m->vbp = 29;
-    m->hneg = 1; m->vneg = 1;
+    m->hneg = 1; m->vneg = 1; m->vic = 0;
     klog("dceprobe: no advertised mode fits limit %u, fallback 1024x768@60\n", lim);
     return 0;
 }
@@ -1380,10 +1422,43 @@ static int dp_config_stream(uint32_t hbs, uint32_t vbs, int ef, uint32_t wm, con
     return r;
 }
 
+/* Build and send an AVI InfoFrame via NV0073 SET_OD_PACKET (0x730288).
+ * Uses RGB full-range 444 and the CTA video code (VIC) of the chosen mode. */
+static int dce_send_avi(int vic) {
+    uint8_t pkt[17];
+    memset(pkt, 0, sizeof(pkt));
+    pkt[0] = 0x82;            /* AVI InfoFrame type */
+    pkt[1] = 0x02;            /* version 2 */
+    pkt[2] = 13;              /* payload length */
+    pkt[3] = 0;               /* checksum (filled below) */
+    pkt[4] = 0x00;            /* PB1: RGB, no active format/bar/scan info */
+    pkt[5] = 0x00;            /* PB2: no colorimetry/aspect/ITC */
+    pkt[6] = 0x00;            /* PB3: extended colorimetry/Q/SC = default */
+    pkt[7] = (uint8_t)(vic & 0x7f);  /* PB4: video code */
+    pkt[8] = 0x00;            /* PB5: no pixel repeat */
+    uint8_t sum = 0;
+    for (int i = 0; i < 17; i++)
+        sum = (uint8_t)(sum + pkt[i]);
+    pkt[3] = (uint8_t)(0x100u - sum);
+    uint8_t q[60];
+    memset(q, 0, sizeof(q));
+    *(uint32_t*)(q + 0)  = 0;          /* subDeviceInstance */
+    *(uint32_t*)(q + 4)  = g_auxid;    /* displayId */
+    *(uint32_t*)(q + 8)  = 1U;         /* transmitControl: enable every frame */
+    *(uint32_t*)(q + 12) = 17U;        /* packetSize */
+    *(uint32_t*)(q + 16) = 0U;         /* targetHead */
+    *(uint32_t*)(q + 20) = 0U;         /* bUsePsrHeadforSdp */
+    memcpy(q + 24, pkt, 17);
+    int r = rm_control(g_hRoot, g_hDC, 0x730288U, q, sizeof(q));
+    klog("dceprobe: SET_OD_PACKET AVI vic=%d result=%d\n", vic, r);
+    return r;
+}
+
 static int do_modeset(uint32_t hDisp) {
     uint8_t p[96];
     dmode_t m;
     int r;
+    g_hDisp = hDisp;
     if (g_query_done && !g_sink_connected) {
         klog("dceprobe: no display sink connected, headless bring-up without modeset\n");
         return 0;
@@ -1393,53 +1468,84 @@ static int do_modeset(uint32_t hDisp) {
         return -1;
     }
     uint32_t htot = m.hact + m.hfp + m.hsw + m.hbp, vtot = m.vact + m.vfp + m.vsw + m.vbp;
-    klog("dceprobe: mode %ux%u pclk=%u htot=%u (fp%u sw%u bp%u) vtot=%u (fp%u sw%u bp%u) h%c v%c\n",
+    klog("dceprobe: mode %ux%u pclk=%u htot=%u (fp%u sw%u bp%u) vtot=%u (fp%u sw%u bp%u) h%c v%c vic=%d\n",
             m.hact, m.vact, m.pclk, htot, m.hfp, m.hsw, m.hbp, vtot, m.vfp, m.vsw, m.vbp,
-            m.hneg ? '-' : '+', m.vneg ? '-' : '+');
+            m.hneg ? '-' : '+', m.vneg ? '-' : '+', m.vic);
 
-    /* Lowest 8b/10b link rate at the sink's max lane count that carries 24bpp. */
-    uint32_t lanes = g_dpcd_caps[2] & 0x1FU, bw = 0;
-    int ef = (g_dpcd_caps[2] & 0x80U) ? 1 : 0;
-    static const uint8_t rates[4] = { 0x06, 0x0A, 0x14, 0x1E };
-    if (lanes > 4U) lanes = 4U;
-    for (int i = 0; i < 4 && !bw; i++)
-        if (rates[i] <= g_dpcd_caps[1] &&
-                (uint64_t)m.pclk * 24U < 8ULL * rates[i] * 27000000ULL * lanes)
-            bw = rates[i];
-    if (!bw || !lanes) { klog("dceprobe: no DP link config fits the mode\n"); return -1; }
-    uint64_t ldr = (uint64_t)bw * 27000000ULL;   /* lane data rate, bytes/s */
+    int tmds = g_sink_tmds;
+    uint32_t lanes = 0, bw = 0, wm = 0;
+    int ef = 0;
+    int32_t hbs = 0, vbs = 0;
+    if (!tmds) {
+        lanes = g_dpcd_caps[2] & 0x1FU;
+        ef = (g_dpcd_caps[2] & 0x80U) ? 1 : 0;
+        static const uint8_t rates[4] = { 0x06, 0x0A, 0x14, 0x1E };
+        if (lanes > 4U) lanes = 4U;
+        for (int i = 0; i < 4 && !bw; i++)
+            if (rates[i] <= g_dpcd_caps[1] &&
+                    (uint64_t)m.pclk * 24U < 8ULL * rates[i] * 27000000ULL * lanes)
+                bw = rates[i];
+        if (!bw || !lanes) { klog("dceprobe: no DP link config fits the mode\n"); return -1; }
+        uint64_t ldr = (uint64_t)bw * 27000000ULL;   /* lane data rate, bytes/s */
+        uint64_t prec = 100000, ratio = (uint64_t)m.pclk * 24U * prec / (8ULL * ldr * lanes);
+        uint64_t wmF = ratio * 64U * (prec - ratio) / prec;
+        wm = (g_wm_incr ? 8U : 2U) + (uint32_t)((2U * (24U * prec / (8U * lanes)) + wmF) / prec);
+        uint32_t wmMin = g_wm_incr ? 22U : 20U;
+        if (wm < wmMin) wm = wmMin;
+        uint32_t blankBits = 3U * 8U * lanes + (ef ? 3U * 8U * lanes : 0U) + 3U * 8U * 4U;
+        if (m.hact % lanes) blankBits += (lanes - m.hact % lanes) * 24U;
+        uint32_t minHBlank = (uint32_t)((uint64_t)blankBits * prec / (8U * lanes) * m.pclk / ldr / prec) + 12U;
+        hbs = (int32_t)((uint64_t)(htot - m.hact - minHBlank) * ldr / m.pclk) - 4 -
+                (lanes == 1U ? 9 : lanes == 2U ? 6 : 3);
+        vbs = (int32_t)((uint64_t)(m.hact - 40U) * ldr / m.pclk) - 1 -
+                (lanes == 1U ? 39 : lanes == 2U ? 21 : 12);
+        if (hbs < 0) hbs = 0;
+        if (vbs < 0) vbs = 0;
+        klog("dceprobe: link lanes=%u bw=%02x ef=%d wm=%u hBlankSym=%d vBlankSym=%d\n",
+                lanes, bw, ef, wm, hbs, vbs);
+    } else {
+        klog("dceprobe: TMDS sink protocol=%d, using HDMI/TMDS modeset\n", g_sink_proto);
+    }
 
-    /* SST watermark (dp_watermark.cpp isModePossibleSST, no DSC/audio). */
-    uint64_t prec = 100000, ratio = (uint64_t)m.pclk * 24U * prec / (8ULL * ldr * lanes);
-    uint64_t wmF = ratio * 64U * (prec - ratio) / prec;
-    uint32_t wm = (g_wm_incr ? 8U : 2U) + (uint32_t)((2U * (24U * prec / (8U * lanes)) + wmF) / prec);
-    uint32_t wmMin = g_wm_incr ? 22U : 20U;
-    if (wm < wmMin) wm = wmMin;
-    uint32_t blankBits = 3U * 8U * lanes + (ef ? 3U * 8U * lanes : 0U) + 3U * 8U * 4U;
-    if (m.hact % lanes) blankBits += (lanes - m.hact % lanes) * 24U;
-    uint32_t minHBlank = (uint32_t)((uint64_t)blankBits * prec / (8U * lanes) * m.pclk / ldr / prec) + 12U;
-    int32_t hbs = (int32_t)((uint64_t)(htot - m.hact - minHBlank) * ldr / m.pclk) - 4 -
-            (lanes == 1U ? 9 : lanes == 2U ? 6 : 3);
-    int32_t vbs = (int32_t)((uint64_t)(m.hact - 40U) * ldr / m.pclk) - 1 -
-            (lanes == 1U ? 39 : lanes == 2U ? 21 : 12);
-    if (hbs < 0) hbs = 0;
-    if (vbs < 0) vbs = 0;
-    klog("dceprobe: link lanes=%u bw=%02x ef=%d wm=%u hBlankSym=%d vBlankSym=%d\n",
-            lanes, bw, ef, wm, hbs, vbs);
-
-    /* Window 0 channel (allocated up front, like nvkms does at device init). */
-    r = chan_open(&g_win, hDisp, 0xc67eU, 0, 0xc1d00020U, WIN_USER(0));
-    klog("dceprobe: win0 chnctl=%08x chnstatus=%08x\n", drd(CHNCTL_WIN(0)), drd(CHNSTATUS_WIN(0)));
-    if (r != 0) return r;
+    /* Window 0 channel (allocated up front, like nvkms does at device init).
+     * Opened once; a hotplug re-modeset reuses the same channel. */
+    if (g_win.pb == NULL) {
+        r = chan_open(&g_win, hDisp, 0xc67eU, 0, 0xc1d00020U, WIN_USER(0));
+        klog("dceprobe: win0 chnctl=%08x chnstatus=%08x\n", drd(CHNCTL_WIN(0)), drd(CHNSTATUS_WIN(0)));
+        if (r != 0) return r;
+    }
+    /* The 4KB pushbuffers are reused across re-modesets.  When the next program
+     * would overflow, wrap back to offset 0 and NOP-fill the stale tail so the
+     * wrapped PUT is consumed cleanly. */
+    if (g_core.pb != NULL && g_core.put + 1536U > CORE_PB_SZ) {
+        g_core.put = 0;
+        memset((void*)g_core.pb, 0, CORE_PB_SZ);
+    }
+    if (g_win.pb != NULL && g_win.put + 1536U > CORE_PB_SZ) {
+        g_win.put = 0;
+        memset((void*)g_win.pb, 0, CORE_PB_SZ);
+    }
+    barrier();
 
     head_tick("uefi-state");
     if (bsp_bpmp_init() == 0) clk_report("uefi");
     /* The DP library declares manual DP handling at init (EvoMainLink ctor);
      * without it the stream controls are ILLEGAL_ACTION (已测 0x16). */
-    memset(p, 0, 4);
-    r = rm_control(HCLIENT, g_hDC, 0x731365U, p, 4);   /* DP_SET_MANUAL_DISPLAYPORT */
-    klog("dceprobe: DP_SET_MANUAL_DISPLAYPORT result=%d\n", r);
     int cs = -1;
+    if (!tmds) {
+        memset(p, 0, 4);
+        r = rm_control(HCLIENT, g_hDC, 0x731365U, p, 4);   /* DP_SET_MANUAL_DISPLAYPORT */
+        klog("dceprobe: DP_SET_MANUAL_DISPLAYPORT result=%d\n", r);
+    } else {
+        /* Enable HDMI before the head shutdown/update sequence (nvkms calls
+         * nvDpyUpdateHdmiPreModesetEvo before the modeset IPC). */
+        uint8_t h[16];
+        memset(h, 0, sizeof(h));
+        *(uint32_t*)(h + 4) = g_auxid;
+        h[8] = 1;
+        int r1 = rm_control(g_hRoot, g_hDC, 0x730273U, h, 12);   /* SET_HDMI_ENABLE */
+        klog("dceprobe: SET_HDMI_ENABLE id=%08x result=%d\n", g_auxid, r1);
+    }
 
     /* 1. head shutdown: SOR0 loses its owner. */
     evo(&g_core, 0x300U, 0);
@@ -1449,49 +1555,50 @@ static int do_modeset(uint32_t hDisp) {
     core_wait_armed("shutdown", 0x300U, 0, 3000);
     head_tick("after-shutdown");
 
-    /* 1b. DP library notifyDetachEnd -> powerdownLink(): sink to D3, then
-     * "train" to 0 lanes / RBR so the fw powers the link (and its clocks) down. */
-    {
-        uint8_t d3 = 2;
-        int w = aux_xfer(AUX_NATIVE_WR, 0x600U, &d3, 1);
-        memset(p, 0, sizeof(p));
-        *(uint32_t*)(p + 4) = g_auxid;
-        *(uint32_t*)(p + 8) = 0x3U | (ef ? 0x80U : 0U);
-        *(uint32_t*)(p + 12) = 0U | (0x06U << 8);
-        r = rm_control(HCLIENT, g_hDC, 0x731343U, p, 28);
-        klog("dceprobe: DP link powerdown: D3 write=%d DP_CTRL result=%d err=%08x\n", w, r, *(uint32_t*)(p + 16));
-        events_drain("linkdown");
+    if (!tmds) {
+        /* 1b. DP library notifyDetachEnd -> powerdownLink(): sink to D3, then
+         * "train" to 0 lanes / RBR so the fw powers the link (and its clocks) down. */
+        {
+            uint8_t d3 = 2;
+            int w = aux_xfer(AUX_NATIVE_WR, 0x600U, &d3, 1);
+            memset(p, 0, sizeof(p));
+            *(uint32_t*)(p + 4) = g_auxid;
+            *(uint32_t*)(p + 8) = 0x3U | (ef ? 0x80U : 0U);
+            *(uint32_t*)(p + 12) = 0U | (0x06U << 8);
+            r = rm_control(HCLIENT, g_hDC, 0x731343U, p, 28);
+            klog("dceprobe: DP link powerdown: D3 write=%d DP_CTRL result=%d err=%08x\n", w, r, *(uint32_t*)(p + 16));
+            events_drain("linkdown");
+        }
     }
     clk_release_uefi_refs(m.pclk);
-    {
+    if (!tmds) {
         uint8_t d0 = 1;
         int w = aux_xfer(AUX_NATIVE_WR, 0x600U, &d0, 1);
         usleep(20000);
         klog("dceprobe: sink D0 write=%d\n", w);
-    }
 
-    /* 2. link training (NV0073_CTRL_CMD_DP_CTRL, 28B: displayId@4 cmd@8 data@12
-     * err@16 retryTimeMs@20). */
-    for (int t = 0; t < 3; t++) {
-        memset(p, 0, sizeof(p));
-        *(uint32_t*)(p + 4) = g_auxid;
-        *(uint32_t*)(p + 8) = 0x3U | (ef ? 0x80U : 0U);   /* SET_LANE_COUNT|SET_LINK_BW|ENHANCED_FRAMING */
-        *(uint32_t*)(p + 12) = lanes | (bw << 8);
-        r = rm_control(HCLIENT, g_hDC, 0x731343U, p, 28);
-        klog("dceprobe: DP_CTRL train result=%d err=%08x retryMs=%u\n", r,
-                *(uint32_t*)(p + 16), *(uint32_t*)(p + 20));
-        events_drain("train");
-        if (r == 0 || *(uint32_t*)(p + 20) == 0) break;
-        usleep(*(uint32_t*)(p + 20) * 1000U);
+        /* 2. link training (NV0073_CTRL_CMD_DP_CTRL, 28B: displayId@4 cmd@8 data@12
+         * err@16 retryTimeMs@20). */
+        for (int t = 0; t < 3; t++) {
+            memset(p, 0, sizeof(p));
+            *(uint32_t*)(p + 4) = g_auxid;
+            *(uint32_t*)(p + 8) = 0x3U | (ef ? 0x80U : 0U);   /* SET_LANE_COUNT|SET_LINK_BW|ENHANCED_FRAMING */
+            *(uint32_t*)(p + 12) = lanes | (bw << 8);
+            r = rm_control(HCLIENT, g_hDC, 0x731343U, p, 28);
+            klog("dceprobe: DP_CTRL train result=%d err=%08x retryMs=%u\n", r,
+                    *(uint32_t*)(p + 16), *(uint32_t*)(p + 20));
+            events_drain("train");
+            if (r == 0 || *(uint32_t*)(p + 20) == 0) break;
+            usleep(*(uint32_t*)(p + 20) * 1000U);
+        }
+        aux_dump("link", 0x100U, 8);
+        aux_dump("stat", 0x200U, 8);
+        if (r != 0) return r;
+        /* 3. stream config (fw r39: ILLEGAL_ACTION 0x16 after shutdown, 已测;
+         * non-fatal, RM falls back to its own SST parameters). */
+        if (cs != 0)
+            cs = dp_config_stream((uint32_t)hbs, (uint32_t)vbs, ef, wm, "post-train");
     }
-    aux_dump("link", 0x100U, 8);
-    aux_dump("stat", 0x200U, 8);
-    if (r != 0) return r;
-
-    /* 3. stream config (fw r39: ILLEGAL_ACTION 0x16 after shutdown, 已测;
-     * non-fatal, RM falls back to its own SST parameters). */
-    if (cs != 0)
-        cs = dp_config_stream((uint32_t)hbs, (uint32_t)vbs, ef, wm, "post-train");
 
     imp_check(&m, htot, vtot);
 
@@ -1520,14 +1627,16 @@ static int do_modeset(uint32_t hDisp) {
     evo(&g_core, 0x1004U, 0x4U);                                 /* FORMAT_USAGE_BOUNDS: RGB_PACKED4BPP */
     evo(&g_core, 0x100CU, 1024U | (1024U << 16));                /* MAX_INPUT_SCALE_FACTOR: 1x (no upscale) */
     evo(&g_core, 0x1010U, MAXPIX(m.hact) | (1U << 16) | (1U << 20));  /* WINDOW_USAGE_BOUNDS */
-    evo(&g_core, 0x300U, 0x801U);                                /* SOR0: owner head0, DP_A */
+    evo(&g_core, 0x300U, 0x1U | ((uint32_t)g_sink_proto << 8));  /* SOR0: owner head0, sink protocol (DP_A=8 / TMDS_A=1) */
     core_update("modeset");
     core_wait_idle("modeset", 8000);
     r = core_wait_armed("modeset", 0x200CU, m.pclk, 5000);
     klog("dceprobe: armed raster=%08x sor0=%08x vpin=%08x\n", drd(CORE_ARMED + 0x2064U),
             drd(CORE_ARMED + 0x300U), drd(CORE_ARMED + 0x204CU));
-    aux_dump("link", 0x100U, 8);
-    aux_dump("stat", 0x200U, 8);
+    if (!tmds) {
+        aux_dump("link", 0x100U, 8);
+        aux_dump("stat", 0x200U, 8);
+    }
     head_tick("post-modeset");
     clk_report("post-modeset");
     win_state("pre-flip");
@@ -1547,18 +1656,25 @@ static int do_modeset(uint32_t hDisp) {
         return -1;
     }
     uint32_t mapsz = (fbsz + 4095U) & ~4095U;
-    volatile uint8_t* fva = map(0x50000000ULL, fphy, mapsz);
-    if (!fva) {
-        klog("dceprobe: fb map failed phy=%llx sz=%u\n",
-                (unsigned long long)fphy, mapsz);
-        return -1;
+    static volatile uint8_t* fb_va = NULL;
+    static int fb_bound = 0;
+    static uint32_t hFb = 0xc1d00030U;
+    if (fb_va == NULL) {
+        fb_va = map(0x50000000ULL, fphy, mapsz);
+        if (!fb_va) {
+            klog("dceprobe: fb map failed phy=%llx sz=%u\n",
+                    (unsigned long long)fphy, mapsz);
+            return -1;
+        }
+        klog("dceprobe: fb phy=%llx size=%u pitch=%u (pd.fb %ux%u)\n",
+                (unsigned long long)fphy, fbsz, pitch, pd->fb.width, pd->fb.height);
+        memset((void*)fb_va, 0, fbsz);
+        barrier();
     }
-    uint32_t hFb = 0xc1d00030U;
-    klog("dceprobe: fb phy=%llx size=%u pitch=%u (pd.fb %ux%u)\n",
-            (unsigned long long)fphy, fbsz, pitch, pd->fb.width, pd->fb.height);
-    memset((void*)fva, 0, fbsz);
-    barrier();
-    if (ctxdma_bind(hFb, ctxdma_new(fphy, fbsz), 1U) != 0) return -1;
+    if (!fb_bound) {
+        if (ctxdma_bind(hFb, ctxdma_new(fphy, fbsz), 1U) != 0) return -1;
+        fb_bound = 1;
+    }
     evo(&g_win, 0x224U, size);            /* SET_SIZE */
     evo(&g_win, 0x228U, 0);               /* SET_STORAGE */
     evo(&g_win, 0x22CU, 0xCFU);           /* SET_PARAMS: A8R8G8B8 */
@@ -1579,6 +1695,8 @@ static int do_modeset(uint32_t hDisp) {
     evo(&g_win, 0x374U, 0);
     evo(&g_win, 0x200U, 0);               /* UPDATE */
     evo_kick(&g_win, "win0 flip");
+    if (tmds)
+        dce_send_avi(m.vic);
     win_state("post-kick");
     head_tick("post-flip");
     usleep(500000);
@@ -1588,7 +1706,8 @@ static int do_modeset(uint32_t hDisp) {
     klog("dceprobe: chnstatus_core=%08x core armed wctl=%08x fmtub=%08x winub=%08x headub=%08x\n",
             drd(CHNSTATUS_CORE), drd(CORE_ARMED + 0x1000U), drd(CORE_ARMED + 0x1004U),
             drd(CORE_ARMED + 0x1010U), drd(CORE_ARMED + 0x2030U));
-    aux_dump("stat", 0x200U, 8);
+    if (!tmds)
+        aux_dump("stat", 0x200U, 8);
     fwlog_dump();
     klog("dceprobe: modeset done r=%d\n", r);
     if (r == 0) {
@@ -1602,9 +1721,74 @@ static int do_modeset(uint32_t hDisp) {
     return r;
 }
 
+/* HPD polling + runtime re-modeset.  Runs on fbdisplayd's DCE drain thread
+ * (same thread as events_drain) so all DISPRM/RM RPC use stays serialized.
+ * Detects disconnect/reconnect transitions via NV0073 SYSTEM_GET_CONNECT_STATE,
+ * shuts the head down on unplug and re-reads EDID/DPCD + re-runs the DP modeset
+ * on plug. */
+static int dce_hpd_poll_inner(void) {
+    if (!g_query_done || !g_hDC || !g_hRoot || !g_core.pb)
+        return 0;
+    uint8_t p[16];
+    memset(p, 0, sizeof(p));
+    *(uint32_t*)(p + 8) = g_supp;
+    int r = rm_control(g_hRoot, g_hDC, 0x730108U, p, 16);
+    if (r != 0) {
+        static int logged = 0;
+        if (logged != r) {
+            klog("dceprobe: HPD GET_CONNECT_STATE failed %d\n", r);
+            logged = r;
+        }
+        return r;
+    }
+    uint32_t conn = *(uint32_t*)(p + 8);
+    int connected = (conn & g_supp) != 0;
+    if (connected == (g_sink_connected != 0))
+        return 0;
+    g_conn = conn;
+    if (!connected) {
+        g_sink_connected = 0;
+        klog("dceprobe: HPD disconnect conn=%08x, head off\n", conn);
+        evo(&g_core, 0x300U, 0);
+        evo(&g_core, 0x2020U, 0);
+        core_update("hpd-off");
+        core_wait_idle("hpd-off", 5000);
+        core_wait_armed("hpd-off", 0x300U, 0, 3000);
+        return 0;
+    }
+    uint32_t id = 0;
+    for (uint32_t bit = 0; bit < 32U; bit++) {
+        if (conn & g_supp & (1U << bit)) { id = 1U << bit; break; }
+    }
+    if (id == 0)
+        id = conn & g_supp;
+    dce_refresh_sink(id);
+    if (!g_sink_tmds) {
+        memset(p, 0, sizeof(p));
+        if (rm_control(g_hRoot, g_hDC, 0x731369U, p, 60) == 0)
+            g_wm_incr = p[22];
+    }
+    g_sink_connected = 1;
+    klog("dceprobe: HPD connect id=%08x edid_len=%u, re-modeset\n", id, g_edid_len);
+    int mr = do_modeset(g_hDisp);
+    klog("dceprobe: HPD re-modeset r=%d\n", mr);
+    return mr;
+}
+
+/* Run the HPD poll / re-modeset with RPC chatter silenced: it runs every
+ * second and would otherwise flood the kernel log (and serial console). */
+static int dce_hpd_poll(void) {
+    int oldq = g_rpc_quiet;
+    g_rpc_quiet = 1;
+    int r = dce_hpd_poll_inner();
+    g_rpc_quiet = oldq;
+    return r;
+}
+
 static int do_chan(uint32_t hRoot, uint32_t hSub, uint32_t hDisp) {
     uint8_t p[64];
     int r;
+    g_hDisp = hDisp;
 
     memset(p, 0, sizeof(p));
     r = g_hInt ? rm_control(g_hInt, INT_SUBDEVICE, 0x20800a4bU, p, 4) : -1;

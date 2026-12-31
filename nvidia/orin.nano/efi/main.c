@@ -2254,7 +2254,10 @@ uint64_t efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE* SystemTable) {
         ram_probe = memory_ram_size();
     int board_is_nx = str_has_nx(board_model) ||
             core_count > 6 || ram_probe > 8ULL * 1024 * 1024 * 1024;
-    int board_scanout_adopt = board_is_nx;
+    /* Both Nano and NX run the DCE DP modeset onto the loader-reserved 4K FB
+     * (instead of adopting UEFI scan-out) so fbdisplayd owns the display and
+     * can handle HPD hotplug on either board.  UEFI scan-out is not adopted. */
+    int board_scanout_adopt = 0;
     uint32_t board_flags = board_is_nx ? ORIN_BOARD_FLAG_ORIN_NX : 0;
     uint64_t kernel_phys = board_is_nx ? ORIN_KERNEL_PHYS_NX :
             ORIN_KERNEL_PHYS_NANO;
