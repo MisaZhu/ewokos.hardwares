@@ -312,6 +312,31 @@ typedef struct {
     uint16_t Length;
 } EFI_DEVICE_PATH_PROTOCOL;
 
+/* Block I/O protocol (UEFI 2.x spec, section 13.9). Used to load a boot
+ * ramfs larger than the ESP from raw NVMe extents (RDNVME.MAP). */
+typedef struct {
+    uint32_t MediaId;
+    BOOLEAN  RemovableMedia;
+    BOOLEAN  MediaPresent;
+    BOOLEAN  LogicalPartition;
+    BOOLEAN  ReadOnly;
+    BOOLEAN  WriteCaching;
+    uint32_t BlockSize;
+    uint32_t IoAlign;
+    uint64_t LastBlock;
+} EFI_BLOCK_IO_MEDIA;
+
+typedef struct EFI_BLOCK_IO_PROTOCOL_ EFI_BLOCK_IO_PROTOCOL;
+struct EFI_BLOCK_IO_PROTOCOL_ {
+    uint64_t Revision;
+    EFI_BLOCK_IO_MEDIA* Media;
+    void* Reset;
+    EFI_STATUS (*ReadBlocks)(EFI_BLOCK_IO_PROTOCOL* This, uint32_t MediaId,
+                             uint64_t Lba, UINTN BufferSize, void* Buffer);
+    void* WriteBlocks;
+    void* FlushBlocks;
+};
+
 typedef struct {
     EFI_DEVICE_PATH_PROTOCOL Header;   /* Type 4, SubType 4 */
     CHAR16 PathName[1];

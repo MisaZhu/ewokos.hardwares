@@ -1,16 +1,19 @@
 /*
- * BOOTAA64.EFI — EwokOS Jetson Orin Nano UEFI bootloader.
+ * BOOTAA64.EFI — unified EwokOS Jetson Orin Nano / Orin NX UEFI bootloader.
  *
- * The Orin Nano devkit boots MB1/MB2 -> TF-A BL31 -> NVIDIA EDK2 UEFI (EL2).
- * UEFI loads this PE32+ application from the ESP (\EFI\BOOT\BOOTAA64.EFI,
- * UEFI Shell, or a boot option).  We then:
+ * The modules boot MB1/MB2 -> TF-A BL31 -> NVIDIA EDK2 UEFI (EL2).  UEFI
+ * loads this PE32+ application from the ESP (\EFI\BOOT\BOOTAA64.EFI, UEFI
+ * Shell, or a boot option).  We then:
  *
  *   1. log to EFI Serial I/O / the UARTC debug UART (J14 header),
- *   2. load KERNEL.BIN and INITRAMFS.IMG from a SimpleFileSystem volume
- *      (SD/USB/NVMe ESP), with a GRUB-style LoadFile2 initrd fallback,
- *   3. reserve and fill the kernel at ORIN_KERNEL_PHYS,
- *   4. collect the final UEFI memory map, ExitBootServices,
- *   5. publish the bootinfo page at ORIN_BOOTINFO_PHYS and jump to the
+ *   2. identify the module from UEFI info (DTB /model, SMBIOS product,
+ *      CPU topology and RAM size),
+ *   3. load KERNEL.BIN (the unified Nano/NX container) and INITRAMFS.IMG
+ *      from a SimpleFileSystem volume (SD/USB/NVMe ESP), with a GRUB-style
+ *      LoadFile2 initrd fallback,
+ *   4. reserve and fill the kernel payload matching the detected layout,
+ *   5. collect the final UEFI memory map, ExitBootServices,
+ *   6. publish the bootinfo page at the layout's address and jump to the
  *      kernel with the active MMU regime off (EL2 on Jetson firmware).
  *
  * Calling convention: AArch64 UEFI is AAPCS64, identical to the compiler's
@@ -18,23 +21,46 @@
  */
 #include "efi.h"
 
-/* Must match machines/nvidia/orin.nano/kernel/config.mk, mkos.lds.S and
- * bsp/hw_arch.h. */
-#define ORIN_RAM_BASE        0x80000000ULL
-#define ORIN_KERNEL_PHYS     0x80080000ULL
-#define ORIN_BOOTINFO_PHYS   0x80070000ULL
-#define ORIN_KERNEL_RESERVE  (16ULL * 1024 * 1024)
-#define ORIN_BOOTINFO_SIZE   0x10000ULL
-#define ORIN_USABLE_LIMIT    (8ULL * 1024 * 1024 * 1024)
+/* Must match kernel/config.mk, mkos.lds.S and kernel/bsp/hw_arch.h. */
+#define ORIN_RAM_BASE          0x80000000ULL
+#define ORIN_KERNEL_PHYS_NANO  0x80080000ULL
+#define ORIN_BOOTINFO_PHYS_NANO 0x80070000ULL
+#define ORIN_KERNEL_PHYS_NX    0x90080000ULL
+#define ORIN_BOOTINFO_PHYS_NX  0x90070000ULL
+#define ORIN_KERNEL_RESERVE    (16ULL * 1024 * 1024)
+#define ORIN_BOOTINFO_SIZE     0x10000ULL
+#define ORIN_USABLE_LIMIT      (8ULL * 1024 * 1024 * 1024)
 
 #define ORIN_BOOTINFO_MAGIC   0x4e524f45u   /* "EORN" little-endian */
 #define ORIN_BOOTINFO_VERSION 2
 
 #define ORIN_MAX_CORES 8
 
-/* board_flags: the loader handed over the scan-out UEFI is already driving,
- * so user space must not run a DCE modeset (Orin NX on HDMI carriers). */
+/* board_flags */
 #define ORIN_BOARD_FLAG_SCANOUT_ADOPTED (1u << 0)
+#define ORIN_BOARD_FLAG_ORIN_NX         (1u << 1)
+
+/* Unified kernel.bin container (must match kernel/pack_kernel.py). */
+#define ORIN_KIMG_MAGIC       "EWKORIN2"
+#define ORIN_KIMG_VERSION     1u
+#define ORIN_KIMG_MAX_ENTRIES 4
+#define ORIN_KIMG_BOARD_NANO  0u
+#define ORIN_KIMG_BOARD_NX    1u
+
+typedef struct {
+    char magic[8];
+    uint32_t version;
+    uint32_t count;
+    uint64_t reserved;
+} orin_kimg_hdr_t;
+
+typedef struct {
+    uint32_t board;
+    uint32_t reserved;
+    uint64_t load_addr;
+    uint64_t size;
+    uint64_t offset;
+} orin_kimg_entry_t;
 
 #define ORIN_RD_FLAG_BOOT_ONLY (1u << 0)
 
@@ -538,12 +564,17 @@ static int mpidr_shape_ok(uint64_t m) {
     return 1;
 }
 
-/* Fallback layouts for the two board-verified Tegra234 modules, used only
- * when the firmware DTB does not yield a complete table.  Orin Nano is
- * cluster0's four cores plus cluster1 cores 2..3; Orin NX 16GB is clusters
- * 1 and 2 (boot core 0x10000). */
+/* Fallback layouts, used only when the firmware DTB does not yield a
+ * complete table.  Orin Nano is cluster0's four cores plus cluster1 cores
+ * 2..3.  Orin NX modules ship over either clusters 0/1 (boot core 0x0) or
+ * clusters 1/2 (boot core 0x10000); the boot core's cluster selects the NX
+ * table. */
 static const uint64_t g_orin_nano_mpidr[6] = {
     0x0ULL, 0x100ULL, 0x200ULL, 0x300ULL, 0x10200ULL, 0x10300ULL,
+};
+static const uint64_t g_orin_nx_lo_mpidr[8] = {
+    0x0ULL, 0x100ULL, 0x200ULL, 0x300ULL,
+    0x10000ULL, 0x10100ULL, 0x10200ULL, 0x10300ULL,
 };
 static const uint64_t g_orin_nx_hi_mpidr[8] = {
     0x10000ULL, 0x10100ULL, 0x10200ULL, 0x10300ULL,
@@ -563,6 +594,15 @@ static uint64_t read_mpidr(void) {
 static int str_has_nx(const char* s) {
     for (; *s; s++) {
         if ((s[0] == 'N' || s[0] == 'n') && (s[1] == 'X' || s[1] == 'x'))
+            return 1;
+    }
+    return 0;
+}
+
+static int str_has_nano(const char* s) {
+    for (; *s; s++) {
+        if ((s[0] == 'N' || s[0] == 'n') && (s[1] == 'a' || s[1] == 'A') &&
+                (s[2] == 'n' || s[2] == 'N') && (s[3] == 'o' || s[3] == 'O'))
             return 1;
     }
     return 0;
@@ -1537,6 +1577,125 @@ static void* net_try(const char* path, uint64_t max_size, uint64_t* size) {
     return p;
 }
 
+/* Boot ramfs from raw NVMe extents.  \orin\RDNVME.MAP on the ESP lists
+ * the byte ranges a host-built ext3 image occupies on the whole NVMe disk
+ * (an ordinary file on the Linux rootfs, located with filefrag), so an
+ * image larger than the ESP can still boot.  Layout, little-endian:
+ * "EWKRDMAP", image bytes, 64-bit word sum, disk bytes, extent count,
+ * pad, then {disk offset, length} pairs.  Any mismatch falls back to the
+ * ESP image. */
+typedef struct {
+    char     magic[8];
+    uint64_t total;
+    uint64_t sum;
+    uint64_t disk_bytes;
+    uint32_t count;
+    uint32_t pad;
+} rd_map_head_t;
+
+typedef struct {
+    uint64_t off;
+    uint64_t len;
+} rd_map_ext_t;
+
+static EFI_BLOCK_IO_PROTOCOL* nvme_disk_bio(uint64_t disk_bytes)
+{
+    static EFI_GUID bio_guid = EFI_BLOCK_IO_PROTOCOL_GUID;
+    EFI_BLOCK_IO_PROTOCOL* found = 0;
+    EFI_HANDLE* handles = 0;
+    UINTN n = 0;
+
+    if (EFI_ERROR(gBS->LocateHandleBuffer(2, &bio_guid, 0, &n, &handles)))
+        return 0;
+    for (UINTN i = 0; i < n && !found; i++) {
+        EFI_BLOCK_IO_PROTOCOL* bio = 0;
+        EFI_BLOCK_IO_MEDIA* m;
+
+        if (device_source(handles[i]) != ORIN_BOOT_SOURCE_NVME ||
+                EFI_ERROR(gBS->HandleProtocol(handles[i], &bio_guid,
+                        (void**)&bio)) || bio == 0 || bio->Media == 0)
+            continue;
+        m = bio->Media;
+        if (m->MediaPresent && !m->LogicalPartition && m->BlockSize &&
+                (m->LastBlock + 1) * m->BlockSize == disk_bytes)
+            found = bio;
+    }
+    gBS->FreePool(handles);
+    return found;
+}
+
+static void* read_ramfs_nvme(uint64_t* out_size)
+{
+    const uint64_t chunk = 8ULL * 1024 * 1024;
+    rd_map_head_t* h;
+    rd_map_ext_t* ext;
+    EFI_BLOCK_IO_PROTOCOL* bio;
+    uint64_t msize = 0, done = 0, sum = 0, bs;
+    EFI_PHYSICAL_ADDRESS buf;
+    uint8_t* dst;
+
+    h = read_file_sfs("\\orin\\RDNVME.MAP", &msize);
+    if (!h)
+        return 0;
+    if (msize < sizeof(*h) || memcmp_(h->magic, "EWKRDMAP", 8) != 0 ||
+            msize < sizeof(*h) + (uint64_t)h->count * sizeof(*ext) ||
+            h->total == 0 || (h->total & 7)) {
+        con_puts("[uefi] RDNVME.MAP malformed\n");
+        return 0;
+    }
+    bio = nvme_disk_bio(h->disk_bytes);
+    if (!bio) {
+        con_puts("[uefi] RDNVME.MAP: no NVMe disk of the mapped size\n");
+        return 0;
+    }
+    bs = bio->Media->BlockSize;
+    buf = alloc_pages((h->total + 0x3FFF + EFI_PAGE_SIZE - 1) / EFI_PAGE_SIZE);
+    if (buf == 0) {
+        con_puts("[uefi] RDNVME.MAP: no memory for the image\n");
+        return 0;
+    }
+    dst = (uint8_t*)(uintptr_t)((buf + 0x3FFF) & ~0x3FFFULL);
+    ext = (rd_map_ext_t*)(h + 1);
+    for (uint32_t i = 0; i < h->count; i++) {
+        uint64_t off = ext[i].off, len = ext[i].len;
+
+        if ((off % bs) || (len % bs) || off + len > h->disk_bytes ||
+                done + len > h->total) {
+            con_puts("[uefi] RDNVME.MAP: bad extent\n");
+            return 0;
+        }
+        while (len) {
+            UINTN n = len < chunk ? len : chunk;
+
+            if (EFI_ERROR(bio->ReadBlocks(bio, bio->Media->MediaId,
+                            off / bs, n, dst + done))) {
+                con_puts("[uefi] RDNVME.MAP: NVMe read failed at ");
+                con_hex(off);
+                con_puts("\n");
+                return 0;
+            }
+            off += n;
+            len -= n;
+            done += n;
+        }
+    }
+    if (done != h->total) {
+        con_puts("[uefi] RDNVME.MAP: extents do not cover the image\n");
+        return 0;
+    }
+    for (uint64_t k = 0; k < h->total / 8; k++)
+        sum += ((uint64_t*)dst)[k];
+    if (sum != h->sum || *(uint16_t*)(dst + 1024 + 56) != 0xEF53) {
+        con_puts("[uefi] RDNVME.MAP: image checksum mismatch\n");
+        return 0;
+    }
+    con_puts("[uefi] boot ramfs from NVMe extents: ");
+    con_dec(h->count);
+    con_puts(" extents, checksum ok\n");
+    *out_size = h->total;
+    return dst;
+}
+
 static void* read_local(int which, uint64_t* size) {
     /* Local compressed candidates (same OLZ4 packing as the network path); a
      * bad/missing .LZ4 falls through to the plain image. */
@@ -1585,6 +1744,11 @@ static void* read_net(int which, uint64_t* size) {
 }
 
 static void* read_first(int which, uint64_t* size) {
+    if (which == 1) {
+        void* p = read_ramfs_nvme(size);
+        if (p)
+            return p;
+    }
     /* The medium that launched this image is authoritative: a USB/SD/NVMe
      * boot must load its kernel and ramfs from the local ESP (the same bundle
      * the user just flashed) and only fall back to the network when the local
@@ -1741,8 +1905,8 @@ static const uint32_t _orin_mmu_tramp[] = {
 /* Tail slot of the kernel window, beyond the copied kernel image. */
 #define ORIN_TRAMP_OFF (ORIN_KERNEL_RESERVE - 0x100)
 
-static void install_trampoline(void) {
-    void* dst = (void*)(uintptr_t)(ORIN_KERNEL_PHYS + ORIN_TRAMP_OFF);
+static void install_trampoline(uint64_t kernel_phys) {
+    void* dst = (void*)(uintptr_t)(kernel_phys + ORIN_TRAMP_OFF);
     memcpy(dst, _orin_mmu_tramp, sizeof(_orin_mmu_tramp));
 }
 
@@ -1752,22 +1916,78 @@ static void install_trampoline(void) {
  * enforces W^X they carry XP/RO; clear those attributes here (best effort --
  * absent protocol means the default mapping already allows execution).  Must
  * run before the final GetMemoryMap so the EBS key reflects the change. */
-static void make_kernel_window_executable(void) {
+static void make_kernel_window_executable(uint64_t kernel_phys) {
     static EFI_GUID ma_guid = EFI_MEMORY_ATTRIBUTE_PROTOCOL_GUID;
     EFI_MEMORY_ATTRIBUTE_PROTOCOL* ma = 0;
     if (EFI_ERROR(gBS->LocateProtocol((EFI_GUID*)&ma_guid, 0,
                     (void**)&ma)) || ma == 0)
         return;
-    ma->ClearMemoryAttributes(ORIN_KERNEL_PHYS, ORIN_KERNEL_RESERVE,
+    ma->ClearMemoryAttributes(kernel_phys, ORIN_KERNEL_RESERVE,
             EFI_MEMORY_XP | EFI_MEMORY_RO);
 }
 
-static void __attribute__((noreturn)) jump_via_trampoline(uint64_t entry) {
+static void __attribute__((noreturn)) jump_via_trampoline(uint64_t kernel_phys) {
     void (*tramp)(uint64_t) =
-        (void (*)(uint64_t))(uintptr_t)(ORIN_KERNEL_PHYS + ORIN_TRAMP_OFF);
-    tramp(entry);
+        (void (*)(uint64_t))(uintptr_t)(kernel_phys + ORIN_TRAMP_OFF);
+    tramp(kernel_phys);
     for (;;)
         __asm__ volatile("wfi");
+}
+
+/* Pick the Nano or NX payload from the unified kernel.bin container.  A raw
+ * kernel image without the header is accepted as a legacy fallback and is
+ * loaded at the detected board's layout address. */
+static void* orin_select_kernel(void* kbuf, uint64_t kfile_size,
+        int board_is_nx, uint64_t kernel_phys, uint64_t* payload_size) {
+    const char* board_name = board_is_nx ? "Orin NX" : "Orin Nano";
+    if (kfile_size >= sizeof(orin_kimg_hdr_t)) {
+        orin_kimg_hdr_t h;
+        memcpy(&h, kbuf, sizeof(h));
+        if (memcmp_(h.magic, ORIN_KIMG_MAGIC, 8) == 0) {
+            if (h.version != ORIN_KIMG_VERSION || h.count == 0 ||
+                    h.count > ORIN_KIMG_MAX_ENTRIES ||
+                    sizeof(h) + (uint64_t)h.count * sizeof(orin_kimg_entry_t) >
+                            kfile_size) {
+                con_puts("[uefi] FATAL: malformed KERNEL.BIN container\n");
+                halt_forever();
+            }
+            uint32_t want = board_is_nx ? ORIN_KIMG_BOARD_NX :
+                    ORIN_KIMG_BOARD_NANO;
+            for (uint32_t i = 0; i < h.count; i++) {
+                orin_kimg_entry_t e;
+                memcpy(&e, (const uint8_t*)kbuf + sizeof(h) +
+                        (uint64_t)i * sizeof(e), sizeof(e));
+                if (e.board != want)
+                    continue;
+                if (e.offset > kfile_size ||
+                        e.size > kfile_size - e.offset ||
+                        e.load_addr != kernel_phys) {
+                    con_puts("[uefi] FATAL: KERNEL.BIN entry for ");
+                    con_puts(board_name);
+                    con_puts(" has bad size/load address\n");
+                    halt_forever();
+                }
+                con_puts("[uefi] kernel payload ");
+                con_puts(board_is_nx ? "NX" : "Nano");
+                con_puts(" size=");
+                con_dec(e.size);
+                con_puts(" load=");
+                con_hex(e.load_addr);
+                con_puts("\n");
+                *payload_size = e.size;
+                return (uint8_t*)kbuf + e.offset;
+            }
+            con_puts("[uefi] FATAL: KERNEL.BIN has no payload for ");
+            con_puts(board_name);
+            con_puts("\n");
+            halt_forever();
+        }
+    }
+    con_puts("[uefi] raw kernel (legacy) size=");
+    con_dec(kfile_size);
+    con_puts("\n");
+    *payload_size = kfile_size;
+    return kbuf;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1892,6 +2112,13 @@ uint64_t efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE* SystemTable) {
             }
             if (bits > 0 && bits <= 32)
                 fb_bpp = bits;
+            /* Normalise BitMask to the memory-order format fbdisplayd
+             * expects: red mask high (0x00RRGGBB value, B,G,R,X bytes) needs
+             * no swap (format 1); red mask low needs the R/B swap (format 0). */
+            if (info->PixelInformation[0] != 0 &&
+                    info->PixelInformation[2] != 0)
+                fb_format = (info->PixelInformation[0] >
+                        info->PixelInformation[2]) ? 1 : 0;
         }
         con_puts("[uefi] gop adopted ");
         con_dec(fb_w);
@@ -1955,10 +2182,18 @@ uint64_t efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE* SystemTable) {
         uint64_t boot_mpidr = read_mpidr();
         uint64_t dtb_mpidr[ORIN_MAX_CORES];
         uint32_t dtb_n = fdt_cores(dtb_addr, dtb_mpidr, ORIN_MAX_CORES);
-        int nx_layout = str_has_nx(board_model) || boot_mpidr >= 0x10000ULL;
-        const uint64_t* known = nx_layout ? g_orin_nx_hi_mpidr :
-                g_orin_nano_mpidr;
-        uint32_t known_n = nx_layout ? 8u : 6u;
+        int nx_layout = str_has_nx(board_model) ||
+                boot_mpidr >= 0x10000ULL || dtb_n > 6;
+        const uint64_t* known;
+        uint32_t known_n;
+        if (nx_layout) {
+            known = ((boot_mpidr >> 16) & 0xFFULL) == 0 ?
+                    g_orin_nx_lo_mpidr : g_orin_nx_hi_mpidr;
+            known_n = 8u;
+        } else {
+            known = g_orin_nano_mpidr;
+            known_n = 6u;
+        }
         int use_dtb = (dtb_n > 0 &&
                 mpidr_in_list(dtb_mpidr, dtb_n, boot_mpidr));
         if (use_dtb) {
@@ -2007,14 +2242,31 @@ uint64_t efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE* SystemTable) {
         }
     }
 
-    /* Board identity.  An Orin NX (8 cores over clusters 1/2, HDMI carrier)
-     * must not run a DCE modeset: the loader hands over the scan-out UEFI is
-     * already driving.  Everything else -- including a failed DTB parse --
-     * keeps the Orin Nano path, so an undetected board degrades to the
-     * behaviour that has been verified on the devkit. */
-    int board_scanout_adopt = str_has_nx(board_model) || core_count > 6;
-    uint32_t board_flags = 0;
-    con_puts("[uefi] board policy: ");
+    /* Board identity from the UEFI hand-off: DTB /model or SMBIOS product
+     * name, CPU topology and the UEFI memory-map RAM capacity.  An Orin NX
+     * (8 cores over clusters 0/1 or 1/2, or >8GB RAM, HDMI carrier) must not
+     * run a DCE modeset: the loader hands over the scan-out UEFI is already
+     * driving.  Everything else -- including a failed DTB parse -- keeps the
+     * Orin Nano path, so an undetected board degrades to the behaviour
+     * verified on the devkit. */
+    uint64_t ram_probe = 0;
+    if (get_memory_map() == 0)
+        ram_probe = memory_ram_size();
+    int board_is_nx = str_has_nx(board_model) ||
+            core_count > 6 || ram_probe > 8ULL * 1024 * 1024 * 1024;
+    int board_scanout_adopt = board_is_nx;
+    uint32_t board_flags = board_is_nx ? ORIN_BOARD_FLAG_ORIN_NX : 0;
+    uint64_t kernel_phys = board_is_nx ? ORIN_KERNEL_PHYS_NX :
+            ORIN_KERNEL_PHYS_NANO;
+    uint64_t bootinfo_phys = board_is_nx ? ORIN_BOOTINFO_PHYS_NX :
+            ORIN_BOOTINFO_PHYS_NANO;
+    con_puts("[uefi] board ");
+    con_puts(board_is_nx ? "Orin NX" : "Orin Nano");
+    con_puts(" ram=");
+    con_dec(ram_probe / (1024 * 1024));
+    con_puts("MB kernel=");
+    con_hex(kernel_phys);
+    con_puts(" policy: ");
     con_puts(board_scanout_adopt ? "adopt firmware scan-out (no DCE)\n" :
             "reserve own scan-out fb (DCE modeset)\n");
 
@@ -2044,8 +2296,7 @@ uint64_t efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE* SystemTable) {
         if (fb_addr != 0)
             board_flags |= ORIN_BOARD_FLAG_SCANOUT_ADOPTED;
         else
-            con_puts("[uefi] no firmware scan-out to adopt (headless?)\n");
-    } else {
+            con_puts("[uefi] no firmware scan-out to adopt (headless?)\n");    } else {
         /* Reserve a 3840x2160 32bpp scan-out FB (pitch 15360 = 3840*4,
          * 64-aligned) for the DCE modeset path.  The kernel publishes this
          * region as pd.fb; dceprobe programs the display window to scan it out
@@ -2115,14 +2366,43 @@ uint64_t efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE* SystemTable) {
         }
     }
 
+    /* NX headless: no firmware scan-out (no GOP/provider/simplefb).  Reserve
+     * our own 4K FB so fbdisplayd/the GUI stack still run headlessly, and
+     * keep DCE bring-up off (the NX path never programs DCE). */
+    if (board_scanout_adopt && fb_addr == 0 &&
+            !(g_prov_fb_phys != 0 && g_prov_fb_w != 0 && g_prov_fb_h != 0)) {
+        UINTN pages4k = (UINTN)((15360ULL * 2160ULL + EFI_PAGE_SIZE - 1) /
+                EFI_PAGE_SIZE);
+        EFI_PHYSICAL_ADDRESS fb4k = 0;
+        EFI_STATUS as = gBS->AllocatePages(AllocateAnyPages,
+                EfiReservedMemoryType, pages4k, &fb4k);
+        if (!EFI_ERROR(as) && fb4k != 0) {
+            fb_addr = (uint64_t)fb4k;
+            fb_w = 3840;
+            fb_h = 2160;
+            fb_pitch = 15360;
+            fb_bpp = 32;
+            fb_format = 1;
+            con_puts("[uefi] NX headless: 4k scan-out fb reserved 3840x2160 @");
+            con_hex(fb_addr);
+            con_puts("\n");
+        } else {
+            con_puts("[uefi] NX headless 4k fb alloc failed st=");
+            con_hex((uint64_t)as);
+            con_puts("\n");
+        }
+    }
+    if (board_scanout_adopt && fb_addr != 0)
+        board_flags |= ORIN_BOARD_FLAG_SCANOUT_ADOPTED;
+
     /* The bootinfo page is written after EBS too.  It sits just below the
      * kernel window and is not covered by the kernel reservation, so claim
      * it explicitly; otherwise the firmware may leave it read-only. */
-    EFI_PHYSICAL_ADDRESS bdst = alloc_pages_at(ORIN_BOOTINFO_PHYS,
+    EFI_PHYSICAL_ADDRESS bdst = alloc_pages_at(bootinfo_phys,
             ORIN_BOOTINFO_SIZE / EFI_PAGE_SIZE, EfiLoaderData);
-    if (bdst == ORIN_BOOTINFO_PHYS) {
+    if (bdst == bootinfo_phys) {
         con_puts("[uefi] bootinfo window reserved at ");
-        con_hex(ORIN_BOOTINFO_PHYS);
+        con_hex(bootinfo_phys);
         con_puts("\n");
     } else {
         con_puts("[uefi] bootinfo window not reservable\n");
@@ -2134,23 +2414,25 @@ uint64_t efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE* SystemTable) {
      * mapped (VA==PA) at EL2 -- unlike a PE image, a raw AllocatePages region
      * is not section-remapped, so the MMU-off handoff trampoline at its tail
      * can be entered with the firmware MMU still on. */
-    EFI_PHYSICAL_ADDRESS kdst = alloc_pages_at(ORIN_KERNEL_PHYS,
+    EFI_PHYSICAL_ADDRESS kdst = alloc_pages_at(kernel_phys,
             ORIN_KERNEL_RESERVE / EFI_PAGE_SIZE, EfiLoaderData);
-    if (kdst == ORIN_KERNEL_PHYS) {
+    if (kdst == kernel_phys) {
         con_puts("[uefi] kernel window reserved at ");
-        con_hex(ORIN_KERNEL_PHYS);
+        con_hex(kernel_phys);
         con_puts("\n");
     } else {
         con_puts("[uefi] kernel window not reservable; will check overlap\n");
     }
 
     /* ---- kernel + boot ramfs ---- */
-    uint64_t ksize = 0, rsize = 0;
-    void* kbuf = read_first(0, &ksize);
+    uint64_t kfile_size = 0, ksize = 0, rsize = 0;
+    void* kbuf = read_first(0, &kfile_size);
     if (kbuf == 0) {
         con_puts("[uefi] FATAL: KERNEL.BIN not found\n");
         halt_forever();
     }
+    void* kpayload = orin_select_kernel(kbuf, kfile_size, board_is_nx,
+            kernel_phys, &ksize);
     if (ksize > ORIN_KERNEL_RESERVE) {
         con_puts("[uefi] FATAL: kernel too large\n");
         halt_forever();
@@ -2174,13 +2456,13 @@ uint64_t efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE* SystemTable) {
     /* Ensure the fixed kernel window does not overlap the stub or the
      * already-loaded file buffers. */
     {
-        uint64_t dst = ORIN_KERNEL_PHYS;
+        uint64_t dst = kernel_phys;
         uint64_t dst_end = dst + ORIN_KERNEL_RESERVE;
         uint64_t ib = gImageInfo ?
             (uint64_t)(uintptr_t)gImageInfo->ImageBase : 0;
         uint64_t ie = ib + (gImageInfo ? gImageInfo->ImageSize : 0);
         uint64_t kb = (uint64_t)(uintptr_t)kbuf;
-        uint64_t ke = kb + ksize;
+        uint64_t ke = kb + kfile_size;
         uint64_t rb = (uint64_t)(uintptr_t)rbuf;
         uint64_t re = rb + rsize;
         if ((ib < dst_end && ie > dst) || (kb < dst_end && ke > dst) ||
@@ -2197,11 +2479,11 @@ uint64_t efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE* SystemTable) {
 
     /* All memory writes happen while Boot Services and the firmware's
      * exception handler are still alive. */
-    memcpy((void*)(uintptr_t)ORIN_KERNEL_PHYS, kbuf, ksize);
+    memcpy((void*)(uintptr_t)kernel_phys, kpayload, ksize);
     con_puts("[uefi] dbg: kernel copied\n");
-    install_trampoline();
+    install_trampoline(kernel_phys);
     con_puts("[uefi] dbg: tramp installed\n");
-    make_kernel_window_executable();
+    make_kernel_window_executable(kernel_phys);
     con_puts("[uefi] dbg: exec attr set\n");
 
     /* ---- final memory map (must be the last Boot Service call before EBS) ---- */
@@ -2232,11 +2514,13 @@ uint64_t efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE* SystemTable) {
         con_puts(" pitch=");
         con_dec(fb_pitch);
         con_puts(" (linear scan-out, precise)\n");
+        if (board_scanout_adopt)
+            board_flags |= ORIN_BOARD_FLAG_SCANOUT_ADOPTED;
     }
 
     /* Copy the final memory map into the bootinfo page (physical memory). */
-    orin_bootinfo_t* bi = (orin_bootinfo_t*)(uintptr_t)ORIN_BOOTINFO_PHYS;
-    uint8_t* map_dst = (uint8_t*)(uintptr_t)(ORIN_BOOTINFO_PHYS + 0x1000);
+    orin_bootinfo_t* bi = (orin_bootinfo_t*)(uintptr_t)bootinfo_phys;
+    uint8_t* map_dst = (uint8_t*)(uintptr_t)(bootinfo_phys + 0x1000);
     uint64_t map_cap = ORIN_BOOTINFO_SIZE - 0x1000;
     uint64_t map_copy = g_memmap_size;
     if (map_copy > map_cap)
@@ -2261,7 +2545,7 @@ uint64_t efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE* SystemTable) {
     bi->rd_size = rsize;
     bi->rd_flags = ORIN_RD_FLAG_BOOT_ONLY;
     bi->boot_source = g_boot_source;
-    bi->kernel_phys = ORIN_KERNEL_PHYS;
+    bi->kernel_phys = kernel_phys;
     bi->kernel_size = ksize;
     bi->memmap_addr = (uint64_t)(uintptr_t)map_dst;
     bi->memmap_count = (uint32_t)(map_copy / g_memmap_dsize);
@@ -2316,13 +2600,13 @@ uint64_t efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE* SystemTable) {
     con_puts(" regions\n");
 
     con_puts("[uefi] handoff trampoline @");
-    con_hex(ORIN_KERNEL_PHYS + ORIN_TRAMP_OFF);
+    con_hex(kernel_phys + ORIN_TRAMP_OFF);
     con_puts("\n");
 
     /* Make the copied kernel/rootfs/bootinfo visible to a boot CPU that
      * starts with MMU and caches off. */
-    cache_clean((void*)(uintptr_t)ORIN_KERNEL_PHYS, ORIN_KERNEL_RESERVE);
-    cache_clean((void*)(uintptr_t)ORIN_BOOTINFO_PHYS, ORIN_BOOTINFO_SIZE);
+    cache_clean((void*)(uintptr_t)kernel_phys, ORIN_KERNEL_RESERVE);
+    cache_clean((void*)(uintptr_t)bootinfo_phys, ORIN_BOOTINFO_SIZE);
     cache_clean((void*)(uintptr_t)rbuf, rsize);
     cache_sync_icache();
 
@@ -2350,5 +2634,5 @@ uint64_t efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE* SystemTable) {
     /* No raw UARTC/WDT poke here: those MMIO ranges may be unmapped in the
      * firmware MMU and a bare access would abort.  The kernel maps them in its
      * own MMU and arms the watchdog safely (arch_kernel_entry_early). */
-    jump_via_trampoline(ORIN_KERNEL_PHYS);
+    jump_via_trampoline(kernel_phys);
 }
