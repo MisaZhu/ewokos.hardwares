@@ -60,6 +60,18 @@ QEMU_ARGS += -sd $(FINAL_SYS_DIR)/root_$(ARCH).img
 # The raspi machines expose a dwc2 root port but attach no default USB
 # devices; give the guest a keyboard and mouse for usbhostd/hid_* (x profile).
 QEMU_ARGS += -device usb-kbd -device usb-mouse
+# No emulated onboard NIC on the raspi machines (the real Pi's Ethernet is
+# the LAN9514, itself a USB device): networking rides usb-net (CDC ECM) on
+# the dwc2 root port, claimed by usbhostd and bridged to /dev/eth0 by
+# usbnetd. Same default forwards as porting.qemu: ssh 2222->22, http
+# 8080->80, https 8443->443.
+QEMU_HOSTFWD ?= hostfwd=tcp:127.0.0.1:2222-:22,hostfwd=tcp:127.0.0.1:8080-:80,hostfwd=tcp:127.0.0.1:8443-:443
+ifeq ($(strip $(QEMU_HOSTFWD)),)
+QEMU_NETDEV ?= user,id=net0
+else
+QEMU_NETDEV ?= user,id=net0,$(QEMU_HOSTFWD)
+endif
+QEMU_ARGS += -netdev $(QEMU_NETDEV) -device usb-net,netdev=net0
 
 asm:
 	$(OBJDUMP) -D $(BUILD_DIR)/$(OS_ELF) > $(BUILD_DIR)/kernel.asm
