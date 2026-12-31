@@ -71,9 +71,9 @@ make -C hardwares/apple/m4/skus/macmini efi
 
 Artifacts:
 
-- `hardwares/apple/m4/skus/macmini/build/efi/BOOTAA64.EFI`: UEFI loader;
-- `hardwares/apple/m4/skus/macmini/build/efi/KERNEL.BIN`: EwokOS kernel;
-- `hardwares/apple/m4/skus/macmini/build/efi/INITRAMFS.IMG`: 16 MiB ext3 minimal bootstrap;
+- `hardwares/apple/m4/efi/BOOTAA64.EFI`: UEFI loader;
+- `hardwares/apple/m4/efi/KERNEL.BIN`: EwokOS kernel;
+- `hardwares/apple/m4/efi/INITRAMFS.IMG`: 16 MiB ext3 minimal bootstrap;
 - `hardwares/apple/m4/skus/macmini/build_aarch64/`: the full persistent rootfs directory tree.
 
 ## Installation and Usage

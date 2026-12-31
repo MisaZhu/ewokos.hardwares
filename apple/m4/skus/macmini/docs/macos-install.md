@@ -57,7 +57,7 @@ make -C hardwares/apple/m4/skus/macmini efi
 说明：
 
 - `system` 目标需加 `-j1`；并行构建共享 `projects/llm` 库可能导致 `libllmtok.a` 归档竞态。
-- `kernel`：生成 `hardwares/apple/m4/skus/macmini/build/kernel/kernel.bin`（默认 10 核 SMP 构建）。
+- `kernel`：生成 `hardwares/apple/m4/kernel/kernel.bin`（默认 10 核 SMP 构建）。
 - `system desktop_sys`：构建系统库、驱动、xwin 用户态与桌面头文件，为后续项目库准备 SDK。
 - `projects/opengl`、`projects/imgui`：向 `system/build_aarch64/macmini.m4/` 安装 `libEGL.a`、`libGLESv2.a`、`libimgui_gles.a` 及对应头文件；缺少它们时 `system desktop` 的 3D 示例（`ocean`/`teapot`）会链接失败。
 - `system desktop`：生成完整用户态、桌面与 Python/PyTorch/vLLM/SGLang，最终整理到 `hardwares/apple/m4/skus/macmini/build_aarch64/`。
@@ -165,9 +165,9 @@ if [ -f "$ESP/EFI/BOOT/BOOTAA64.EFI" ] && [ ! -f "$WORK/BOOTAA64.EFI.bak" ]; the
   cp "$ESP/EFI/BOOT/BOOTAA64.EFI" "$WORK/BOOTAA64.EFI.bak"
 fi
 
-sudo cp "$REPO/hardwares/apple/m4/skus/macmini/build/efi/BOOTAA64.EFI" "$ESP/EFI/BOOT/BOOTAA64.EFI"
-sudo cp "$REPO/hardwares/apple/m4/skus/macmini/build/efi/KERNEL.BIN" "$ESP/EFI/EWOKOS/KERNEL.BIN"
-sudo cp "$REPO/hardwares/apple/m4/skus/macmini/build/efi/INITRAMFS.IMG" "$ESP/EFI/EWOKOS/INITRAMFS.IMG"
+sudo cp "$REPO/hardwares/apple/m4/efi/BOOTAA64.EFI" "$ESP/EFI/BOOT/BOOTAA64.EFI"
+sudo cp "$REPO/hardwares/apple/m4/efi/KERNEL.BIN" "$ESP/EFI/EWOKOS/KERNEL.BIN"
+sudo cp "$REPO/hardwares/apple/m4/efi/INITRAMFS.IMG" "$ESP/EFI/EWOKOS/INITRAMFS.IMG"
 
 sync
 md5 "$ESP/EFI/BOOT/BOOTAA64.EFI" "$ESP/EFI/EWOKOS/KERNEL.BIN" "$ESP/EFI/EWOKOS/INITRAMFS.IMG"

@@ -71,9 +71,9 @@ make -C hardwares/apple/m4/skus/macmini efi
 
 产物：
 
-- `hardwares/apple/m4/skus/macmini/build/efi/BOOTAA64.EFI`：UEFI 启动器；
-- `hardwares/apple/m4/skus/macmini/build/efi/KERNEL.BIN`：EwokOS 内核；
-- `hardwares/apple/m4/skus/macmini/build/efi/INITRAMFS.IMG`：16 MiB ext3 最小 bootstrap；
+- `hardwares/apple/m4/efi/BOOTAA64.EFI`：UEFI 启动器；
+- `hardwares/apple/m4/efi/KERNEL.BIN`：EwokOS 内核；
+- `hardwares/apple/m4/efi/INITRAMFS.IMG`：16 MiB ext3 最小 bootstrap；
 - `hardwares/apple/m4/skus/macmini/build_aarch64/`：完整持久 rootfs 目录树。
 
 ## 安装与使用
