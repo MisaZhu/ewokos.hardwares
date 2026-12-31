@@ -57,6 +57,9 @@ include $(EWOKOS_ROOT_DIR)/kernel/platform/${ARCH}/make.rule
 
 QEMU_ARGS += -kernel $(OS_IMG)
 QEMU_ARGS += -sd $(FINAL_SYS_DIR)/root_$(ARCH).img
+# The raspi machines expose a dwc2 root port but attach no default USB
+# devices; give the guest a keyboard and mouse for usbhostd/hid_* (x profile).
+QEMU_ARGS += -device usb-kbd -device usb-mouse
 
 asm:
 	$(OBJDUMP) -D $(BUILD_DIR)/$(OS_ELF) > $(BUILD_DIR)/kernel.asm

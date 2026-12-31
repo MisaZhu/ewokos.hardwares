@@ -17,6 +17,13 @@
 # Minimal power daemon: root-gated PM-watchdog shutdown/reboot on /dev/power0.
 @/bin/ipcserv /drivers/raspix/powerd        /dev/power0
 
+# USB HID input (QEMU raspi3b/raspi2b dwc2 and real-hw DWC OTG): usbhostd
+# owns the controller and publishes /dev/hid0; hid_keybd/hid_moused turn
+# HID reports into /dev/keyb0 and /dev/mouse0 for the X input bridges below.
+@/bin/splash -m "start usb hid" -p 11
+@/bin/ipcserv /drivers/raspix/usbhostd    /dev/hid0
+@/bin/ipcserv /drivers/raspix/hid_keybd   /dev/keyb0  /dev/hid0
+@/bin/ipcserv /drivers/raspix/hid_moused  /dev/mouse0 /dev/hid0
 
 @/bin/splash -m "run sessiond" -p 12
 @/bin/ipcserv /sbin/sessiond
@@ -68,5 +75,8 @@
 
 @/bin/splash -m "start x" -p 100
 @/bin/ipcserv /drivers/xserverd        /dev/x
+
+@/bin/bgrun /sbin/x/xmouse /dev/mouse0
+@/bin/bgrun /sbin/x/xim_none /dev/keyb0
 
 @/bin/bgrun /bin/x/xsession  misa
