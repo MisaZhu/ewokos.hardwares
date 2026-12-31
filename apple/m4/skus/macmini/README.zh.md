@@ -6,8 +6,8 @@
 
 ## 文档
 
-- [docs/partition-layout.md](docs/partition-layout.md)：目标机 GPT 分区布局、ESP 文件与 rootfs 文件系统参数。
-- [docs/bootloader-install.md](docs/bootloader-install.md)：Apple Silicon 第二引导（m1n1 / U-Boot）安装前置条件、stage1/stage2 与 1TR 最终化流程。
+- [docs/partition-layout.md](docs/partition-layout.md)：分区布局、8 GiB rootfs 分区创建与 ext3 参数。
+- [docs/bootloader-install.md](docs/bootloader-install.md)：直接安装 m1n1（无 Linux）流程（含默认启动盘图标与 m1n1 白色 Ewok logo 品牌化）。
 - [docs/macos-install.md](docs/macos-install.md)：从 macOS 独立完成构建、rootfs 镜像制作、写入分区、部署 ESP 与启动验证。
 - [docs/firmware.md](docs/firmware.md)：从 macOS 恢复映像与目标机 FactoryData 获取 Wi-Fi/蓝牙/AVD 固件并放入本地 `firmware/` 目录（该目录不入库）。
 - [docs/driver-progress.md](docs/driver-progress.md)：各驱动/子系统真机验证进度与待完成项。
@@ -32,6 +32,7 @@
   bin/        板级覆盖的共享源文件
   etc/        启动 profile、kernel.conf、桌面配置
   docs/       基线文档（分区、第二引导安装、macOS 安装、固件、驱动进度）
+  tools/m1n1-install/  直接 m1n1 安装、恢复、图标/logo 工具
 ```
 
 ## 启动链
@@ -59,10 +60,10 @@ export PATH="/opt/homebrew/opt/e2fsprogs/sbin:$PATH"
 
 ```bash
 make -C hardwares/apple/m4/skus/macmini kernel -j"$(sysctl -n hw.ncpu)"
-make -C hardwares/apple/m4/skus/macmini desktop_sys
-make -C projects/opengl HW=m4 ARCH=aarch64
-make -C projects/imgui HW=m4 ARCH=aarch64
-make -C hardwares/apple/m4/skus/macmini desktop
+make -C hardwares/apple/m4/skus/macmini desktop_sys -j1
+make -C projects/opengl HW=macmini.m4 ARCH=aarch64 -j1
+make -C projects/imgui HW=macmini.m4 ARCH=aarch64 -j1
+make -C hardwares/apple/m4/skus/macmini desktop -j1
 make -C hardwares/apple/m4/skus/macmini efi
 ```
 

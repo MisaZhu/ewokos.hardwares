@@ -196,7 +196,7 @@ shasum -a 256 hardwares/apple/m4/firmware/macmini/brcm/* hardwares/apple/m4/firm
 重新构建 rootfs：
 
 ```bash
-make -C hardwares/apple/m4/skus/macmini desktop
+make -C hardwares/apple/m4/skus/macmini desktop -j1
 ```
 
 验证固件已经进入 rootfs 树：

@@ -5,7 +5,7 @@
 ## 0. 前提
 
 - 目标机：Apple M4 Mac mini（Mac16,10 / J773g / T8132），分区布局见 [partition-layout.md](partition-layout.md)。
-- 目标盘已完成**第二引导**安装（APFS 启动 stub + m1n1/U-Boot 链 + 配对 Recovery 最终化），且存在 512 MiB ESP（p4，典型设备号 `disk0s4`，FAT32，卷标 `EWOKOS`）和 8 GiB rootfs 分区（基线为 p5，典型设备号 `disk0s5`，卷标目标 `ewokos-root`）。尚未安装第二引导时，先按 [bootloader-install.md](bootloader-install.md) 完成；若尚未建立 8 GiB 分区，请先在 macOS 磁盘工具的空闲空间上创建 8 GiB 非 APFS 分区，不要缩小或改写已有 APFS 系统卷，也不要碰恢复分区。
+- 目标盘已完成**第二引导**安装（APFS 启动 stub + m1n1/U-Boot 链 + 配对 Recovery 最终化），且存在 512 MiB ESP（p4，典型设备号 `disk0s4`，FAT32，卷标 `EWOKOS_EFI`）和 8 GiB rootfs 分区（基线为 p5，典型设备号 `disk0s5`，卷标目标 `ewokos-root`）。尚未安装第二引导时，先按 [bootloader-install.md](bootloader-install.md) 完成；若尚未建立 8 GiB 分区，请先在 macOS 磁盘工具的空闲空间上创建 8 GiB 非 APFS 分区，不要缩小或改写已有 APFS 系统卷，也不要碰恢复分区。
 - 目标盘已有可加载 `/EFI/BOOT/BOOTAA64.EFI` 的 Apple Silicon UEFI 固件环境（m1n1/U-Boot EFI 链）；若已有 `/EFI/BOOT/BOOTAA64.EFI`，先备份到本机。未安装该环境时，先按 [bootloader-install.md](bootloader-install.md) 完成第二引导安装。
 - 警告：向 `/dev/rdiskXsY` 写入会覆盖该分区全部数据。务必用 `diskutil list` 和容量核对设备号。
 
@@ -31,31 +31,36 @@ python3 --version
 
 ## 2. 构建设备产物
 
+首次构建前按 [firmware.md](firmware.md) 准备 `hardwares/apple/m4/firmware/macmini/`。
+
 ```bash
 REPO=/path/to/ewokos
 cd "$REPO"
 
-# 1) 内核与系统基础库/头文件（3D 示例尚未构建）
+# 1) 内核
 make -C hardwares/apple/m4/skus/macmini kernel -j"$(sysctl -n hw.ncpu)"
-make -C hardwares/apple/m4/skus/macmini desktop_sys
 
-# 2) 3D 桌面示例依赖的 OpenGL/EGL 与 Dear ImGui 项目库
-make -C projects/opengl HW=m4 ARCH=aarch64
-make -C projects/imgui HW=m4 ARCH=aarch64
+# 2) 系统基础库/驱动/桌面头文件（系统构建使用串行，避免共享 llm 库并发归档竞态）
+make -C hardwares/apple/m4/skus/macmini desktop_sys -j1
 
-# 3) 完整桌面并整理持久 rootfs staging
-make -C hardwares/apple/m4/skus/macmini desktop
+# 3) 3D 桌面示例依赖的项目库
+make -C projects/opengl HW=macmini.m4 ARCH=aarch64 -j1
+make -C projects/imgui HW=macmini.m4 ARCH=aarch64 -j1
 
-# 4) 打包 UEFI 启动器与最小 bootstrap initramfs
+# 4) 完整桌面与推理栈，并整理持久 rootfs staging
+make -C hardwares/apple/m4/skus/macmini desktop -j1
+
+# 5) 打包 UEFI 启动器与最小 bootstrap initramfs
 make -C hardwares/apple/m4/skus/macmini efi
 ```
 
 说明：
 
+- `system` 目标需加 `-j1`；并行构建共享 `projects/llm` 库可能导致 `libllmtok.a` 归档竞态。
 - `kernel`：生成 `hardwares/apple/m4/skus/macmini/build/kernel/kernel.bin`（默认 10 核 SMP 构建）。
 - `system desktop_sys`：构建系统库、驱动、xwin 用户态与桌面头文件，为后续项目库准备 SDK。
-- `projects/opengl`、`projects/imgui`：向 `system/build_aarch64/m4/` 安装 `libEGL.a`、`libGLESv2.a`、`libimgui_gles.a` 及对应头文件；缺少它们时 `system desktop` 的 3D 示例（`ocean`/`teapot`）会链接失败。
-- `system desktop`：生成完整用户态与桌面，最终整理到 `hardwares/apple/m4/skus/macmini/build_aarch64/`。
+- `projects/opengl`、`projects/imgui`：向 `system/build_aarch64/macmini.m4/` 安装 `libEGL.a`、`libGLESv2.a`、`libimgui_gles.a` 及对应头文件；缺少它们时 `system desktop` 的 3D 示例（`ocean`/`teapot`）会链接失败。
+- `system desktop`：生成完整用户态、桌面与 Python/PyTorch/vLLM/SGLang，最终整理到 `hardwares/apple/m4/skus/macmini/build_aarch64/`。
 - `efi bundle`：生成 `BOOTAA64.EFI`、`KERNEL.BIN` 和 16 MiB ext3 `INITRAMFS.IMG`（bootstrap-only）。
 
 检查启动目录中的 `/etc/kernel/kernel.conf` 必须为：
@@ -138,11 +143,11 @@ sync
 
 ```bash
 diskutil mount /dev/disk0s4
-# 以实际挂载点为准；不同第二引导安装器生成的卷标可能不是 EWOKOS
+# 以实际挂载点为准；不同第二引导安装器生成的卷标可能不是 EWOKOS_EFI
 ESP=$(diskutil info -plist /dev/disk0s4 | plutil -extract MountPoint raw -o - -)
 echo "$ESP"
-# 可选：把卷标统一为 EWOKOS，便于与文档/基线一致
-# diskutil rename /dev/disk0s4 EWOKOS
+# 可选：把卷标统一为 EWOKOS_EFI，便于与文档/基线一致
+# diskutil rename /dev/disk0s4 EWOKOS_EFI
 ```
 
 部署前确认第二引导 stage2 仍在 ESP 上，并且不要删除或覆盖它：
@@ -176,7 +181,7 @@ diskutil unmount "$ESP"
 
 1. 保持显示器/键盘连接，正常重启目标机。
 2. 第二引导进入 UEFI 环境后加载 `BOOTAA64.EFI`，默认直接进入 EwokOS，bootstrap 挂载 NVMe ext3 rootfs 并启动持久桌面。
-3. 首次启动若在显示就绪前失败，77 秒 WD1 守卫会整机复位并重新进入 EwokOS；修复 rootfs/ESP 后重启即可。
+3. boot chain 的 WD1 守卫保持 armed，`powerd` 从启动起持续 ping；若 EwokOS 卡死或驱动挂起，看门狗会整机复位并重新进入 EwokOS；修复 rootfs/ESP 后重启即可。
 4. 可在 EwokOS 终端执行 `/bin/uname -a` 验证系统标识，`/bin/ps` 确认桌面相关服务存活。
 
 ## 7. 进入 macOS / 恢复

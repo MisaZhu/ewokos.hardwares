@@ -447,27 +447,35 @@ PLIST
               "\"CFBundleDisplayName\" = \"Finish Installation\";\n", 0644);
     my $launcher = <<"SH";
 #!/bin/sh
-# Mount the EwokOS ESP and open Terminal on finish_1tr.sh in Recovery.
+# Mount the EwokOS ESP dynamically and run finish_1tr.sh --apply --yes through
+# a wrapper script: Terminal does not forward extra argv to the target script,
+# so the wrapper carries the flags and auto-reboots on success.
 set -u
-ESP_DEV="$efi_dev"
-MNT=""
-for i in 1 2 3; do
-    /usr/sbin/diskutil mount "/dev/\$ESP_DEV" >/dev/null 2>&1 || true
-    MNT="\$(/usr/sbin/diskutil info -plist "/dev/\$ESP_DEV" 2>/dev/null | /usr/bin/plutil -extract MountPoint raw -o - - 2>/dev/null || true)"
-    if [ -n "\$MNT" ] && [ -f "\$MNT/EFI/EWOKOS/finish_1tr.sh" ]; then break; fi
-    MNT=""
-    /bin/sleep 1
+/usr/sbin/diskutil mount "/dev/$efi_dev" >/dev/null 2>&1 || true
+for d in \$(/usr/sbin/diskutil list 2>/dev/null | /usr/bin/awk '/EFI/{print \$NF}'); do
+    /usr/sbin/diskutil mount "\$d" >/dev/null 2>&1 || true
 done
-if [ -z "\$MNT" ]; then
-    for p in /Volumes/*; do
-        if [ -f "\$p/EFI/EWOKOS/finish_1tr.sh" ]; then MNT="\$p"; break; fi
-    done
+MNT=""
+for p in /Volumes/*; do
+    if [ -f "\$p/EFI/EWOKOS/finish_1tr.sh" ]; then MNT="\$p"; break; fi
+done
+[ -n "\$MNT" ] || exit 1
+WRAP=/tmp/ewokos-finish-auto.sh
+/bin/cat > "\$WRAP" <<WRAP
+#!/bin/sh
+if "\$MNT/EFI/EWOKOS/finish_1tr.sh" --apply --yes; then
+    echo "FINISH_OK: rebooting into EwokOS in 5 seconds..."
+    /bin/sleep 5
+    /sbin/reboot
+else
+    echo "Finalization STOPPED. Press enter to reboot back to macOS."
+    read _
+    /sbin/reboot
 fi
+WRAP
+/bin/chmod 755 "\$WRAP"
 TERM_APP="/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal"
-if [ -n "\$MNT" ] && [ -x "\$TERM_APP" ]; then
-    exec "\$TERM_APP" "\$MNT/EFI/EWOKOS/finish_1tr.sh"
-fi
-exit 1
+exec "\$TERM_APP" "\$WRAP"
 SH
     spew_text("$app/Contents/MacOS/finish-launcher", $launcher, 0755);
 

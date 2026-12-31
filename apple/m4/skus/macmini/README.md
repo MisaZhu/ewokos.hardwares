@@ -6,8 +6,8 @@ This directory is the baseline EwokOS port to the Apple M4 Mac mini. The target 
 
 ## Documentation
 
-- [docs/partition-layout.md](docs/partition-layout.md): target GPT partition layout, ESP files and rootfs filesystem parameters.
-- [docs/bootloader-install.md](docs/bootloader-install.md): Apple Silicon second-stage boot (m1n1 / U-Boot) installation prerequisites, stage1/stage2 and the 1TR finalization flow.
+- [docs/partition-layout.md](docs/partition-layout.md): partition layout, 8 GiB rootfs partition creation and ext3 parameters.
+- [docs/bootloader-install.md](docs/bootloader-install.md): direct m1n1 installation (no Linux) flow (including default startup-disk icon and m1n1 white Ewok logo branding).
 - [docs/macos-install.md](docs/macos-install.md): standalone build from macOS, rootfs image creation, partition writing, ESP deployment and boot verification.
 - [docs/firmware.md](docs/firmware.md): obtaining Wi-Fi/Bluetooth/AVD firmware from macOS restore images and the target's FactoryData into the local `firmware/` directory (not committed).
 - [docs/driver-progress.md](docs/driver-progress.md): on-device verification progress and remaining items per driver/subsystem.
@@ -32,6 +32,7 @@ This directory (skus/macmini)
   bin/        board-level overrides of shared sources
   etc/        boot profiles, kernel.conf, desktop configuration
   docs/       baseline docs (partitions, second-stage boot install, macOS install, firmware, driver progress)
+  tools/m1n1-install/  direct m1n1 install, recovery, icon/logo tools
 ```
 
 ## Boot Chain
@@ -59,10 +60,10 @@ export PATH="/opt/homebrew/opt/e2fsprogs/sbin:$PATH"
 
 ```bash
 make -C hardwares/apple/m4/skus/macmini kernel -j"$(sysctl -n hw.ncpu)"
-make -C hardwares/apple/m4/skus/macmini desktop_sys
-make -C projects/opengl HW=m4 ARCH=aarch64
-make -C projects/imgui HW=m4 ARCH=aarch64
-make -C hardwares/apple/m4/skus/macmini desktop
+make -C hardwares/apple/m4/skus/macmini desktop_sys -j1
+make -C projects/opengl HW=macmini.m4 ARCH=aarch64 -j1
+make -C projects/imgui HW=macmini.m4 ARCH=aarch64 -j1
+make -C hardwares/apple/m4/skus/macmini desktop -j1
 make -C hardwares/apple/m4/skus/macmini efi
 ```
 

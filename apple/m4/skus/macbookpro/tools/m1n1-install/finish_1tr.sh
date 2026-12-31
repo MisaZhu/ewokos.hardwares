@@ -9,15 +9,17 @@ umask 077
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 CONFIG="$SCRIPT_DIR/finish-1tr.env"
 MODE='--check'
+AUTO=0
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --check) MODE='--check'; shift ;;
         --apply) MODE='--apply'; shift ;;
+        --yes) AUTO=1; shift ;;
         --config)
             [ "$#" -ge 2 ] || { echo "STOP: --config requires a path" >&2; exit 2; }
             CONFIG="$2"; shift 2 ;;
         --help)
-            echo "Usage: $0 [--check|--apply] [--config /path/finish-1tr.env]"
+            echo "Usage: $0 [--check|--apply] [--yes] [--config /path/finish-1tr.env]"
             echo "Run from paired 1TR Recovery as root. Registers m1n1 boot object; no reboot."
             exit 0 ;;
         *) echo "STOP: unknown argument $1" >&2; exit 2 ;;
@@ -103,8 +105,12 @@ if [ "$MODE" = '--check' ]; then
     exit 0
 fi
 
-printf 'This registers m1n1 for EwokOS and restores only target startup markers. macOS is not modified.\nType FINISH to continue: '
-IFS= read -r answer </dev/tty
+if [ "$AUTO" = 1 ]; then
+    answer=FINISH
+else
+    printf 'This registers m1n1 for EwokOS and restores only target startup markers. macOS is not modified.\nType FINISH to continue: '
+    IFS= read -r answer </dev/tty
+fi
 [ "$answer" = FINISH ] || stop 'Confirmation rejected'
 
 if [ "$PERMISSIVE" != 1 ] || [ "$DISABLED" != 1 ]; then

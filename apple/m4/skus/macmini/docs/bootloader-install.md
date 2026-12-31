@@ -1,196 +1,173 @@
-# 安装第二引导（Apple Silicon m1n1 / U-Boot）
+# 直接安装 m1n1 引导（Mac mini M4，J773g，无需 Linux）
 
-EwokOS 在 Mac mini M4 上不能像 x86 机器那样直接从普通 FAT32 启动分区加载任意 EFI 文件。Apple Silicon 的 iBoot 要求内部 NVMe 上先存在一个通过配对恢复（paired Recovery / 1TR）注册过自定义启动对象的 APFS System stub；由该 stub 加载第一阶段 `m1n1` 启动对象，再从 ESP 加载阶段二 `m1n1/boot.bin`（U-Boot/EFI 环境），最后才能加载 EwokOS 的 `EFI/BOOT/BOOTAA64.EFI`、`KERNEL.BIN` 与 `INITRAMFS.IMG`。
+本文描述不依赖 Gravity Linux 镜像的安装流程：创建 APFS 启动 stub、512 MiB ESP，写入并注册 m1n1 启动对象。EwokOS 内核/rootfs 之后按 [macos-install.md](macos-install.md) 写入 ESP/rootfs。实现工具位于 [`tools/m1n1-install/`](../tools/m1n1-install/README.md)。
 
-本文说明安装/修复第二引导的前置条件和 macOS 独立操作流程。完成本文后，再按 [macos-install.md](macos-install.md) 写入 EwokOS rootfs 并部署 ESP 载荷。若目标机已有可用的第二引导、ESP 和 rootfs，仅更新 EwokOS 时不需要重新执行本文。
+## 1. 前置条件与引导链
+
+- 运行中的 macOS **≥ 26.5**；
+- 系统固件（`/System/Volumes/iSCPreboot/SFR/current/SystemVersion.plist` 的 `ProductVersion`）**≥ 27.2.1**；
+- **FileVault 必须已关闭**（`fdesetup status` 显示 `FileVault is Off`）；安装器拒绝在 FileVault 开启或正在加密/解密转换时运行；
+- 内置 `disk0` 为原始三分区布局（iSCPreboot / macOS APFS / Recovery），无已有 stub/ESP；
+- APFS 容器可缩容，连接 AC 电源，控制台已登录 Volume Owner；
+- 通过 `sysctl -n hw.model`（期望 `Mac16,10`）、`ioreg` 的 `target-type`（期望 `J773g`）核对机型。
 
 ```text
 iBoot
-  -> APFS 启动 stub（System 卷，基线卷名 EwokOS）
-     -> 已注册的 stage1 启动对象（Finish Installation.app/Contents/Resources/boot.bin，m1n1）
-        -> ESP /m1n1/boot.bin（stage2 m1n1/U-Boot）
-           -> ESP /EFI/BOOT/BOOTAA64.EFI（EwokOS UEFI 启动器）
-              -> /EFI/EWOKOS/KERNEL.BIN + INITRAMFS.IMG
+  -> APFS 启动 stub（Volume Group UUID = VGID）
+       -> System 卷 Finish Installation.app/Contents/Resources/boot.bin
+          （m1n1 stage1 + Graviton 变量 chainload=<ESP GPT UUID>;m1n1/boot.bin）
+          -> ESP /m1n1/boot.bin（stage2 m1n1/U-Boot，含 apple,j773g 支持）
+             -> ESP /EFI/BOOT/BOOTAA64.EFI（EwokOS UEFI 启动器）
+                -> ESP /EFI/EWOKOS/KERNEL.BIN + INITRAMFS.IMG
 ```
 
-## 1. 前置条件
+stage1 创建：
 
-### 1.1 硬件与现场
+- 约 2.5 GB（2,499,805,184 B）APFS 启动 stub 分区，卷组含 Data / System（卷名 `EwokOS`）/ Preboot / Recovery；
+- 512 MiB（536,870,912 B）EFI System Partition，FAT32，卷标 **`EWOKOS_EFI`**（避免与 stub System 卷名 `EwokOS` 在 macOS `/Volumes` 大小写不敏感冲突并产生 `EWOKOS 1`）；
+- 不创建 Linux/rootfs 分区；剩余空间留给后续 rootfs 分区（见 `partition-layout.md`）。
 
-- 目标机：Apple M4 Mac mini（`Mac16,10` / `J773g` / `T8132`，主板标识 `j773gap`），使用**内部 NVMe**；不支持从外置磁盘启动。
-- 必须连接显示器、键盘，并能操作机身电源键；Mac mini 的电源键位于机身底部靠后左侧。进入 1TR 和最终化过程不能只靠远程 SSH。
-- 建议先做 ESP 与关键分区信息备份，并保持稳定供电，避免在分区、1TR 注册或首次启动阶段断电。
+`diskutil` 分配的分区编号重启后可能变化；工具按 APFS VGID/System UUID 与 ESP GPT UUID 动态定位，不依赖保存的 `disk0sN`。
 
-### 1.2 macOS 与系统固件
+## 2. 准备资产（在 macOS 上）
 
-第二引导安装必须在目标机自带的内部 macOS 上执行，并满足以下最低版本（Mac mini M4 `j773g` 配置）：
+工具目录：[`tools/m1n1-install/`](../tools/m1n1-install/README.md)
 
-- 内部 macOS 版本：**26.5 或更高**；
-- 系统固件版本：**26.6.2 或更高**。以系统恢复固件版本文件为准，而不是只看运行中的 macOS 版本：
+- `m1n1_helper.c`：APFS 卷 bootable 标记与 Recovery DMG 的 LZFSE/decmpfs 压缩辅助程序；
+- `prepare_j773g_assets.py`：组装 `restore/`、`system/`、`base/` 资产，并按默认配置应用启动盘图标与 m1n1 logo；
+- `ewokos_startup_disk.icns`：透明背景的 EwokOS 启动盘图标（默认 `--icon`）；
+- `patch_m1n1_logo.py`：将 `docs/images/ewokos_boot_logo_inverted.png` 转为 256×256 + 128×128 RGBA（黑底合成）并替换 stage2 logo 区；
+- `stage1_install.pl`：目标机 root 执行分区/stub 卷/ESP/restore/Recovery/m1n1 载荷写入，停在 `bless` 之前，支持 `--check`；
+- `stage1_bless.sh`：目标机本地终端执行 `bless`（需 Volume Owner 密码）；
+- `finish_1tr.sh`：配对 1TR Recovery 中执行 `bputil -nc` 与 `kmutil configure-boot` 注册 m1n1；
+- `stage1_reset.pl`：重装前清理 stub/ESP 并恢复原始三分区。
+
+准备示例（使用本地缓存的 27.2.1 恢复资产时）：
 
 ```bash
-sysctl -n hw.model
-# 期望：Mac16,10
+clang -O2 -Wall -Wextra -mmacosx-version-min=15.0 \
+  -o /tmp/m1n1_helper tools/m1n1-install/m1n1_helper.c -lcompression
 
-uname -m
-# 期望：arm64
-
-sw_vers
-plutil -p /System/Volumes/iSCPreboot/SFR/current/SystemVersion.plist | grep ProductVersion
-# ProductVersion 必须 >= 26.6.2
+python3 tools/m1n1-install/prepare_j773g_assets.py \
+  --base-dir /path/to/apple-stub-27.2.1 \
+  --recovery-dmg /path/to/Recovery-27.2.1.dmg \
+  --recovery-sha <decoded-27.2.1-BaseSystem-sha256> \
+  --stage1 /path/to/m1n1.bin \
+  --stage2 /path/to/m1n1-boot.bin \
+  --helper /tmp/m1n1_helper \
+  --out /path/to/assets
+# 可选覆盖：--icon tools/m1n1-install/ewokos_startup_disk.icns
+#           --logo-png docs/images/ewokos_boot_logo_inverted.png
 ```
 
-若系统固件低于 26.6.2，先升级 macOS 并重启，再次核对 `ProductVersion`；旧固件、缺失该 plist 或非内部 macOS 启动都会被引导安装器拒绝。
+资产固定值：
 
-### 1.3 管理员账户与安全状态
+- stage1 m1n1：`d3ad61ff03458cabd1928d1b249a3abefcedd888514c63b109f0aee47efd9cc9`（Gravity CDN `/boot/m1n1.bin`）；
+- stage2 基础镜像：`e03f8678355e8fdeb6d4906f526a30d25d9896b1d35ac0c7ce774f82aed20ac6`（多板型 m1n1，含 `apple,j773g` / `Mac mini J773g`，与 MacBook Pro J604 共用）；默认用新 EwokOS logo 替换 stage2 logo 区后输出 `base/m1n1-boot.bin`（`base/m1n1-boot-stage2-base.bin` 保留基础副本）；
+- 启动盘图标：`tools/m1n1-install/ewokos_startup_disk.icns`（透明背景，SHA-256 `fc5bf44d2e7b90a63434c198684d5bcac39eb16ac8c8248957dc95771a0790e7`）；
+- 解码 Recovery DMG：须与目标机固件 27.2.1（26B131）匹配，SHA-256 经 `--recovery-sha` 传入并在准备时校验；
+- 缺失的 `j773g` 专属 restore 成员按 IPSW HTTP Range 只取所需文件，无需下载完整 IPSW。
 
-- 当前必须在本地控制台登录目标 macOS 的管理员账户，并且该账户是 **APFS Volume Owner（具有 SecureToken）**。安装和最终化都会要求输入本地短用户名（不是 Apple ID）及密码，1TR 中需要再次验证。
-- 检查卷所有者：
+把 `assets/` 目录复制到目标机（例如 `<assets_dir>`）。
+
+## 3. 阶段一：创建 stub / ESP 并写入 m1n1
+
+先只读检查：
 
 ```bash
-sudo diskutil apfs listUsers / -plist | plutil -p -
+sudo perl <assets_dir>/base/stage1_install.pl --check --assets <assets_dir>
 ```
 
-如果看不到 Volume Owner 记录，先在正常 macOS 终端执行：
+检查通过后执行（一次性、不自动重试；默认工作目录 `$HOME/ewokos-m1n1-install`，可用 `--work` 覆盖）：
 
 ```bash
-sudo diskutil apfs updatePreboot /
+sudo perl <assets_dir>/base/stage1_install.pl --apply --assets <assets_dir>
 ```
 
-- 不能有正在进行的 FileVault 加密/解密转换：
+脚本执行内容：
+
+1. 缩容 macOS APFS 分区，创建 2.5 GB APFS stub 分区并建立 Data/System/Preboot/Recovery 卷组；
+2. 创建并格式化 512 MiB FAT32 ESP（卷标 `EWOKOS_EFI`）；
+3. 写入 Preboot 的 `<VGID>/restore`（过滤后的 `BuildManifest.plist`、Bootability、`Firmware/Manifests/restore/macOS Customer`、j773g identity 固件与 `kernelcache.release.mac16g`，包含 identity Manifest 指定的 `Firmware/*.dmg.aea.trustcache` 与 `.root_hash`）；
+4. 写入 stub System 卷文件（`PlatformSupport.plist`、`SystemVersion.plist`、`bootcaches.plist`、`.IAPhysicalMedia`、`.VolumeIcon.icns` 启动盘图标）；
+5. 生成 `Finish Installation.app/Contents/Resources/boot.bin`（stage1 + `chosen.gravity,efi-system-partition=<ESP UUID>` + `chainload=<ESP UUID>;m1n1/boot.bin`，64 KiB 对齐）；
+6. 复制 macOS `AdminUserRecoveryInfo.plist` 到 stub Preboot；
+7. 生成 Recovery 卷的 `arm64eBaseSystem.dmg`（LZFSE + decmpfs 资源叉）；
+8. 标记 System 卷 bootable、设置 FinderInfo；ESP 写入 `/m1n1/boot.bin`、`/EFI/EWOKOS/boot.bin`、`/EFI/EWOKOS/finish_1tr.sh` 与 `finish-1tr.env`；
+9. 输出 `$HOME/ewokos-m1n1-install/stage1.env` 与 `state.json` 后卸载新卷；不修改默认启动卷、不修改安全策略、不重启。
+
+## 4. 阶段二：本地设置默认启动卷（需 Volume Owner 密码）
+
+必须在目标机**本地 Terminal 窗口**执行（需要 `/dev/tty` 输入密码；远程非交互 SSH 无法代填 Volume Owner 密码）：
 
 ```bash
-fdesetup status
+sudo "$HOME/ewokos-m1n1-install/stage1_bless.sh"
 ```
 
-- 建议清理 Time Machine 本地快照，避免 macOS 容器无法缩小：
+脚本提示输入 Volume Owner 短用户名（默认当前登录用户）与密码，执行：
+
+```text
+bless --setBoot --device /dev/<System卷设备> --user <owner> --stdinpass
+```
+
+并核对 `nvram` 的 `boot-volume` 默认卷组等于 stub 的 VGID，然后把 System 卷上的 `SystemVersion.plist` 改名为 `SystemVersion-disabled.plist`（`.IAPhysicalMedia` 保持激活供 1TR 使用）。成功输出 `BLESS_OK`。
+
+脚本在 `bless` 前会挂载 stub Preboot 卷，并检查 `System/restore` 软链目标存在；若缺少该链或 Preboot restore 的 trustcache/root_hash 文件，`bless` 会报 `Failed to install boot objects`。
+
+## 5. 阶段三：配对 1TR Recovery 中注册 m1n1
+
+bless 成功后，按以下**精确顺序**进入配对 1TR。顺序错误（未彻底关机、多次按电源键、漏掉卷选择/认证）会出现“macOS 需要重新安装”或 bootloop：
+
+1. 完全关机（`sudo shutdown -h now`），**等待约 25 秒**确保彻底断电；
+2. **按住电源键一次**开机（Mac mini 电源键在机身底部靠后左侧），不要多次按；
+3. 看到 “Loading startup options…” 或转圈后松开；
+4. 等待启动卷列表出现，选择 **EwokOS**；
+5. 短暂出现 “macOS Recovery” 对话框：**若提示 “Select a volume to recover”，选择正常的 macOS 卷 → Next，并按提示用 macOS 凭据（短用户名 + 密码）认证**——这一步完成 Recovery 的个性化/配对；漏掉它会停在“macOS 需要重新安装”屏；
+6. 随后出现 EwokOS installer 屏，`Finish Installation.app` 自动打开 Terminal 运行 `finish_1tr.sh`；若未自动弹出，在 Recovery 顶部菜单 **实用工具 → Terminal**，挂载 ESP 后手动执行：
+   ```sh
+   diskutil list                       # 找 EWOKOS_EFI 设备号
+   diskutil mount <esp-dev>
+   /Volumes/<ESP挂载点>/EFI/EWOKOS/finish_1tr.sh --check
+   /Volumes/<ESP挂载点>/EFI/EWOKOS/finish_1tr.sh --apply   # 输入 FINISH
+   ```
+   `--apply` 执行：
+   - 校验 `bputil -d -v <VGID>` 为 `one true recoveryOS` + `Paired` + `Pairing Integrity: Valid`；
+   - 如 policy 非 permissive / Kernel CTRR 未关闭，执行 `bputil -nc -v <VGID>`；
+   - 外部 iSCPreboot 布局时合并 Preboot `var` 认证记录；
+   - `kmutil configure-boot -c <boot.bin> --raw --entry-point 2048 --lowest-virtual-address 0 -v <System卷>`；
+   - 恢复 `SystemVersion.plist`，把 `.IAPhysicalMedia` 改名为 `IAPhysicalMedia-disabled.plist`，写入 `finish-attempt.txt`；
+   - 不自动重启；成功输出 `FINISH_OK`。
+7. 重启后启动链进入 EwokOS（若尚未部署 EwokOS EFI 载荷，按 `macos-install.md` 部署）。
+
+> 排障：出现“macOS 需要重新安装”或 bootloop 即上述顺序未正确执行——彻底关机（等 25 秒）后重试，确保第 5 步选 macOS 卷并认证。**macOS 27 的 System Settings 会缓存 bootability 状态**：stage1 标记 bootable 后若启动选择器看不到 EwokOS，先正常重启一次 macOS 再长按电源键（Asahi 的 “Fix macOS 27 boot picker compatibility” 即 `fsctl` 置 bootable 后重启刷新缓存）。
+
+## 6. 重装 / 清理 stub 与 ESP
+
+若需重新从零验证安装流程，不要让 `stage1_install.pl` 直接覆盖已有分区（它会拒绝非原始三分区布局）；先在 macOS 本地 Terminal 执行：
 
 ```bash
-tmutil listlocalsnapshots /
-# 如有 com.apple.TimeMachine.* 快照，备份完成后可清理：
-# sudo tmutil deletelocalsnapshots /
+sudo perl <assets_dir>/base/stage1_reset.pl --check
+sudo perl <assets_dir>/base/stage1_reset.pl --apply
 ```
 
-### 1.4 磁盘空间与分区
+`--apply`（要求正常 macOS、本地 `/dev/tty`、Volume Owner 密码）：
 
-基线布局见 [partition-layout.md](partition-layout.md)。第二引导安装会在 macOS 容器之后创建：
+1. 若自定义启动对象已注册（`bputil` 的 `(coih):` 非 absent）或分区身份不匹配则拒绝继续；
+2. 用 `bless --setBoot --device <macOS System 卷>` 把默认启动卷改回 macOS，并校验 `nvram boot-volume` 末段为 macOS VGID；
+3. 按 state 的 System UUID/VGID 在当前 `diskutil apfs list` 重新定位 stub 物理分区（不信任保存的 disk0sN），卸载 stub 卷与 ESP，`diskutil apfs deleteContainer <当前stub分区>` 删除 stub，按 ESP GPT UUID 定位并释放 ESP；
+4. `diskutil apfs resizeContainer <macOS APFS 分区> 0` 恢复原始三分区布局；
+5. 将旧工作目录改名为 `$HOME/ewokos-m1n1-install.bak-<时间戳>`（保留 state/backup 审计），成功后输出 `RESET_OK`。
 
-- 约 2.5 GB（2.5 GB 十进制，约 2.33 GiB）的 APFS 启动 stub 容器；
-- 512 MiB 的 FAT32 EFI System Partition（ESP，后续由 EwokOS 使用）；
-- 若安装包同时规划 8 GiB rootfs，还会预留/创建 p5 数据分区；若使用仅引导模式，则在 [macos-install.md](macos-install.md) 第 4 步之前确保已有 8 GiB 可用空间来创建 p5。
+> 若脚本报 custom boot object 已注册或分区布局不匹配，不要强行删分区；先人工核对 `diskutil list`、`bputil -d -v <VGID>` 与 `backup/`。
 
-安装前检查 APFS 可缩容量和可用空间：
+## 7. 验证与排障
 
-```bash
-df -h /System/Volumes/Data
-diskutil apfs resizeContainer disk0s2 limits
-# 确认 macOS 容器可缩小，并为 macOS 自身保留至少约 2 GB 可用空间。
-```
-
-建议目标盘至少留出 **约 20 GiB** 可用空间（2.5 GB stub + 512 MiB ESP + 8 GiB rootfs + macOS 保留空间 + 下载/临时工作空间），并确保目标盘使用内部 `disk0`、4 KiB 逻辑块。
-
-### 1.5 第二引导安装器
-
-在 macOS 上使用 Gravity Installer（GUI 或本地终端 `--tui`；可从 Gravity Linux 官方安装页或项目发布获取，或使用与基线匹配的 `stage1` 安装包/自定义 catalog），要求安装器支持 `j773g`、macOS 26.5+/固件 26.6.2 校验和仅引导模式（`install_mode: uefi` / bootloader-only）。安装时选择**仅引导 / UEFI only / bootloader-only**，只创建启动 stub 与 ESP；若当前渠道未列出该模式，使用对应 `install_mode: uefi` 的 stage1 包，不要选择会写入完整系统镜像的桌面项。EwokOS 的内核、initramfs 与完整 rootfs 按后续文档单独写入。
-
-终端模式必须在本机 Terminal 中运行（不能通过 SSH 代替，最终化需要本机 `/dev/tty` 与管理员密码交互）。
-
-## 2. 安装过程
-
-### 2.1 第一阶段：在正常 macOS 中创建启动 stub 与 ESP
-
-1. 在目标 macOS 本地控制台启动 Gravity Installer，选择仅引导/UEFI-only（或对应 `install_mode: uefi` 的 stage1 安装包）。
-2. 确认检测到的机型为 Mac mini M4（`j773g` / `Mac16,10`）、固件满足要求，并选择内部磁盘 `disk0` 的空闲/可缩小空间。
-3. 设置启动卷名称（基线为 `EwokOS`）；检查安装计划只创建 APFS 启动 stub、Preboot/Recovery 配对记录和 512 MiB ESP，不覆盖现有 macOS APFS 系统卷与恢复分区。
-4. 输入本地管理员（Volume Owner）短用户名和密码，确认安装。安装器会：
-   - 创建 APFS 启动 stub 的 System/Data/Preboot/Recovery 卷；
-   - 创建 FAT32 ESP；
-   - 把 stage1 `m1n1` 启动对象写入 stub 内的 `Finish Installation.app/Contents/Resources/boot.bin`，并配置指向 ESP 的 chainload 参数（stage2 为 `/m1n1/boot.bin`）；
-   - 恢复镜像与管理员恢复信息写入配对 Recovery；
-   - 用 `bless` 将新 stub 设为默认启动卷，并把 `SystemVersion.plist` 隐藏为 `SystemVersion-disabled.plist`、保留 `.IAPhysicalMedia` 供 1TR 使用；
-   - 同步并卸载新写入的分区，不自动重启（或提示关机）。
-5. **在做完 1TR 最终化之前，不要把默认启动卷切回 macOS**。默认启动卷决定下一次长按电源键进入的是哪一份配对 Recovery；提前切换会导致 1TR 配对失败或启动选择器异常。
-
-此时可以核对分区（不要改写不了解的分区）：
-
-```bash
-diskutil list
-# 期望能看到：
-# - 新的 APFS 启动 stub 容器（约 2.33 GiB，System 卷名 EwokOS）
-# - 512 MiB FAT32 EFI 分区（后续挂载卷标为 EWOKOS）
-# 原有 macOS APFS、Apple_APFS_ISC 和 Apple_APFS_Recovery 保持存在。
-```
-
-### 2.2 第二阶段：在配对 Recovery（1TR）中最终化
-
-1. 完全关机，等待约 20 秒。
-2. 持续按住电源键，直到出现 “Loading startup options”（Mac mini 可一直按住约 20 秒直到启动选择器出现）。
-3. 在启动选择器中选择 **`EwokOS`**（不是 Options），进入该启动卷的配对 Recovery/1TR，并用本地管理员（Volume Owner）账户登录。
-4. 正常情况下 Recovery 会启动启动 stub 内的 **Finish Installation** 应用，自动执行最终化：
-   - 核对当前环境为 `one true recoveryOS` 且与目标卷组 `Paired`；
-   - 执行 `bputil -nc -v <VGID>` 设置 permissive 启动安全策略（会修改该 Mac 的启动安全策略）；
-   - 如系统使用外部/iSCPreboot 布局，合并目标 Preboot 的 `var` 认证记录；
-   - 执行 `kmutil configure-boot` 注册 stage1 启动对象；
-   - 恢复 `SystemVersion.plist`、把 `.IAPhysicalMedia` 改为 `IAPhysicalMedia-disabled.plist`，写入完成状态并重启。
-5. 若 Recovery 没有自动打开最终化应用，打开 Recovery 顶栏的 Terminal 手动执行同等操作（**只应在确认处于配对 1TR 时执行**）：
-
-```bash
-# 先确认卷组 UUID（`diskutil apfs list` 或 `bputil -d` 输出里 Paired 的那一项）
-diskutil apfs list
-bputil -d -v <VGID>
-# 期望包含：one true recoveryOS、Paired、Pairing Integrity: Valid
-# 且尚无自定义 boot object
-
-bputil -nc -v <VGID>
-
-# 若 /System/Volumes/iSCPreboot/<VGID>/boot 存在，先把 Preboot 的 var 合并过去：
-# diskutil mount <PREBOOT_UUID>
-# cp -R "/Volumes/Preboot/<VGID>/var/." "/System/Volumes/iSCPreboot/<VGID>/var/"
-
-kmutil configure-boot \
-  -c "/Volumes/EwokOS/Finish Installation.app/Contents/Resources/boot.bin" \
-  --raw --entry-point 2048 --lowest-virtual-address 0 -v "/Volumes/EwokOS"
-
-mount -u -w "/Volumes/EwokOS"
-mv -f "/Volumes/EwokOS/System/Library/CoreServices/SystemVersion-disabled.plist" \
-      "/Volumes/EwokOS/System/Library/CoreServices/SystemVersion.plist"
-mv "/Volumes/EwokOS/.IAPhysicalMedia" \
-   "/Volumes/EwokOS/IAPhysicalMedia-disabled.plist"
-sync
-```
-
-> 上面的命令会改变启动安全策略并注册自定义启动对象。正常安装应优先使用 Recovery 中自动/交互式的 Finish Installation 应用；手动命令只用于排障或确认状态。若 `bputil -d` 显示未配对或不是 1TR，不要继续执行。
-
-### 2.3 重启并验证第二引导
-
-1. 从 1TR 正常重启，回到启动选择器或 macOS。
-2. 在正常 macOS 中挂载 ESP 核对 stage2 与后续 EwokOS 载荷位置：
-
-```bash
-diskutil mount /dev/disk0s4
-ESP=$(diskutil info -plist /dev/disk0s4 | plutil -extract MountPoint raw -o - -)
-echo "$ESP"
-# 可选：统一卷标为 EWOKOS（第二引导安装器生成的初始卷标可能不同）
-# diskutil rename /dev/disk0s4 EWOKOS
-ls -l "$ESP/m1n1/boot.bin"
-ls -l "$ESP/EFI/BOOT/BOOTAA64.EFI" "$ESP/EFI/EWOKOS/KERNEL.BIN" "$ESP/EFI/EWOKOS/INITRAMFS.IMG"
-```
-
-- `m1n1/boot.bin` 是第二引导的阶段二 U-Boot/EFI 入口，基线应存在；`EFI/BOOT/BOOTAA64.EFI` 与 `EFI/EWOKOS/*` 在完成 [macos-install.md](macos-install.md) 第 5 步后存在。
-- 可以再次检查启动卷和策略（在 macOS/恢复环境）：
-
-```bash
-nvram -p | grep -E 'boot-volume|alt-boot-volume'
-bputil -d -v <VGID>
-# 期望：Paired、自定义启动对象已注册
-```
-
-完成第二引导后，按 [macos-install.md](macos-install.md) 构建并写入 EwokOS 8 GiB ext3 rootfs、部署 ESP 载荷并启动。
-
-## 3. 常见问题
-
-- **1TR 提示未配对 / 选择了错误的 Recovery**：确认第二阶段前没有把默认启动卷改回 macOS；从完全关机开始，长按电源键持续到启动选择器出现，再选择启动 stub 的名称（如 `EwokOS`）。不要在已经运行的启动选择器里改选其他系统来代替配对 Recovery。
-- **找不到 Volume Owner**：在正常 macOS 中执行 `sudo diskutil apfs updatePreboot /`，并用 Volume Owner 管理员账户运行安装器。
-- **固件版本不足**：先更新 macOS，确认 `/System/Volumes/iSCPreboot/SFR/current/SystemVersion.plist` 的 `ProductVersion >= 26.6.2`，再重新运行安装器。
-- **安装器拒绝缩小 macOS**：检查是否有 Time Machine 本地快照、FileVault 转换或可用空间不足；不要用第三方工具绕过检查强行改写 APFS 系统卷。
-- **`Finish Installation` 失败后**：不要在 stub 上反复重启或删除 `boot.bin`/启动标记；先回到正常 macOS 检查 `bputil -d`、ESP 中的 `m1n1/boot.bin` 和 `stage2.json`，再按安装器的修复流程处理。
+- `stage1_install.pl --check`：`STAGE1_CHECK_OK`；
+- `stage1_bless.sh`：`BLESS_OK`，`nvram -p` 的 `boot-volume` 末段为 stub VGID；
+- 1TR：`finish_1tr.sh --check` 输出 `CHECK_OK`；`--apply` 输出 `FINISH_OK` 后 `bputil -d -v <VGID>` 出现 `(coih):` 非 absent；
+- stage1 中途失败：脚本不自动重试/回滚，保留 `state.json`、`backup/` 与 `lock`；先检查 `diskutil list`、`diskutil apfs list` 再分析，勿删除未知分区；
+- `bless` 报 `Bootability failed ... Failed to install boot objects`（ENOENT）：检查 stub Preboot 是否已挂载、`System/restore` 软链目标是否存在，以及 restore 中是否存在 identity Manifest 指定的 `Firmware/*.dmg.aea.trustcache` 与 `.root_hash`；
+- Recovery 中缺少 `/usr/bin/shasum`：1TR Recovery 提供 `/sbin/sha256sum`；`finish_1tr.sh` 优先使用 `/sbin/sha256sum` 并兼容 `shasum`；
+- `finish_1tr.sh` 报 `Not in 1TR` / `Recovery is not paired`：确认从关机状态长按电源键进入启动选择器并选择 `EwokOS`，且 `stage1_bless.sh` 已成功设置默认卷组；
+- `Finish Installation.app` 未自动启动：手动打开 Recovery Terminal 执行 ESP 上的 `finish_1tr.sh`；
+- ESP 挂载名冲突：旧介质卷标若为 `EWOKOS`，可能与 stub 卷名 `EwokOS` 冲突挂成 `/Volumes/EWOKOS 1`；始终用 `diskutil info -plist <dev>` 的 `MountPoint` 定位。

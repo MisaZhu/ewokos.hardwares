@@ -114,22 +114,30 @@ bless --setBoot --device /dev/<System卷设备> --user <owner> --stdinpass
 
 ## 5. 阶段三：配对 1TR Recovery 中注册 m1n1
 
-1. 关机，等待约 20 秒；
-2. 按住键盘右上角 Touch ID/电源键直到出现 “Loading startup options”；
-3. 选择启动卷 `EwokOS`，进入其配对 Recovery（1TR），用 Volume Owner 登录；
-4. 正常会自动启动 `Finish Installation.app` 并打开 Terminal 运行 `finish_1tr.sh`；若未自动弹出，在 Recovery 顶部菜单打开 Terminal，挂载 ESP（`diskutil list` 找到 `EWOKOS_EFI` 分区后 `diskutil mount <dev>`）然后执行：
+bless 成功后，按以下**精确顺序**进入配对 1TR。顺序错误（未彻底关机、多次按电源键、漏掉卷选择/认证）会出现“macOS 需要重新安装”或 bootloop：
+
+1. 完全关机（`sudo shutdown -h now`），**等待约 25 秒**确保彻底断电；
+2. **按住 Touch ID/电源键一次**（键盘右上角）开机，不要多次按；
+3. 看到 “Loading startup options…” 或转圈后松开；
+4. 等待启动卷列表出现，选择 **EwokOS**；
+5. 短暂出现 “macOS Recovery” 对话框：**若提示 “Select a volume to recover”，选择正常的 macOS 卷 → Next，并按提示用 macOS 凭据（短用户名 + 密码）认证**——这一步完成 Recovery 的个性化/配对；漏掉它会停在“macOS 需要重新安装”屏；
+6. 随后出现 EwokOS installer 屏，`Finish Installation.app` 自动打开 Terminal 通过 wrapper 运行 `finish_1tr.sh --apply --yes`（免手动输入 FINISH），成功后 5 秒自动重启进 EwokOS。若需手动排障，在 Recovery 顶部菜单 **实用工具 → Terminal**：
    ```sh
+   diskutil list                       # 找 EWOKOS_EFI 设备号
+   diskutil mount <esp-dev>
    /Volumes/<ESP挂载点>/EFI/EWOKOS/finish_1tr.sh --check
-   /Volumes/<ESP挂载点>/EFI/EWOKOS/finish_1tr.sh --apply
+   /Volumes/<ESP挂载点>/EFI/EWOKOS/finish_1tr.sh --apply   # 输入 FINISH
    ```
-   `--apply` 要求输入 `FINISH`，然后执行：
+   `--apply` 执行：
    - 校验 `bputil -d -v <VGID>` 为 `one true recoveryOS` + `Paired` + `Pairing Integrity: Valid`；
    - 如 policy 非 permissive / Kernel CTRR 未关闭，执行 `bputil -nc -v <VGID>`；
    - 外部 iSCPreboot 布局时合并 Preboot `var` 认证记录；
    - `kmutil configure-boot -c <boot.bin> --raw --entry-point 2048 --lowest-virtual-address 0 -v <System卷>`；
    - 恢复 `SystemVersion.plist`，把 `.IAPhysicalMedia` 改名为 `IAPhysicalMedia-disabled.plist`，写入 `finish-attempt.txt`；
-   - 不自动重启；成功输出 `FINISH_OK`。
-5. 重启后启动链进入 EwokOS（若尚未部署 EwokOS EFI 载荷，按 `macos-install.md` 部署）。
+   - 成功输出 `FINISH_OK`。
+7. 重启后启动链进入 EwokOS（若尚未部署 EwokOS EFI 载荷，按 `macos-install.md` 部署）。
+
+> 排障：出现“macOS 需要重新安装”或 bootloop 即上述顺序未正确执行——彻底关机（等 25 秒）后重试，确保第 5 步选 macOS 卷并认证。**macOS 27 的 System Settings 会缓存 bootability 状态**：stage1 标记 bootable 后若启动选择器看不到 EwokOS，先正常重启一次 macOS 再长按电源键。
 
 ## 6. 重装 / 清理 stub 与 ESP
 
