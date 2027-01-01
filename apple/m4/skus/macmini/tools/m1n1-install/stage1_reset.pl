@@ -166,7 +166,10 @@ sub check_host {
         for my $line (split /\n/, $bout) {
             if ($line =~ /\(coih\):/ && $line !~ /absent/i) { $registered = 1; }
         }
-        die "custom boot object is registered for VGID $st->{vgid}; refuse automatic reset\n" if $registered;
+        if ($registered && !$ENV{EWOKOS_ALLOW_RESET_REGISTERED}) {
+            die "custom boot object is registered for VGID $st->{vgid}; refuse automatic reset\n";
+        }
+        print "NOTE: custom boot object is registered for VGID $st->{vgid}; proceeding because EWOKOS_ALLOW_RESET_REGISTERED=1\n" if $registered;
     } else {
         print "WARNING: cannot read bputil policy for $st->{vgid}: $bout$berr\n";
     }
@@ -179,13 +182,16 @@ sub prompt_owner {
     print $tty "Volume Owner short username [$user]: ";
     my $line = <$tty>; chomp $line if defined $line;
     $user = $line if defined($line) && $line ne '';
-    print $tty "Volume Owner password (not echoed): ";
-    system('stty', '-f', '/dev/tty', '-echo');
-    my $pass = <$tty>; $pass = '' unless defined $pass; chomp $pass;
-    system('stty', '-f', '/dev/tty', 'echo');
-    print $tty "\n";
+    my $pass = '';
+    while (!length $pass) {
+        print $tty "Volume Owner password (not echoed): ";
+        system('stty', '-f', '/dev/tty', '-echo');
+        $pass = <$tty>; $pass = '' unless defined $pass; chomp $pass;
+        system('stty', '-f', '/dev/tty', 'echo');
+        print $tty "\n";
+        print $tty "empty password; re-enter.\n" unless length $pass;
+    }
     close $tty;
-    die "empty password\n" unless length $pass;
     return ($user, $pass);
 }
 
@@ -203,12 +209,19 @@ sub apply_reset {
     my $mac_vgid = $mac_info->{APFSVolumeGroupID} // '';
     die "macOS VGID missing\n" unless $mac_vgid =~ /^[0-9A-Fa-f-]{36}$/;
 
-    my ($owner, $password) = prompt_owner();
-    print "Restoring macOS as default startup volume ...\n";
-    my ($rc, $out, $err) = run3_with_stdin($password, '/usr/sbin/bless', '--setBoot',
-        '--device', "/dev/$mac_sys_dev", '--user', $owner, '--stdinpass');
-    undef $password;
-    die "bless back to macOS failed: $out $err\n" if $rc != 0;
+    my ($rc, $out, $err);
+    my $tries = 0;
+    while (1) {
+        $tries++;
+        my ($owner, $password) = prompt_owner();
+        print "Restoring macOS as default startup volume ...\n";
+        ($rc, $out, $err) = run3_with_stdin($password, '/usr/sbin/bless', '--setBoot',
+            '--device', "/dev/$mac_sys_dev", '--user', $owner, '--stdinpass');
+        undef $password;
+        last if $rc == 0;
+        die "bless back to macOS failed after $tries attempts: $out $err\n" if $tries >= 5;
+        print "bless failed (wrong username/password?): $out $err" . "Please re-enter.\n";
+    }
     my ($nrc, $nout) = run3('/usr/sbin/nvram', '-p');
     my ($bv) = $nout =~ /^boot-volume[ \t]+(\S+)/m;
     my ($sel) = defined($bv) ? (split /:/, $bv)[-1] : ('');
@@ -241,20 +254,29 @@ sub apply_reset {
     }
     my @remaining = disk_partitions('disk0');
     my @expect = ('Apple_APFS_ISC', 'Apple_APFS', 'Apple_APFS_Recovery');
+    # EwokOS ext3 rootfs may sit between macOS APFS and Recovery; keep it
+    my @expect_linux = ('Apple_APFS_ISC', 'Apple_APFS', 'Linux Filesystem', 'Apple_APFS_Recovery');
     my @actual = map { $_->{content} } @remaining;
-    die "unexpected partitions after removal: @actual\n" unless join(',', @actual) eq join(',', @expect);
-    print "Expanding macOS APFS container ...\n";
-    ($rc, $out, $err) = run3('/usr/sbin/diskutil', 'apfs', 'resizeContainer', $macpart->{id}, '0');
-    die "resizeContainer 0 failed: $out $err\n" if $rc != 0;
+    my $has_linux = join(',', @actual) eq join(',', @expect_linux);
+    die "unexpected partitions after removal: @actual\n"
+        unless $has_linux || join(',', @actual) eq join(',', @expect);
+    if (!$has_linux) {
+        print "Expanding macOS APFS container ...\n";
+        ($rc, $out, $err) = run3('/usr/sbin/diskutil', 'apfs', 'resizeContainer', $macpart->{id}, '0');
+        die "resizeContainer 0 failed: $out $err\n" if $rc != 0;
+    } else {
+        print "Keeping Linux Filesystem partition and its trailing free gap for reinstall ...\n";
+    }
     my @final = disk_partitions('disk0');
     my @fcontents = map { $_->{content} } @final;
-    die "final layout not stock 3 partitions: @fcontents\n"
-        unless scalar(@final) == 3 && join(',', @fcontents) eq join(',', @expect);
+    my $flayout = join(',', @fcontents);
+    die "final layout not stock 3 (or 4 with Linux) partitions: @fcontents\n"
+        unless $flayout eq join(',', @expect) || $flayout eq join(',', @expect_linux);
     for my $p (@final) { printf "  %s %s offset=%d size=%d\n", $p->{id}, $p->{content}, $p->{offset}, $p->{size}; }
     my $stamp = strftime('%Y%m%d-%H%M%S', localtime());
     my $bak = "$WORK_DIR.bak-$stamp";
     rename($WORK_DIR, $bak) or die "cannot archive $WORK_DIR to $bak: $!\n";
-    print "RESET_OK: stock 3-partition layout restored; old workdir archived at $bak\n";
+    print "RESET_OK: macOS layout restored (Linux rootfs kept) ; old workdir archived at $bak\n";
 }
 
 sub run3_with_stdin {

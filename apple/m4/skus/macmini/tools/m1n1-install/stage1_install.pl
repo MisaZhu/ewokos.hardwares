@@ -171,6 +171,12 @@ sub sha256_file {
     return lc($h);
 }
 
+sub recovery_dmg_name {
+    my ($assets) = @_;
+    my $man = decode_json(slurp_text("$assets/manifest.json"));
+    return "Recovery-" . ($man->{restore_version} // '26.6.2') . ".dmg";
+}
+
 sub mount_point {
     my ($dev) = @_;
     my $info = device_info($dev);
@@ -228,26 +234,36 @@ sub check_preconditions {
     die "disk0 is not internal whole disk\n" unless ($d0->{Internal} // 0) && ($d0->{WholeDisk} // 0);
     die "disk0 block size is not 4096\n" unless (0 + ($d0->{DeviceBlockSize} // 0)) == 4096;
     my @parts = disk_partitions('disk0');
-    die "unexpected partition count: " . scalar(@parts) . " (expected stock 3)\n" unless @parts == 3;
     my @expect = ('Apple_APFS_ISC', 'Apple_APFS', 'Apple_APFS_Recovery');
-    for my $i (0..2) {
-        die "partition $i is $parts[$i]->{content}, expected $expect[$i]\n"
-            unless $parts[$i]->{content} eq $expect[$i];
+    # resume layout: stub/ESP already removed but EwokOS ext3 rootfs kept
+    my @expect_linux = ('Apple_APFS_ISC', 'Apple_APFS', 'Linux Filesystem', 'Apple_APFS_Recovery');
+    my @actual = map { $_->{content} } @parts;
+    die "unexpected partition layout: @actual\n"
+        unless join(',', @actual) eq join(',', @expect)
+            || join(',', @actual) eq join(',', @expect_linux);
+    for my $i (0..$#parts) {
         die "partition $i is mounted unexpectedly\n" if $parts[$i]->{mount};
     }
-    my $apfs2 = $parts[1]->{size};
-    # limits text
-    my ($lrc, $lout, $lerr) = run3('/usr/sbin/diskutil', 'apfs', 'resizeContainer', $parts[1]->{id}, 'limits');
-    die "cannot read resize limits: $lout $lerr\n" if $lrc != 0;
-    my ($minb) = $lout =~ /Minimum .*?:\s+\S+ GB \((\d+) Bytes\)/;
-    $minb ||= 0;
-    my $extra = 64 * 1024 * 1024; # keep some headroom over minimum
-    die "APFS container cannot shrink enough (min=$minb size=$apfs2)\n"
-        if ($apfs2 - ($STUB_BYTES + $EFI_BYTES + $SHRINK_EXTRA)) < ($minb + $extra);
+    if (@parts == 4) {
+        my $gap = $parts[3]->{offset} - ($parts[2]->{offset} + $parts[2]->{size});
+        die "gap after Linux partition too small: $gap (need " . ($STUB_BYTES + $EFI_BYTES) . ")\n"
+            if $gap < ($STUB_BYTES + $EFI_BYTES);
+    } else {
+        my $apfs2 = $parts[1]->{size};
+        # limits text
+        my ($lrc, $lout, $lerr) = run3('/usr/sbin/diskutil', 'apfs', 'resizeContainer', $parts[1]->{id}, 'limits');
+        die "cannot read resize limits: $lout $lerr\n" if $lrc != 0;
+        my ($minb) = $lout =~ /Minimum .*?:\s+\S+ GB \((\d+) Bytes\)/;
+        $minb ||= 0;
+        my $extra = 64 * 1024 * 1024; # keep some headroom over minimum
+        die "APFS container cannot shrink enough (min=$minb size=$apfs2)\n"
+            if ($apfs2 - ($STUB_BYTES + $EFI_BYTES + $SHRINK_EXTRA)) < ($minb + $extra);
+    }
     # assets manifest and required files
     my $man = decode_json(slurp_text("$assets/manifest.json"));
     die "asset board mismatch\n" unless ($man->{board} // '') eq 'j773g';
-    for my $f ('base/m1n1-stage1.bin', 'base/m1n1-boot.bin', 'base/Recovery-27.2.1.dmg',
+    my $rec_name = recovery_dmg_name($assets);
+    for my $f ('base/m1n1-stage1.bin', 'base/m1n1-boot.bin', "base/$rec_name",
                'base/m1n1_helper', 'base/finish_1tr.sh', 'base/stage1_bless.sh',
                'restore/BuildManifest.plist', 'restore/kernelcache.release.mac16g',
                'restore/Bootability/Bootability.trustcache',
@@ -260,8 +276,8 @@ sub check_preconditions {
         unless sha256_file("$assets/base/m1n1-stage1.bin") eq ($man->{stage1_sha256} // '');
     die "asset checksum mismatch: m1n1-boot.bin\n"
         unless sha256_file("$assets/base/m1n1-boot.bin") eq ($man->{stage2_sha256} // '');
-    die "asset checksum mismatch: Recovery-27.2.1.dmg\n"
-        unless sha256_file("$assets/base/Recovery-27.2.1.dmg") eq ($man->{recovery_dmg_sha256} // '');
+    die "asset checksum mismatch: $rec_name\n"
+        unless sha256_file("$assets/base/$rec_name") eq ($man->{recovery_dmg_sha256} // '');
     if ($apply) {
         die "work directory already exists: $WORK_DIR (refusing automatic retry)\n" if -e $WORK_DIR;
     }
@@ -297,15 +313,23 @@ sub run_apply {
     die "macOS APFS partition not at expected offset order\n"
         unless $macos_part && $macos_part->{content} eq 'Apple_APFS';
     my $macos_dev = $macos_part->{id};
-    my $new_size = $macos_part->{size} - ($STUB_BYTES + $EFI_BYTES + $SHRINK_EXTRA);
-    $new_size = int($new_size / 1048576) * 1048576;
-    die "refusing: new APFS size $new_size too small\n" if $new_size < 20 * 1024 * 1024 * 1024;
+    my $anchor_dev = $macos_dev;
+    if (@$parts == 4 && $parts->[2]->{content} eq 'Linux Filesystem') {
+        # resume layout: stub/ESP were removed; reuse the existing gap after
+        # the EwokOS rootfs instead of shrinking macOS again
+        $anchor_dev = $parts->[2]->{id};
+        print "Keeping macOS container size; reusing free gap after $anchor_dev ...\n";
+    } else {
+        my $new_size = $macos_part->{size} - ($STUB_BYTES + $EFI_BYTES + $SHRINK_EXTRA);
+        $new_size = int($new_size / 1048576) * 1048576;
+        die "refusing: new APFS size $new_size too small\n" if $new_size < 20 * 1024 * 1024 * 1024;
 
-    print "Resizing $macos_dev to $new_size bytes ...\n";
-    run_ok('/usr/sbin/diskutil', 'apfs', 'resizeContainer', $macos_dev, $new_size);
+        print "Resizing $macos_dev to $new_size bytes ...\n";
+        run_ok('/usr/sbin/diskutil', 'apfs', 'resizeContainer', $macos_dev, $new_size);
+    }
 
     my @now = disk_partitions('disk0');
-    my ($p2) = grep { $_->{id} eq $macos_dev } @now;
+    my ($p2) = grep { $_->{id} eq $anchor_dev } @now;
     my ($p3) = grep { $_->{content} eq 'Apple_APFS_Recovery' } @now;
     die "Recovery partition not found after resize\n" unless $p3;
     my $gap = $p3->{offset} - ($p2->{offset} + $p2->{size});
@@ -313,7 +337,7 @@ sub run_apply {
         if $gap < ($STUB_BYTES + $EFI_BYTES);
 
     print "Creating APFS stub partition ...\n";
-    my $stub = add_partition_after($macos_dev, 'apfs', $VOLUME_NAME, $STUB_BYTES, 'Apple_APFS');
+    my $stub = add_partition_after($anchor_dev, 'apfs', $VOLUME_NAME, $STUB_BYTES, 'Apple_APFS');
     my $stub_dev = $stub->{id};
     printf "Stub partition: %s offset=%d size=%d\n", $stub_dev, $stub->{offset}, $stub->{size};
 
@@ -505,12 +529,13 @@ SH
     my $recovery_dst = "$rec_mnt/$vgid/usr/standalone/firmware/arm64eBaseSystem.dmg";
     make_path(dirname($recovery_dst));
     print "Compressing Recovery BaseSystem image (this may take a while) ...\n";
+    my $rec_name = recovery_dmg_name($assets);
     my ($hrc, $hout, $herr) = run3('/usr/bin/env', 'M1N1_HELPER=1', "$assets/base/m1n1_helper",
-                                   'compress', "$assets/base/Recovery-27.2.1.dmg", $recovery_dst);
+                                   'compress', "$assets/base/$rec_name", $recovery_dst);
     if ($hrc != 0) {
         die "recovery compression failed ($hrc): $herr\n";
     }
-    my $orig_size = -s "$assets/base/Recovery-27.2.1.dmg";
+    my $orig_size = -s "$assets/base/$rec_name";
     my $dst_size = -s $recovery_dst;
     die "recovery compressed readback size mismatch ($dst_size != $orig_size)\n" unless $dst_size == $orig_size;
 

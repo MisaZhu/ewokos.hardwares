@@ -4,11 +4,15 @@
 Builds a self-contained asset directory:
   restore/   files copied into the stub Preboot <VGID>/restore bundle
   system/    files copied into the stub System volume (excluding runtime-generated boot.bin)
-  base/      m1n1 stage1/stage2, decoded 27.2.1 Recovery dmg, helper, scripts
+  base/      m1n1 stage1/stage2, decoded 26.6.2 Recovery dmg, helper, scripts
 
 Only board-specific restore members missing from --base-dir are fetched from
-the Apple 27.2.1 IPSW using HTTP range requests. The large decoded BaseSystem
+the Apple 26.6.2 IPSW using HTTP range requests. The large decoded BaseSystem
 dmg is taken from --recovery-dmg (must match --recovery-sha).
+
+The AGX initdata blobs (agx_boot_blobs.h) are generated from the GravityLinux
+26.6.2 GPU firmware; a newer stub OS firmware (e.g. 27.2.1) never acks the
+initdata publish and the GPU falls back to CPU. Keep the stub pinned to 26.6.2.
 """
 import argparse, hashlib, json, os, plistlib, shutil, struct, sys, urllib.request, zlib
 
@@ -17,10 +21,10 @@ if HERE not in sys.path:
     sys.path.insert(0, HERE)
 from patch_m1n1_logo import patch_stage2
 
-RESTORE_VERSION = "27.2.1"
-IPSW_URL = "https://updates.cdn-apple.com/2026FallFCS/c202a724-db7e-4d56-917b-110aa0226507/UniversalMac_27.2.1_26B131_Restore.ipsw"
+RESTORE_VERSION = "26.6.2"
+IPSW_URL = "https://updates.cdn-apple.com/2026SummerFCS/fullrestores/140-75212/A2A24B94-1FC1-45A3-93F7-C51B02AF1F4D/UniversalMac_26.6.2_25G83_Restore.ipsw"
 STAGE1_URL = "https://cdn.gravitylinux.org/boot/m1n1.bin"
-STAGE1_SHA = "d3ad61ff03458cabd1928d1b249a3abefcedd888514c63b109f0aee47efd9cc9"
+STAGE1_SHA = "2d365ba416a76aa4ffbc78d27a5833c0a169c3ecab7ae8c37d835052ce073827"
 STAGE2_SHA = "e03f8678355e8fdeb6d4906f526a30d25d9896b1d35ac0c7ce774f82aed20ac6"
 
 
@@ -112,8 +116,8 @@ class Zip64Reader:
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--base-dir", required=True, help="local extracted 27.2.1 restore assets (apple-stub-27.2.1)")
-    ap.add_argument("--recovery-dmg", required=True, help="decoded Universal 27.2.1 BaseSystem dmg")
+    ap.add_argument("--base-dir", required=True, help="local extracted 26.6.2 restore assets (apple-stub-26.6.2)")
+    ap.add_argument("--recovery-dmg", required=True, help="decoded Universal 26.6.2 BaseSystem dmg")
     ap.add_argument("--stage1", required=True, help="local m1n1 stage1 binary")
     ap.add_argument("--stage2", required=True, help="local m1n1/boot.bin stage2 binary")
     ap.add_argument("--helper", required=True, help="compiled m1n1_helper")
@@ -123,7 +127,7 @@ def main():
                     default=os.path.join(HERE, "../../../../../../../docs/images/ewokos_boot_logo_inverted.png"),
                     help="m1n1 boot logo PNG flattened on black (default: ewokos_boot_logo_inverted.png)")
     ap.add_argument("--recovery-sha", required=True,
-                    help="qualified SHA-256 of the decoded 27.2.1 BaseSystem dmg")
+                    help="qualified SHA-256 of the decoded 26.6.2 BaseSystem dmg")
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
 
@@ -220,7 +224,7 @@ def main():
         plistlib.dump(sysver, f)
     physical = {
         "AppName": "Finish Installation.app",
-        "ProductBuildVersion": sysver.get("ProductBuildVersion", "26B131"),
+        "ProductBuildVersion": sysver.get("ProductBuildVersion", "25G83"),
         "ProductVersion": sysver.get("ProductVersion", RESTORE_VERSION),
     }
     with open(os.path.join(system, ".IAPhysicalMedia"), "wb") as f:
@@ -233,7 +237,7 @@ def main():
     shutil.copy2(args.stage2, os.path.join(base, "m1n1-boot.bin"))
     shutil.copy2(args.helper, os.path.join(base, "m1n1_helper"))
     os.chmod(os.path.join(base, "m1n1_helper"), 0o755)
-    rec_dst = os.path.join(base, "Recovery-27.2.1.dmg")
+    rec_dst = os.path.join(base, f"Recovery-{RESTORE_VERSION}.dmg")
     print("copying decoded recovery dmg ...", file=sys.stderr)
     shutil.copy2(args.recovery_dmg, rec_dst)
     if sha256_file(rec_dst) != args.recovery_sha:

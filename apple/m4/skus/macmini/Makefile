@@ -99,6 +99,7 @@ desktop_sys: basic_sys
 	$(MAKE) -C $(SYS_ROOT_DIR)/xwin/drivers
 	$(MAKE) -C $(SYS_ROOT_DIR)/xwin/bin
 	$(MAKE) -C $(SYS_ROOT_DIR)/xwin/apps
+	$(MAKE) -C $(EWOKOS_ROOT_DIR)/projects/membw HW=$(HW) ARCH=$(ARCH)
 	$(MAKE) -C $(SYS_ROOT_DIR)/xwin/sbin
 	$(MAKE) -C $(SYS_ROOT_DIR)/xwin/xwm/misa
 	@cp -p $(SYS_ROOT_DIR)/build_$(ARCH)/$(HW)/rootfs/apps/sysmonitor/sysmonitor \
@@ -122,6 +123,7 @@ desktop_sys: basic_sys
 		$(TARGET_DIR)/usr/x/themes/misa/xapps \
 		$(TARGET_DIR)/usr/x/themes/misa/xterm \
 		$(TARGET_DIR)/usr/x/themes/misa/xcores \
+		$(TARGET_DIR)/usr/x/themes/misa/membw \
 		$(TARGET_DIR)/usr/x/themes/misa/setup
 	@cp -p $(SYS_ROOT_DIR)/xwin/apps/xfinder/res/icon.png \
 		$(TARGET_DIR)/usr/x/themes/misa/xfinder/icon.png
@@ -133,6 +135,8 @@ desktop_sys: basic_sys
 		$(TARGET_DIR)/usr/x/themes/misa/xcores/icon.png
 	@cp -p $(SYS_ROOT_DIR)/xwin/apps/setup/res/icon.png \
 		$(TARGET_DIR)/usr/x/themes/misa/setup/icon.png
+	@cp -p $(EWOKOS_ROOT_DIR)/projects/membw/res/icon.png \
+		$(TARGET_DIR)/usr/x/themes/misa/membw/icon.png
 	@cp -p $(EWOKOS_ROOT_DIR)/projects/usr/x/xlauncher/xlauncher.json \
 		$(TARGET_DIR)/usr/x/xlauncher/xlauncher.json
 	@cp -p $(SYS_ROOT_DIR)/xwin/etc/x/x.json $(TARGET_DIR)/etc/x/x.json

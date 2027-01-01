@@ -48,21 +48,29 @@ if [ -L "$SYS/restore" ]; then
 fi
 
 printf 'This sets %s as the default startup volume and hides SystemVersion.plist.\n' "$VOLUME_NAME"
-printf 'Volume Owner short username [%s]: ' "$OWNER"
-IFS= read -r input_user </dev/tty || true
-[ -n "$input_user" ] && OWNER="$input_user"
-printf 'Volume Owner password (not echoed): '
-stty -echo </dev/tty
-IFS= read -r password </dev/tty || true
-stty echo </dev/tty
-printf '\n'
-[ -n "$password" ] || stop 'Empty password'
-
-if ! printf '%s' "$password" | /usr/sbin/bless --setBoot --device "/dev/$SYSDEV" --user "$OWNER" --stdinpass; then
+attempt=0
+while :; do
+    attempt=$((attempt+1))
+    printf 'Volume Owner short username [%s]: ' "$OWNER"
+    IFS= read -r input_user </dev/tty || true
+    [ -n "$input_user" ] && OWNER="$input_user"
+    password=''
+    while [ -z "$password" ]; do
+        printf 'Volume Owner password (not echoed): '
+        stty -echo </dev/tty
+        IFS= read -r password </dev/tty || true
+        stty echo </dev/tty
+        printf '\n'
+        [ -n "$password" ] || printf 'Empty password; re-enter.\n'
+    done
+    if printf '%s' "$password" | /usr/sbin/bless --setBoot --device "/dev/$SYSDEV" --user "$OWNER" --stdinpass; then
+        unset password
+        break
+    fi
     unset password
-    stop 'bless failed; check the Volume Owner username/password'
-fi
-unset password
+    [ "$attempt" -lt 5 ] || stop 'bless failed 5 times; check the Volume Owner username/password'
+    printf 'bless failed (wrong username/password?). Please re-enter.\n'
+done
 
 BOOTVOL=$(/usr/sbin/nvram -p 2>/dev/null | /usr/bin/sed -n 's/^boot-volume[[:space:]]*//p' | head -1)
 SEL=$(printf '%s' "$BOOTVOL" | /usr/bin/awk -F: '{print $NF}')

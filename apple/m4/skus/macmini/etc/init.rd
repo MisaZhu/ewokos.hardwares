@@ -7,6 +7,11 @@
 @/bin/ipcserv /drivers/piped /dev/pipe0
 @/bin/ipcserv /drivers/nulld /dev/null
 @/bin/ipcserv /drivers/logd /dev/log
+# Start powerd FIRST: it pings the boot chain's 60s WD1 guard from here on.
+# Any slow bring-up after this (displayd DCP/HPD up to 45s, btd, wlan) used to
+# run with no one feeding WD1, so a slow monitor HPD reset the SoC back to macOS.
+@/bin/splash -m "start /dev/power0" -p 10
+@/bin/ipcserv /drivers/macmini.m4/powerd /dev/power0
 @/bin/ipcserv /drivers/macmini.m4/wland /dev/wl0
 @/bin/ipcserv /drivers/netd /dev/net0 /dev/wl0
 
@@ -42,8 +47,6 @@
 @/bin/ipcserv /drivers/macmini.m4/btd /dev/bt0
 @/bin/ipcserv /drivers/macmini.m4/hid_moused /dev/mouse1 /dev/bt0 bt
 @/bin/ipcserv /drivers/macmini.m4/hid_keybd /dev/keyb1 /dev/bt0 bt
-@/bin/splash -m "start /dev/power0" -p 65
-@/bin/ipcserv /drivers/macmini.m4/powerd /dev/power0
 
 @/bin/splash -m "start /dev/vnc" -p 65
 @/bin/ipcserv /drivers/macmini.m4/vncd /dev/vnc

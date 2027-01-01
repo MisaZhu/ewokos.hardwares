@@ -105,17 +105,27 @@ if [ "$MODE" = '--check' ]; then
     exit 0
 fi
 
-if [ "$AUTO" = 1 ]; then
-    answer=FINISH
-else
-    printf 'This registers m1n1 for EwokOS and restores only target startup markers. macOS is not modified.\nType FINISH to continue: '
-    IFS= read -r answer </dev/tty
+if [ "$AUTO" != 1 ]; then
+    printf 'Register m1n1 for EwokOS (macOS is not modified).\n'
+    while :; do
+        printf 'Continue? [y/n] '
+        IFS= read -r ans </dev/tty || ans=''
+        case "$ans" in
+            [yY]|[yY][eE][sS]) break ;;
+            [nN]|[nN][oO]) stop 'Cancelled by user' ;;
+            *) printf 'Please answer y or n.\n' ;;
+        esac
+    done
 fi
-[ "$answer" = FINISH ] || stop 'Confirmation rejected'
 
 if [ "$PERMISSIVE" != 1 ] || [ "$DISABLED" != 1 ]; then
     printf 'Setting permissive boot policy with bputil -nc (owner %s password may be requested)...\n' "$OWNER"
-    /usr/bin/bputil -nc -v "$VGID" || stop 'bputil -nc failed; policy unchanged or needs review'
+    n=0
+    until /usr/bin/bputil -nc -v "$VGID"; do
+        n=$((n+1))
+        [ "$n" -lt 5 ] || stop 'bputil -nc failed 5 times; policy unchanged or needs review'
+        printf 'bputil -nc failed (wrong password?). Retrying (%s/5)...\n' "$n"
+    done
     POLICY=$(/usr/bin/bputil -d -v "$VGID") || stop 'Cannot re-read policy after bputil -nc'
     case "$POLICY" in *'Permissive'*) ;; *) stop 'Policy is still not permissive after bputil -nc' ;; esac
     DISABLED=0

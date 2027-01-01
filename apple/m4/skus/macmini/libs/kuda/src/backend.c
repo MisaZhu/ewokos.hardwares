@@ -49,6 +49,10 @@
 #include <ewoksys/klog.h>
 #include <ewoksys/dma.h>
 #include <ewoksys/sys.h>
+#include <ewoksys/shm.h>
+#include <sys/ipc.h>
+#include <sys/shm.h>
+#include <unistd.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -77,12 +81,93 @@
 #define M4_GPU_VA_BASE 0x6000000000ULL
 #define M4_GPU_VA_END  (1ULL << 42)
 
+/* One device-reachable run: dma_alloc when the process holds CAP_DMA,
+   otherwise a NOCACHE shm segment (also a physically-contiguous run from
+   the same device-reachable range, usable by unprivileged GUI apps). */
+struct m4_run {
+    uint8_t *cpu;
+    uint64_t phy;
+    uint64_t dma_va;       /* sys_dma-window VA g2dd resolves to phy */
+    int shmid;             /* >= 0: shm segment, -1: dma_alloc run */
+    uint32_t bytes;
+};
+
+static uint32_t g_shm_seq;
+
+static int m4_run_alloc(uint32_t aligned, struct m4_run *r)
+{
+    memset(r, 0, sizeof(*r));
+    r->shmid = -1;
+    if (aligned == 0 || aligned > 0x7fffffffu)
+        return 0;
+    ewokos_addr_t va = dma_alloc(aligned);
+    if (va) {
+        r->cpu = (uint8_t *)(uintptr_t)va;
+        r->phy = dma_phy_addr(va);
+        r->dma_va = (uint64_t)va;
+        r->bytes = aligned;
+        return 1;
+    }
+    /* Desktop-launched apps run as uid 100 with an empty cnode (no
+       CAP_DMA). Every shm segment is a contiguous device-reachable run, so
+       derive the sys_dma-window VA g2dd expects from its physical base. */
+    sys_info_t si;
+    memset(&si, 0, sizeof(si));
+    if (sys_get_sys_info(&si) != 0 || si.sys_dma.size == 0 ||
+            si.sys_dma.v_base == 0)
+        return 0;
+    int id = -1;
+    for (int i = 0; i < 8 && id <= 0; i++) {
+        key_t key = (key_t)(0x4b445230u +
+                (((uint32_t)getpid() & 0xffffu) << 16) +
+                (g_shm_seq++ & 0xffffu));
+        id = shmget(key, (int)aligned,
+                0666 | IPC_CREAT | IPC_EXCL | SHM_NOCACHE);
+    }
+    if (id <= 0) {
+        slog("kuda-m4: shmget failed bytes=%u (no CAP_DMA)\n", aligned);
+        return 0;
+    }
+    void *map = shmat(id, 0, 0);
+    if (map == NULL || map == (void *)-1) {
+        shmctl(id, IPC_RMID, NULL);
+        return 0;
+    }
+    ewokos_addr_t phy = shm_phy_addr(id, (ewokos_addr_t)(uintptr_t)map);
+    if (phy == 0 || phy < si.sys_dma.phy_base ||
+            phy - si.sys_dma.phy_base >= si.sys_dma.size ||
+            aligned > si.sys_dma.size - (phy - si.sys_dma.phy_base)) {
+        slog("kuda-m4: shm phy out of sys_dma range\n");
+        shmdt(map);
+        return 0;
+    }
+    r->cpu = (uint8_t *)map;
+    r->phy = (uint64_t)phy;
+    r->dma_va = (uint64_t)(si.sys_dma.v_base + (phy - si.sys_dma.phy_base));
+    r->shmid = id;
+    r->bytes = aligned;
+    return 1;
+}
+
+static void m4_run_free(struct m4_run *r)
+{
+    if (r == NULL || r->cpu == NULL)
+        return;
+    if (r->shmid >= 0)
+        shmdt(r->cpu);
+    else
+        dma_free((ewokos_addr_t)(uintptr_t)r->cpu);
+    memset(r, 0, sizeof(*r));
+    r->shmid = -1;
+}
+
 struct m4_alloc {
     struct m4_alloc *next;
-    uint8_t *cpu;          /* NOCACHE dma window alias */
+    uint8_t *cpu;          /* NOCACHE dma/shm window alias */
     uint64_t gpu;          /* AGX UAT VA (the CUdeviceptr) */
     uint64_t phy;
     size_t size;
+    struct m4_run run;
 };
 
 struct m4_ctx {
@@ -92,12 +177,14 @@ struct m4_ctx {
        so a null SSBO binds here and the kernel skips it via u_null_mask */
     uint8_t *null_cpu;
     uint64_t null_gpu;
+    struct m4_run null_run;
 #ifdef KUDA_M4_G2D
-    /* per-context kllm batch command buffer (dma): header + job array +
+    /* per-context kllm batch command buffer: header + job array +
        params slots; launches append here and m4_flush submits the batch */
     uint8_t *cmd_cpu;
     uint64_t cmd_va;
     uint32_t pending;      /* jobs queued in cmd_cpu, not yet submitted */
+    struct m4_run cmd_run;
 #endif
 };
 
@@ -134,10 +221,10 @@ static CUresult m4_shader_register(CUmodule mod, unsigned index)
     uint32_t main_off = (uint32_t)sizeof(g2d_kllm_reg_cmd_t);
     uint32_t launch_off = main_off + ((rec->main_bytes + 7u) & ~7u);
     uint32_t total = launch_off + rec->launch_bytes;
-    ewokos_addr_t va = dma_alloc((total + M4_MAP_ALIGN - 1) & ~(M4_MAP_ALIGN - 1));
-    if (!va)
+    struct m4_run run;
+    if (!m4_run_alloc((total + M4_MAP_ALIGN - 1) & ~(M4_MAP_ALIGN - 1), &run))
         return KUDA_ERROR_OUT_OF_MEMORY;
-    uint8_t *buf = (uint8_t *)(uintptr_t)va;
+    uint8_t *buf = run.cpu;
     g2d_kllm_reg_cmd_t reg;
     memset(&reg, 0, sizeof(reg));
     reg.magic = G2D_KLLM_REG_CMD_MAGIC;
@@ -156,8 +243,8 @@ static CUresult m4_shader_register(CUmodule mod, unsigned index)
     memcpy(buf, &reg, sizeof(reg));
     memcpy(buf + main_off, mod->image_copy + rec->main_offset, rec->main_bytes);
     memcpy(buf + launch_off, mod->image_copy + rec->launch_offset, rec->launch_bytes);
-    id = g2d_kllm_register(va, total);
-    dma_free(va);
+    id = g2d_kllm_register(run.dma_va, total);
+    m4_run_free(&run);
 #else
     struct agx_compute_shader cs;
     memset(&cs, 0, sizeof(cs));
@@ -387,31 +474,30 @@ static CUresult m4_ctx_create(CUcontext ctx)
     struct m4_ctx *mc = (struct m4_ctx *)calloc(1, sizeof(*mc));
     if (!mc)
         return KUDA_ERROR_OUT_OF_MEMORY;
-    ewokos_addr_t va = dma_alloc(M4_MAP_ALIGN);
-    if (!va) {
+    if (!m4_run_alloc(M4_MAP_ALIGN, &mc->null_run)) {
         free(mc);
         return KUDA_ERROR_OUT_OF_MEMORY;
     }
-    mc->null_cpu = (uint8_t *)(uintptr_t)va;
-    mc->null_gpu = m4_gpu_map(va, M4_MAP_ALIGN);
+    mc->null_cpu = mc->null_run.cpu;
+    mc->null_gpu = m4_gpu_map(mc->null_run.dma_va, M4_MAP_ALIGN);
     if (!mc->null_gpu) {
-        dma_free(va);
+        m4_run_free(&mc->null_run);
         free(mc);
         return KUDA_ERROR_OUT_OF_MEMORY;
     }
     memset(mc->null_cpu, 0, M4_MAP_ALIGN);
 #ifdef KUDA_M4_G2D
     /* batch command buffer: header + up to 195 jobs + 256-byte params
-       slots; CPU-only (g2dd reads it through the dma window) */
-    ewokos_addr_t cva = dma_alloc((M4_KLLM_CMD_BYTES + M4_MAP_ALIGN - 1) &
-                                  ~(M4_MAP_ALIGN - 1));
-    if (!cva) {
-        dma_free(va);
+       slots; CPU-only (g2dd reads it through the dma/shm window) */
+    uint32_t cmd_bytes = (M4_KLLM_CMD_BYTES + M4_MAP_ALIGN - 1) &
+                         ~(M4_MAP_ALIGN - 1);
+    if (!m4_run_alloc(cmd_bytes, &mc->cmd_run)) {
+        m4_run_free(&mc->null_run);
         free(mc);
         return KUDA_ERROR_OUT_OF_MEMORY;
     }
-    mc->cmd_cpu = (uint8_t *)(uintptr_t)cva;
-    mc->cmd_va = (uint64_t)cva;
+    mc->cmd_cpu = mc->cmd_run.cpu;
+    mc->cmd_va = mc->cmd_run.dma_va;
 #endif
     ctx->be_priv = mc;
     return KUDA_SUCCESS;
@@ -424,14 +510,12 @@ static CUresult m4_ctx_destroy(CUcontext ctx)
     while (mc->allocs) {
         struct m4_alloc *a = mc->allocs;
         mc->allocs = a->next;
-        dma_free((ewokos_addr_t)(uintptr_t)a->cpu);
+        m4_run_free(&a->run);
         free(a);
     }
-    if (mc->null_cpu)
-        dma_free((ewokos_addr_t)(uintptr_t)mc->null_cpu);
+    m4_run_free(&mc->null_run);
 #ifdef KUDA_M4_G2D
-    if (mc->cmd_cpu)
-        dma_free((ewokos_addr_t)(uintptr_t)mc->cmd_cpu);
+    m4_run_free(&mc->cmd_run);
 #endif
     free(mc);
     ctx->be_priv = NULL;
@@ -476,19 +560,18 @@ static CUresult m4_mem_alloc(CUcontext ctx, CUdeviceptr *dptr, size_t bytes)
     struct m4_alloc *a = (struct m4_alloc *)calloc(1, sizeof(*a));
     if (!a)
         return KUDA_ERROR_OUT_OF_MEMORY;
-    ewokos_addr_t va = dma_alloc((uint32_t)aligned);
-    if (!va) {
-        slog("kuda-m4: dma alloc failed bytes=%zu used=%llu\n",
+    if (!m4_run_alloc((uint32_t)aligned, &a->run)) {
+        slog("kuda-m4: run alloc failed bytes=%zu used=%llu\n",
              aligned, (unsigned long long)mc->used);
         free(a);
         return KUDA_ERROR_OUT_OF_MEMORY;
     }
-    a->cpu = (uint8_t *)(uintptr_t)va;
-    a->phy = dma_phy_addr(va);
+    a->cpu = a->run.cpu;
+    a->phy = a->run.phy;
     a->size = bytes;
-    a->gpu = m4_gpu_map(va, aligned);
+    a->gpu = m4_gpu_map(a->run.dma_va, aligned);
     if (!a->gpu) {
-        dma_free(va);
+        m4_run_free(&a->run);
         free(a);
         return KUDA_ERROR_OUT_OF_MEMORY;
     }
@@ -524,7 +607,7 @@ static CUresult m4_mem_free(CUcontext ctx, CUdeviceptr dptr)
             mc->used -= a->size;
             /* dispatches are synchronous: nothing references the run any
                more.  Its GPU PTEs stay but the VA is never reused. */
-            dma_free((ewokos_addr_t)(uintptr_t)a->cpu);
+            m4_run_free(&a->run);
             free(a);
             return KUDA_SUCCESS;
         }

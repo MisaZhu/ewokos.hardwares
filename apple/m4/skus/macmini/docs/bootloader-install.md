@@ -7,7 +7,7 @@
 - 运行中的 macOS **≥ 26.5**；
 - 系统固件（`/System/Volumes/iSCPreboot/SFR/current/SystemVersion.plist` 的 `ProductVersion`）**≥ 27.2.1**；
 - **FileVault 必须已关闭**（`fdesetup status` 显示 `FileVault is Off`）；安装器拒绝在 FileVault 开启或正在加密/解密转换时运行；
-- 内置 `disk0` 为原始三分区布局（iSCPreboot / macOS APFS / Recovery），无已有 stub/ESP；
+- 内置 `disk0` 为原始三分区布局（iSCPreboot / macOS APFS / Recovery），或保留 EwokOS ext3 rootfs 的四分区（iSCPreboot / macOS APFS / `Linux Filesystem` / Recovery）；无已有 stub/ESP；
 - APFS 容器可缩容，连接 AC 电源，控制台已登录 Volume Owner；
 - 通过 `sysctl -n hw.model`（期望 `Mac16,10`）、`ioreg` 的 `target-type`（期望 `J773g`）核对机型。
 
@@ -40,18 +40,18 @@ stage1 创建：
 - `stage1_install.pl`：目标机 root 执行分区/stub 卷/ESP/restore/Recovery/m1n1 载荷写入，停在 `bless` 之前，支持 `--check`；
 - `stage1_bless.sh`：目标机本地终端执行 `bless`（需 Volume Owner 密码）；
 - `finish_1tr.sh`：配对 1TR Recovery 中执行 `bputil -nc` 与 `kmutil configure-boot` 注册 m1n1；
-- `stage1_reset.pl`：重装前清理 stub/ESP 并恢复原始三分区。
+- `stage1_reset.pl`：重装前清理 stub/ESP；保留 EwokOS ext3 rootfs（若有）及其后空闲段，否则扩回 macOS 恢复三分区。
 
-准备示例（使用本地缓存的 27.2.1 恢复资产时）：
+准备示例（使用本地缓存的 26.6.2 恢复资产时）：
 
 ```bash
 clang -O2 -Wall -Wextra -mmacosx-version-min=15.0 \
   -o /tmp/m1n1_helper tools/m1n1-install/m1n1_helper.c -lcompression
 
 python3 tools/m1n1-install/prepare_j773g_assets.py \
-  --base-dir /path/to/apple-stub-27.2.1 \
-  --recovery-dmg /path/to/Recovery-27.2.1.dmg \
-  --recovery-sha <decoded-27.2.1-BaseSystem-sha256> \
+  --base-dir /path/to/apple-stub-26.6.2 \
+  --recovery-dmg /path/to/Recovery-26.6.2.dmg \
+  --recovery-sha <decoded-26.6.2-BaseSystem-sha256> \
   --stage1 /path/to/m1n1.bin \
   --stage2 /path/to/m1n1-boot.bin \
   --helper /tmp/m1n1_helper \
@@ -62,10 +62,10 @@ python3 tools/m1n1-install/prepare_j773g_assets.py \
 
 资产固定值：
 
-- stage1 m1n1：`d3ad61ff03458cabd1928d1b249a3abefcedd888514c63b109f0aee47efd9cc9`（Gravity CDN `/boot/m1n1.bin`）；
+- stage1 m1n1：`2d365ba416a76aa4ffbc78d27a5833c0a169c3ecab7ae8c37d835052ce073827`（Gravity CDN `/boot/m1n1.bin`）；
 - stage2 基础镜像：`e03f8678355e8fdeb6d4906f526a30d25d9896b1d35ac0c7ce774f82aed20ac6`（多板型 m1n1，含 `apple,j773g` / `Mac mini J773g`，与 MacBook Pro J604 共用）；默认用新 EwokOS logo 替换 stage2 logo 区后输出 `base/m1n1-boot.bin`（`base/m1n1-boot-stage2-base.bin` 保留基础副本）；
 - 启动盘图标：`tools/m1n1-install/ewokos_startup_disk.icns`（透明背景，SHA-256 `fc5bf44d2e7b90a63434c198684d5bcac39eb16ac8c8248957dc95771a0790e7`）；
-- 解码 Recovery DMG：须与目标机固件 27.2.1（26B131）匹配，SHA-256 经 `--recovery-sha` 传入并在准备时校验；
+- 解码 Recovery DMG：固定 26.6.2（25G83），SHA-256 经 `--recovery-sha` 传入并在准备时校验。**不要跟随宿主 macOS 升级 restore/Recovery 代次**：AGX initdata（`agx_boot_blobs.h`）源自 GravityLinux 26.6.2 GPU 固件，stub OS 固件若升到更新代次（如 27.2.1）将不再 ack initdata，GPU 初始化超时、2D/3D 回退 CPU。宿主 macOS 系统固件（SFR ≥27.2.1）只是安装工具运行前提，与 stub OS 固件代次无关；
 - 缺失的 `j773g` 专属 restore 成员按 IPSW HTTP Range 只取所需文件，无需下载完整 IPSW。
 
 把 `assets/` 目录复制到目标机（例如 `<assets_dir>`）。
@@ -86,7 +86,7 @@ sudo perl <assets_dir>/base/stage1_install.pl --apply --assets <assets_dir>
 
 脚本执行内容：
 
-1. 缩容 macOS APFS 分区，创建 2.5 GB APFS stub 分区并建立 Data/System/Preboot/Recovery 卷组；
+1. 原生三分区时缩容 macOS APFS 分区腾出空闲；保留 ext3 rootfs 的四分区时直接复用 `Linux Filesystem` 后的现有空闲段（不再缩容 macOS）。随后创建 2.5 GB APFS stub 分区并建立 Data/System/Preboot/Recovery 卷组；
 2. 创建并格式化 512 MiB FAT32 ESP（卷标 `EWOKOS_EFI`）；
 3. 写入 Preboot 的 `<VGID>/restore`（过滤后的 `BuildManifest.plist`、Bootability、`Firmware/Manifests/restore/macOS Customer`、j773g identity 固件与 `kernelcache.release.mac16g`，包含 identity Manifest 指定的 `Firmware/*.dmg.aea.trustcache` 与 `.root_hash`）；
 4. 写入 stub System 卷文件（`PlatformSupport.plist`、`SystemVersion.plist`、`bootcaches.plist`、`.IAPhysicalMedia`、`.VolumeIcon.icns` 启动盘图标）；
@@ -128,11 +128,12 @@ bless 成功后，按以下**精确顺序**进入配对 1TR。顺序错误（未
    diskutil list                       # 找 EWOKOS_EFI 设备号
    diskutil mount <esp-dev>
    /Volumes/<ESP挂载点>/EFI/EWOKOS/finish_1tr.sh --check
-   /Volumes/<ESP挂载点>/EFI/EWOKOS/finish_1tr.sh --apply   # 输入 FINISH
+   /Volumes/<ESP挂载点>/EFI/EWOKOS/finish_1tr.sh --apply   # 确认输 y/yes，取消输 n/no
    ```
    `--apply` 执行：
    - 校验 `bputil -d -v <VGID>` 为 `one true recoveryOS` + `Paired` + `Pairing Integrity: Valid`；
-   - 如 policy 非 permissive / Kernel CTRR 未关闭，执行 `bputil -nc -v <VGID>`；
+   - 手动运行时先询问确认（`y/yes` 继续、`n/no` 取消、其它输入重新询问）；`--yes` 自动跳过确认；
+   - 如 policy 非 permissive / Kernel CTRR 未关闭，执行 `bputil -nc -v <VGID>`（失败可重试，最多 5 次）；
    - 外部 iSCPreboot 布局时合并 Preboot `var` 认证记录；
    - `kmutil configure-boot -c <boot.bin> --raw --entry-point 2048 --lowest-virtual-address 0 -v <System卷>`；
    - 恢复 `SystemVersion.plist`，把 `.IAPhysicalMedia` 改名为 `IAPhysicalMedia-disabled.plist`，写入 `finish-attempt.txt`；
@@ -143,19 +144,19 @@ bless 成功后，按以下**精确顺序**进入配对 1TR。顺序错误（未
 
 ## 6. 重装 / 清理 stub 与 ESP
 
-若需重新从零验证安装流程，不要让 `stage1_install.pl` 直接覆盖已有分区（它会拒绝非原始三分区布局）；先在 macOS 本地 Terminal 执行：
+若需重新从零验证安装流程，不要让 `stage1_install.pl` 直接覆盖已有 stub/ESP（它只接受三分区或保留 rootfs 的四分区，且拒绝复用已存在的工作目录）；先在 macOS 本地 Terminal 执行：
 
 ```bash
 sudo perl <assets_dir>/base/stage1_reset.pl --check
 sudo perl <assets_dir>/base/stage1_reset.pl --apply
 ```
 
-`--apply`（要求正常 macOS、本地 `/dev/tty`、Volume Owner 密码）：
+`--apply`（要求正常 macOS、本地 `/dev/tty`、Volume Owner 密码；密码输错可重输，最多 5 次）：
 
-1. 若自定义启动对象已注册（`bputil` 的 `(coih):` 非 absent）或分区身份不匹配则拒绝继续；
+1. 若自定义启动对象已注册（`bputil` 的 `(coih):` 非 absent）默认拒绝继续，需显式设 `EWOKOS_ALLOW_RESET_REGISTERED=1` 才放行；分区身份不匹配则拒绝；
 2. 用 `bless --setBoot --device <macOS System 卷>` 把默认启动卷改回 macOS，并校验 `nvram boot-volume` 末段为 macOS VGID；
 3. 按 state 的 System UUID/VGID 在当前 `diskutil apfs list` 重新定位 stub 物理分区（不信任保存的 disk0sN），卸载 stub 卷与 ESP，`diskutil apfs deleteContainer <当前stub分区>` 删除 stub，按 ESP GPT UUID 定位并释放 ESP；
-4. `diskutil apfs resizeContainer <macOS APFS 分区> 0` 恢复原始三分区布局；
+4. 无 ext3 rootfs 时 `diskutil apfs resizeContainer <macOS APFS 分区> 0` 扩回三分区；保留 `Linux Filesystem` 时保留该分区及其后空闲段（四分区），供 `stage1_install.pl` 直接复用；
 5. 将旧工作目录改名为 `$HOME/ewokos-m1n1-install.bak-<时间戳>`（保留 state/backup 审计），成功后输出 `RESET_OK`。
 
 > 若脚本报 custom boot object 已注册或分区布局不匹配，不要强行删分区；先人工核对 `diskutil list`、`bputil -d -v <VGID>` 与 `backup/`。
@@ -165,7 +166,8 @@ sudo perl <assets_dir>/base/stage1_reset.pl --apply
 - `stage1_install.pl --check`：`STAGE1_CHECK_OK`；
 - `stage1_bless.sh`：`BLESS_OK`，`nvram -p` 的 `boot-volume` 末段为 stub VGID；
 - 1TR：`finish_1tr.sh --check` 输出 `CHECK_OK`；`--apply` 输出 `FINISH_OK` 后 `bputil -d -v <VGID>` 出现 `(coih):` 非 absent；
-- stage1 中途失败：脚本不自动重试/回滚，保留 `state.json`、`backup/` 与 `lock`；先检查 `diskutil list`、`diskutil apfs list` 再分析，勿删除未知分区；
+- stage1 中途失败：密码/`bputil` 交互可原地重试，分区等破坏性操作不自动回滚，保留 `state.json`、`backup/` 与 `lock`；先检查 `diskutil list`、`diskutil apfs list` 再分析，勿删除未知分区；
+- GPU 验证：EwokOS 起来后设备树 `gpu` 节点 `apple,firmware-build` 应为 `mBoot-18000.161.10`（compat 26.6.2），AGX 日志出现 `init ready`；若 `initdata ready timeout` 且 `apple,firmware-build` 为更新代次（如 `mBoot-20457.41.3`），说明 stub 用了不匹配的 restore 代次，按第 6 节重置后用 26.6.2 资产重装；
 - `bless` 报 `Bootability failed ... Failed to install boot objects`（ENOENT）：检查 stub Preboot 是否已挂载、`System/restore` 软链目标是否存在，以及 restore 中是否存在 identity Manifest 指定的 `Firmware/*.dmg.aea.trustcache` 与 `.root_hash`；
 - Recovery 中缺少 `/usr/bin/shasum`：1TR Recovery 提供 `/sbin/sha256sum`；`finish_1tr.sh` 优先使用 `/sbin/sha256sum` 并兼容 `shasum`；
 - `finish_1tr.sh` 报 `Not in 1TR` / `Recovery is not paired`：确认从关机状态长按电源键进入启动选择器并选择 `EwokOS`，且 `stage1_bless.sh` 已成功设置默认卷组；

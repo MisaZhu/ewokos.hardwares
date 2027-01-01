@@ -778,20 +778,24 @@ static uint32_t fb_flush_rect(const disp_info_t* fbinfo, const graph_t* g,
     if (x0 >= x1 || y0 >= y1)
         return 0;
 
-    uint32_t pitch_px = fbinfo->pitch / 4u;
-    volatile uint32_t* dst = (volatile uint32_t*)(uintptr_t)fbinfo->pointer;
-    const uint32_t* src = g->buffer;
+    /* Copy each scanline with a sequential memcpy rather than a per-pixel
+       volatile 32-bit store loop. The scan-out is Normal-Non-Cacheable: a
+       volatile per-pixel store is one 4-byte transaction per pixel (no
+       write-combining), which costs ~12ms for a full 3840x2160 frame and
+       drops the panel to ~2fps under full-frame motion (scroll/video/shader).
+       A contiguous per-row copy lets the wide stores merge into DRAM bursts. */
+    uint8_t* dst = (uint8_t*)(uintptr_t)fbinfo->pointer;
+    const uint8_t* src = (const uint8_t*)g->buffer;
+    uint32_t row_bytes = (uint32_t)(x1 - x0) * 4u;
+    uint32_t src_off = (uint32_t)x0 * 4u;
+    uint32_t dst_off = (uint32_t)x0 * 4u;
     for (int32_t y = y0; y < y1; y++) {
-        const uint32_t* s = src + (uint32_t)y * g->w;
-        volatile uint32_t* d = dst + (uint32_t)y * pitch_px;
-        for (int32_t x = x0; x < x1; x++) {
-            uint32_t c = s[x];
-            /* graph pixels are 0xAARRGGBB, matching DCP FMT_BGRA memory order */
-            d[x] = c;
-        }
+        memcpy(dst + (uint64_t)y * fbinfo->pitch + dst_off,
+               src + (uint64_t)y * (uint64_t)g->w * 4u + src_off,
+               row_bytes);
     }
     __asm__ volatile("dsb sy" ::: "memory");
-    return (uint32_t)(x1 - x0) * (uint32_t)(y1 - y0) * 4u;
+    return row_bytes * (uint32_t)(y1 - y0);
 }
 
 static uint32_t fb_flush(const disp_info_t* fbinfo, const graph_t* g) {
@@ -1226,6 +1230,28 @@ static int fb_hw_init(uint32_t w, uint32_t h, uint32_t dep) {
     return 0;
 }
 
+static char* displayd_dev_cmd(int from_pid, int argc, char** argv) {
+    (void)from_pid;
+    static char buf[720];
+    uint32_t n=0; uint64_t gate=0,fb=0,fl=0,cm=0;
+    fbdisplayd_flush_debug(&n,&gate,&fb,&fl,&cm);
+    uint32_t sc[6] = {0};
+    fbdisplayd_scanout_debug(sc);
+    int gpu=0,cpu=0,hasg=0,bltl=0,rotl=0,scen=0;
+    fbdisplayd_push_debug(&gpu,&cpu,&hasg,&bltl,&rotl,&scen);
+    if(argc>0 && strcmp(argv[0],"mode")==0) {
+        snprintf(buf,sizeof(buf),
+            "mode %ux%u fps=%u period=%uus flip=%d\nflushes=%u gate=%lluus flipbegin=%lluus flush=%lluus commit=%lluus\nscfail en=%u g2d=%u graph=%u fbinfo=%u off=%u phy=%u\npush gpu=%d cpu=%d has_g2d=%d blt_latched=%d rot_latched=%d scen=%d\n",
+            g_cur_w,g_cur_h,(unsigned)(g_cur_fps>>16),g_flip_period_us,g_flip_enabled,
+            n,(unsigned long long)gate,(unsigned long long)fb,
+            (unsigned long long)fl,(unsigned long long)cm,
+            sc[0],sc[1],sc[2],sc[3],sc[4],sc[5],
+            gpu,cpu,hasg,bltl,rotl,scen);
+        return buf;
+    }
+    return NULL;
+}
+
 int main(int argc, char** argv) {
     (void)argc; (void)argv;
     int lfd = open("/tmp/displayd.log", O_WRONLY | O_CREAT | O_TRUNC, 0644);
@@ -1270,6 +1296,7 @@ int main(int argc, char** argv) {
     fbdisplayd_set_flush_rect(fb_flush_rect);
     fbdisplayd_set_page_flip(displayd_flip_begin, displayd_flip_commit);
     fbdisplayd_set_dev_cntl(dp_audio_dev_cntl);
+    fbdisplayd_set_dev_cmd(displayd_dev_cmd);
     int r = fbdisplayd_run(&fbd, "/dev/disp0", 1280, 720, "", 0);
     if (r < 0)
         printf("displayd: fbdisplayd_run failed %d\n", r);
