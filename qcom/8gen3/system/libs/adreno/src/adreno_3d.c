@@ -624,9 +624,10 @@ static int program_load_locked(const void *blob, uint32_t size) {
 	   pipeline to the client's CPU rasterizer every frame):
 	     - ONE-LANE-PER-TRIANGLE (non-textured/gouraud FS): geom_tpw 256,
 	       16x16 raster, grid ceil(ntris/256);
-	     - COOPERATIVE (textured FS, e.g. vkteapot's ImGui overlay):
-	       geom_tpw 0, 8x8 raster, one workgroup per triangle whose 64
-	       lanes tile its bbox.
+	     - COOPERATIVE (textured FS, e.g. vkteapot's ImGui overlay, or the
+	       GLES texcol raster geom_raster_texcol_cs_glsl): geom_tpw 0, one
+	       workgroup per triangle whose lanes tile its bbox. The raster tile
+	       is 8x8 (Vulkan) or 16x16 (GLES texcol); both dispatch grid=ntris.
 	   Validate the exact grid and stream geometry of each shape so a
 	   malformed blob cannot overrun vout or render a partial triangle
 	   grid. */
@@ -635,8 +636,9 @@ static int program_load_locked(const void *blob, uint32_t size) {
 		                    h->kern[0].local_size[0] == 16u &&
 		                    h->kern[0].local_size[1] == 16u);
 		int cooperative  = (h->geom_tpw == 0u &&
-		                    h->kern[0].local_size[0] == 8u &&
-		                    h->kern[0].local_size[1] == 8u);
+		                    h->kern[0].local_size[0] == h->kern[0].local_size[1] &&
+		                    (h->kern[0].local_size[0] == 8u ||
+		                     h->kern[0].local_size[0] == 16u));
 		if ((!lane_per_tri && !cooperative) ||
 		    h->kern[0].local_size[2] != 1u ||
 		    !((h->kern[1].local_size[0] == 8u &&
@@ -1656,7 +1658,7 @@ static int draw_geom(prog_slot_t *s, uint64_t fb_phy, uint32_t w,
 	uint32_t grid[3];
 	struct ib xform_ib = {0}, bin_ib = {0}, raster_ib = {0};
 	uint32_t ntris, split = s->cs2_uniform_blob_dwords;
-	uint32_t xwg, tpw, pstride, rec;
+	uint32_t xwg, tpw, pstride, rec, rnb;
 	uint32_t dispatch_w = w, dispatch_h = h;
 	uint32_t cx = 0, cy = 0, ncells = 0;
 	int bin_enabled = 0;
@@ -1844,6 +1846,29 @@ static int draw_geom(prog_slot_t *s, uint64_t fb_phy, uint32_t w,
 		binds[gtexc ? 4 : 3].phy = g_binbo.iova;
 		binds[gtexc ? 4 : 3].bytes = ADRENO_3D_BIN_BYTES;
 	}
+	/* The GLES texcol raster (kind 5 cooperative) reads its image as a
+	   linear uint SSBO (binding 4) instead of a sampler: bind the ctex
+	   unit-0 raster image to every raster SSBO slot past the fb/vout/depth
+	   trio and widen the binding table to cover it.  Vulkan user shaders
+	   declare no extra SSBOs, so this stays a no-op for them. */
+	rnb = gvk ? 3u : (s->binning ? (gtexc ? 5u : 4u) : 4u);
+	if (gvk && !gdirect) {
+		uint32_t i;
+		for (i = 0; i < rs->k.num_ssbo; i++) {
+			uint32_t bnd = rs->k.ssbo_binding[i];
+			if (bnd < 3u || bnd >= ADRENO_3D_MAX_BINDINGS)
+				continue;
+			if (g->ctex_phy == 0 || (g->ctex_phy & 0x3fu) != 0 ||
+			    g->ctex_w == 0 || g->ctex_h == 0 ||
+			    (uint64_t)g->ctex_w * 4u != g->ctex_stride ||
+			    (uint64_t)g->ctex_stride * g->ctex_h > 0xffffffffu)
+				return ADRENO_E_DECLINED;
+			binds[bnd].phy = g->ctex_phy;
+			binds[bnd].bytes = g->ctex_stride * g->ctex_h;
+			if (bnd + 1u > rnb)
+				rnb = bnd + 1u;
+		}
+	}
 	/* Raster grid: tpw 0 = one workgroup per triangle (legacy kernels);
 	   the lane-per-triangle kernels cover geom_tpw triangles per workgroup
 	   (validated at load to equal the lane count), so ceil(ntris/tpw).  An
@@ -1871,7 +1896,7 @@ static int draw_geom(prog_slot_t *s, uint64_t fb_phy, uint32_t w,
 		grid[0] = (dispatch_w + rs->k.local_size[0] - 1u) / rs->k.local_size[0];
 		grid[1] = (dispatch_h + rs->k.local_size[1] - 1u) / rs->k.local_size[1];
 	}
-	rc = build_cs_dispatch(rs, binds, gvk ? 3u : (s->binning ? (gtexc ? 5u : 4u) : 4u),
+	rc = build_cs_dispatch(rs, binds, rnb,
 	                      gvk ? tex : NULL, gvk ? num_tex : 0u,
 	                      unif + split, num_uniforms - split, grid, 0, &raster_ib);
 	if (rc != ADRENO_OK) return rc;

@@ -288,8 +288,18 @@ int32_t bsp_g3d_draw(ewokos_addr_t fb_phy, int32_t w, int32_t h, uint32_t stride
 		g.dispatch_x = g.dispatch_y = g.dispatch_w = g.dispatch_h = 0;
 	}
 
-	return a3d_result(adreno_3d_draw(fb_phy, w, h, stride, prog_handle, &g,
-			atex, num_tex, (const uint32_t*)unif, num_uniforms));
+	{
+		int rc = adreno_3d_draw(fb_phy, w, h, stride, prog_handle, &g,
+				atex, num_tex, (const uint32_t*)unif, num_uniforms);
+		/* A pre-submission DECLINE is specific to this program's shape or
+		   bindings: report NOT_SUPPORTED so the portablegl client latches
+		   only this program to its CPU rasterizer.  G2D_ERR_FAILED would
+		   latch the whole GPU off (pgl_g3d.c treats -1 as a hard dispatch
+		   failure), killing every other program's GPU path too. */
+		if (rc == ADRENO_E_DECLINED)
+			return G2D_ERR_NOT_SUPPORTED;
+		return a3d_result(rc);
+	}
 }
 
 int32_t bsp_g3d_program(const void* blob, uint32_t size) {
