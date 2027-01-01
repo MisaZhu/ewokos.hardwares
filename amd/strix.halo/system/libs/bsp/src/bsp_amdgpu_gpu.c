@@ -53,21 +53,20 @@ static const uint32_t _add3_code[] = {
 #define PSP_CMD_OFF       0x001000ULL
 #define PSP_FENCE_OFF     0x002000ULL
 #define PSP_FWPRI_OFF     0x100000ULL
-#define PSP_VRAM_SIZE     0x01000000ULL
+#define PSP_VRAM_SIZE     0x02000000ULL
 #define PSP_GPU_BASE      0x8000000000ULL
 #define PSP_RING_SIZE     0x1000U
 #define PSP_MBOX_READY    0x80000000U
 #define PSP_MBOX_MASK     0x8000ffffU
 
-#define GCVM_GART_OFF     0x400000ULL
-/* The dummy PTE target must not sit inside the enlarged GART table or the
- * dynamic shader window (0x700000..0x900000). */
-#define GCVM_DUMMY_OFF    0x900000ULL
-/* 2 MiB of 8-byte PTEs = 1 GiB of GART VA.  The 512 MiB default forced the
- * 0.74 GiB model to remap weights every token. */
-#define GCVM_GART_SIZE    0x00200000U
+#define GCVM_GART_OFF     0x01000000ULL
+/* 8 MiB of 8-byte PTEs = 4 GiB of GART VA: enough for 3B-class models
+ * including tied-head packing and KV.  It sits above the VCN/PSP areas and
+ * before the dummy target inside the 32 MiB PSP VRAM window. */
+#define GCVM_DUMMY_OFF    0x01800000ULL
+#define GCVM_GART_SIZE    0x00800000U
 #define GCVM_GART_START   0x7fff00000000ULL
-#define GCVM_GART_END     0x7fff3fffffffULL
+#define GCVM_GART_END     0x7fffffffffffULL
 #define GCVM_PTE_FLAGS    (1ULL | (1ULL << 2) | (1ULL << 4) | (1ULL << 5) | \
                            (1ULL << 6) | (3ULL << 48))
 #define GCVM_PTE_SYS_FLAGS (GCVM_PTE_FLAGS | (1ULL << 1))
@@ -119,7 +118,7 @@ static const uint32_t _add3_code[] = {
 #define DYN_SHADER_OFF    0x700000ULL
 #define DYN_SHADER_SLOT   0x40000ULL
 #define DYN_SHADER_SLOTS  8u
-#define CP_RING_SIZE      0x8000U
+#define CP_RING_SIZE      0x10000U
 #define MES_RING_SIZE     0x8000U
 #define MES_EOP_SIZE      2048U
 #define MES_DOORBELL_0    0x00Bu
@@ -156,6 +155,9 @@ static uint32_t _gc0, _gc1;
 static int _state;
 static uint64_t _shader_mc, _add3_shader_mc, _copy_shader_mc, _karg_mc, _fence_mc;
 static uint32_t _ring_wptr;
+static uint32_t _staged_fence, _submitted_fence, _staged_wptr_before;
+static uint32_t _pipe_drain_wptr;
+static int32_t wait_staged_impl(void);
 static uint32_t _fence_seq;
 static uint64_t _fb_mc_base, _vram_pa_off;
 static uint32_t _mmhub1;
@@ -1103,7 +1105,8 @@ static uint32_t emit_sh1(volatile uint32_t *ring, uint32_t pos,
         uint32_t reg, uint32_t val) {
     return emit_sh_regs(ring, pos, reg, &val, 1);
 }
-static uint32_t emit_cache_flush(volatile uint32_t *ring, uint32_t pos) {
+static uint32_t emit_cache_flush_m(volatile uint32_t *ring, uint32_t pos,
+                                   uint32_t gcr) {
     ring[pos++] = 0xC0000000u | (0x58u << 8) | (6u << 16);
     ring[pos++] = 0;
     ring[pos++] = 0xffffffffu;
@@ -1111,8 +1114,30 @@ static uint32_t emit_cache_flush(volatile uint32_t *ring, uint32_t pos) {
     ring[pos++] = 0;
     ring[pos++] = 0;
     ring[pos++] = 0x0000000Au;
-    ring[pos++] = 0x0000C3B1u;
+    ring[pos++] = gcr;
     return pos;
+}
+static uint32_t emit_cache_flush(volatile uint32_t *ring, uint32_t pos) {
+    static uint32_t gcr = 0;
+    if(gcr == 0) {
+        gcr = 0xC3B1u;
+        const char *e = getenv("BSP_GCR");
+        if(e && e[0]) {
+            uint32_t v = 0;
+            if(e[0]=='0' && (e[1]=='x'||e[1]=='X')) e += 2;
+            while(*e) {
+                uint32_t d;
+                if(*e>='0'&&*e<='9') d = (uint32_t)(*e-'0');
+                else if(*e>='a'&&*e<='f') d = (uint32_t)(*e-'a'+10);
+                else if(*e>='A'&&*e<='F') d = (uint32_t)(*e-'A'+10);
+                else break;
+                v = (v << 4) | d;
+                e++;
+            }
+            if(v) gcr = v;
+        }
+    }
+    return emit_cache_flush_m(ring, pos, gcr);
 }
 static uint32_t emit_compute_state_l(volatile uint32_t *ring, uint32_t pos,
         uint64_t shader_mc, uint32_t rsrc1, uint32_t rsrc2, uint32_t rsrc3,
@@ -1165,6 +1190,18 @@ static uint32_t emit_dispatch_xyz(volatile uint32_t *ring, uint32_t pos,
     ring[pos++] = 0x0000A045u;
     return pos;
 }
+static uint32_t emit_partial_flush(volatile uint32_t *ring, uint32_t pos) {
+    static uint32_t ev = 0xffffffffu;
+    if(ev == 0xffffffffu) {
+        ev = 4u;
+        const char *e = getenv("BSP_EVT_IDX");
+        if(e && e[0]) ev = (uint32_t)atoi(e);
+    }
+    ring[pos++] = 0xC0000000u | (0x46u << 8) | (0u << 16);
+    ring[pos++] = 0x07u | ((ev & 7u) << 8);
+    return pos;
+}
+
 static uint32_t emit_release_fence(volatile uint32_t *ring, uint32_t pos,
         uint32_t value) {
     ring[pos++] = 0xC0000000u | (0x49u << 8) | (6u << 16);
@@ -1175,6 +1212,21 @@ static uint32_t emit_release_fence(volatile uint32_t *ring, uint32_t pos,
     ring[pos++] = value;
     ring[pos++] = 0;
     ring[pos++] = 0;
+    return pos;
+}
+
+/* PACKET3_WAIT_REG_MEM: the CP polls the fence word until it reaches
+ * `value` (>=, 32-bit compare) before processing the following packets.
+ * Gives strict in-order dispatch without a CPU round trip per kernel. */
+static uint32_t emit_wait_fence(volatile uint32_t *ring, uint32_t pos,
+        uint32_t value) {
+    ring[pos++] = 0xC0000000u | (0x3Cu << 8) | (5u << 16);
+    ring[pos++] = 0x15u; /* function=GE(5) | mem_space=1 (memory) */
+    ring[pos++] = (uint32_t)_fence_mc;
+    ring[pos++] = (uint32_t)(_fence_mc >> 32);
+    ring[pos++] = value;
+    ring[pos++] = 0xffffffffu;
+    ring[pos++] = 0x00000001u; /* poll interval */
     return pos;
 }
 
@@ -7245,6 +7297,30 @@ static void rlc_init_level(void) {
     usleep(100);
 }
 
+/* Stop a HQD (queue) left active by an earlier GPU user: a previous EwokOS
+ * process that exited without unmapping its queues, or the OS driver before
+ * us.  Reprogramming an active HQD (or overwriting its ring/MQD memory)
+ * leaves the CP KIQ/MES queue dead so every later doorbell is ignored and the
+ * caller times out with "kiq timeout" / "set_hw_rsrc failed". */
+static void hqd_deactivate(uint32_t me, uint32_t pipe) {
+    gc_grbm_select(me, pipe, 0, 0);
+    if(bsp_amdgpu_rreg(_gc0 + 0x1fabu) & 1u) {
+        bsp_amdgpu_wreg(_gc0 + 0x1fc1u, 1);
+        for(int i = 0; i < 10000; i++) {
+            if(!(bsp_amdgpu_rreg(_gc0 + 0x1fabu) & 1u))
+                break;
+            usleep(10);
+        }
+        bsp_amdgpu_wreg(_gc0 + 0x1fc1u, 0);
+    }
+    bsp_amdgpu_wreg(_gc0 + 0x1fabu, 0);
+    bsp_amdgpu_wreg(_gc0 + 0x1fdfu, 0);
+    bsp_amdgpu_wreg(_gc0 + 0x1fe0u, 0);
+    bsp_amdgpu_wreg(_gc0 + 0x1fb3u, 0);
+    gc_grbm_select(0, 0, 0, 0);
+    __sync_synchronize();
+}
+
 static int setup_queues(const void *data, uint32_t size) {
     volatile uint8_t *base = _vram;
     volatile uint32_t *kiq_ring =
@@ -7252,6 +7328,9 @@ static int setup_queues(const void *data, uint32_t size) {
     volatile uint32_t *kiq_mqd =
             (volatile uint32_t *)(base + COMP_KIQ_MQD_OFF);
     uint32_t kiq_db = (uint32_t)MES_DOORBELL_1 * 2u;
+    hqd_deactivate(3, 1);   /* KIQ */
+    hqd_deactivate(3, 0);   /* MES scheduler queue */
+    hqd_deactivate(1, 0);   /* compute queue */
     for(uint32_t i = 0; i < CP_RING_SIZE / 4u; i++)
         kiq_ring[i] = 0;
     for(uint32_t i = 0; i < 0x1000 / 4u; i++)
@@ -7867,6 +7946,7 @@ static int32_t fill_phys_impl(uint64_t phys, uint32_t bytes,
     uint64_t gva = gart_map_phys(phys, bytes);
     if(gva == 0)
         return -2;
+    if(_submitted_fence != 0 && wait_staged_impl() != 0) return -3;
     volatile uint32_t *ring = _comp_ring;
     volatile uint32_t *fence =
             (volatile uint32_t *)(_wb_va + MES_WB_FENCE);
@@ -7927,7 +8007,7 @@ int32_t bsp_amdgpu_gpu_fill_phys(uint64_t phys, uint32_t bytes,
 /* Upper bound of CP words one dispatch needs (state + dispatch + flushes +
  * end-of-pipeline event), and of the release-fence tail that closes a
  * submission. */
-#define LAUNCH_WORDS_MAX  80u
+#define LAUNCH_WORDS_MAX  96u
 #define SUBMIT_TAIL_WORDS 32u
 
 static int32_t add3_phys_impl(uint64_t a_phys, uint64_t b_phys,
@@ -7944,6 +8024,7 @@ static int32_t add3_phys_impl(uint64_t a_phys, uint64_t b_phys,
         gart_unmap_phys(gc);
         return -2;
     }
+    if(_submitted_fence != 0 && wait_staged_impl() != 0) return -3;
     volatile uint32_t *ring = _comp_ring;
     volatile uint32_t *fence =
             (volatile uint32_t *)(_wb_va + MES_WB_FENCE);
@@ -8036,6 +8117,7 @@ static int32_t copy_rect_phys_impl(uint64_t src_phys, uint32_t src_pitch,
         gart_unmap_phys(dgva);
         return -2;
     }
+    if(_submitted_fence != 0 && wait_staged_impl() != 0) return -3;
     volatile uint32_t *ring = _comp_ring;
     volatile uint32_t *fence =
             (volatile uint32_t *)(_wb_va + MES_WB_FENCE);
@@ -8206,6 +8288,8 @@ static int32_t launch_impl(const uint32_t* code, uint32_t code_words,
         return -1;
     if(karg_bytes > 512u || (karg_bytes != 0 && karg == NULL))
         return -1;
+    if(_submitted_fence != 0 && wait_staged_impl() != 0)
+        return -3;
     uint64_t shader_mc = resolve_shader_mc(code, code_words);
     if(shader_mc == 0)
         return -1;
@@ -8279,8 +8363,6 @@ int32_t bsp_amdgpu_gpu_launch(const uint32_t* code, uint32_t code_words,
  * after another, while the CPU gets the next submission ready in the
  * meantime.  Each staged dispatch gets its own karg slot: the previous kernel
  * may still be reading its arguments from the slot it was launched with. */
-static uint32_t _staged_fence, _submitted_fence;
-static uint32_t _staged_wptr_before;
 
 static int32_t launch_staged_impl(const bsp_amdgpu_gpu_launch_t* d,
         uint32_t flags) {
@@ -8298,10 +8380,23 @@ static int32_t launch_staged_impl(const bsp_amdgpu_gpu_launch_t* d,
         return -1;
     if(_staged_fence != 0)
         return -1;
+    {
+        const uint32_t ring_words = CP_RING_SIZE / 4u;
+        uint32_t used = _ring_wptr - _pipe_drain_wptr;
+        if(_submitted_fence != 0 &&
+                used + LAUNCH_WORDS_MAX + SUBMIT_TAIL_WORDS > ring_words) {
+            if(wait_staged_impl() != 0)
+                return -1;
+            _pipe_drain_wptr = _ring_wptr;
+        }
+    }
+    uint32_t code_n_before = _dyn_code_n;
     uint64_t shader_mc = resolve_shader_mc(d->code, d->code_words);
     if(shader_mc == 0)
         return -1;
+    const int code_added = (_dyn_code_n != code_n_before);
     uint32_t slot = alloc_karg_slot();
+    const int slot_wrapped = (slot == 0u);
     write_karg_slot(slot, d->karg, d->karg_bytes);
     volatile uint32_t *ring = _comp_ring;
     const uint32_t ring_words = CP_RING_SIZE / 4u;
@@ -8321,7 +8416,28 @@ static int32_t launch_staged_impl(const bsp_amdgpu_gpu_launch_t* d,
         off = 0;
     }
     uint32_t pos = off;
+    if(flags & BSP_LAUNCH_WAIT_PREV) {
+        if(_submitted_fence != 0)
+            pos = emit_wait_fence(ring, pos, _submitted_fence);
+    } else {
+        static int sync_mode = -1;
+        if(sync_mode < 0) {
+            const char *e = getenv("BSP_PARTIAL_SYNC");
+            const char *ns = getenv("BSP_NOSYNC");
+            if(ns && ns[0]) sync_mode = 0;
+            else if(e && e[0] == '0') sync_mode = 1;
+            else sync_mode = 2;
+        }
+        if(sync_mode == 2) {
+            pos = emit_partial_flush(ring, pos);
+        } else if(sync_mode == 0) {
+        } else if(_submitted_fence != 0) {
+            pos = emit_wait_fence(ring, pos, _submitted_fence);
+        }
+    }
     if(flags & BSP_LAUNCH_INVALIDATE)
+        pos = emit_cache_flush(ring, pos);
+    else if(code_added || slot_wrapped)
         pos = emit_cache_flush(ring, pos);
     pos = emit_compute_state_l(ring, pos, shader_mc,
             d->rsrc1, d->rsrc2, d->rsrc3,
@@ -8397,17 +8513,9 @@ static void cp_wptr_write_staged(uint32_t wptr) {
 static int32_t submit_staged_impl(void) {
     if(_staged_fence == 0)
         return -1;
-    volatile uint32_t *fence =
-            (volatile uint32_t *)(_wb_va + MES_WB_FENCE);
-    if(_submitted_fence != 0 &&
-            wait_fence_ge(fence, _submitted_fence, 5000) != 0) {
-        /* the previous dispatch never retired: drop the staged packets so a
-         * later submission cannot pick them up, and forget both fences */
-        _ring_wptr = _staged_wptr_before;
-        _staged_fence = 0;
-        _submitted_fence = 0;
-        return -3;
-    }
+    /* The ring packet stream carries an in-order WAIT_REG_MEM on the
+     * previous fence before each dispatch, so the CPU does not wait here:
+     * dispatches queue in the ring and the CP serializes them. */
     cp_wptr_write_staged(_ring_wptr);
     _submitted_fence = _staged_fence;
     _staged_fence = 0;
@@ -8422,6 +8530,7 @@ static int32_t wait_staged_impl(void) {
             (volatile uint32_t *)(_wb_va + MES_WB_FENCE);
     int32_t r = wait_fence_ge(fence, _submitted_fence, 5000);
     _submitted_fence = 0;
+    _pipe_drain_wptr = _ring_wptr;
     return r;
 }
 

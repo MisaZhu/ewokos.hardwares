@@ -160,6 +160,9 @@ typedef struct {
                                    * stale kernarg and never retire */
 #define BSP_LAUNCH_WRITEBACK  2u  /* write the caches back after it; only
                                    * needed before the CPU reads memory */
+#define BSP_LAUNCH_WAIT_PREV  4u  /* emit a CP WAIT_REG_MEM on the previous
+                                   * release fence before this dispatch;
+                                   * strict ordering for dependent waves */
 
 /* Stage one dispatch: packets and a release fence are written into the ring
  * but the CP write pointer stays put, so the kernel does not start yet.

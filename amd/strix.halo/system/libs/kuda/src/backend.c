@@ -16,8 +16,8 @@
 #include "gfx1151_kuda_image.h"
 #include <bsp/bsp_amdgpu_gpu.h>
 #include <ewoksys/klog.h>
-#include <ewoksys/shm.h>
-#include <sys/shm.h>
+#include <ewoksys/dma.h>
+#include <ewoksys/sys.h>
 #include <unistd.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -25,12 +25,11 @@
 #include <time.h>
 #include <fcntl.h>
 
-#define GFX_TOTAL_MEM ((uint64_t)3 << 30)
+#define GFX_TOTAL_MEM_FALLBACK ((uint64_t)8 << 30)
 #define GFX_MAX_KARG  512u
 
 struct gfx_pool {
     struct gfx_pool *next;
-    int shm_id;
     void *va;
     uint64_t phy;
     uint64_t gva;
@@ -54,8 +53,6 @@ struct gfx_ctx {
 };
 
 static void prof_dump(void);
-
-static uint32_t _shm_seq;
 
 static CUresult gfx_flush(void);
 static CUresult gfx_submit_batch(void);
@@ -86,35 +83,22 @@ static void gfx_dcache_sync(const void *base, size_t n)
 
 #define GFX_POOL_BYTES (32u * 1024u * 1024u)
 #define GFX_ALLOC_ALIGN 256u
-static int shm_alloc_phys(size_t bytes, int *id, void **va, uint64_t *phy)
+static int dma_alloc_phys(size_t bytes, void **va, uint64_t *phy)
 {
-    if (bytes == 0)
-        bytes = 1;
-    for (int attempt = 0; attempt < 32; attempt++) {
-        uint32_t key = 0x47504B00u ^ ((uint32_t)getpid() << 8) ^
-                       ((_shm_seq++) & 0xffu) ^ ((uint32_t)attempt << 20);
-        int sid = shmget((key_t)key, (int)bytes,
-                0666 | IPC_CREAT | IPC_EXCL |
-                (gfx_cacheable_pools() ? 0 : SHM_NOCACHE));
-        if (sid <= 0)
-            continue;
-        void *p = shmat(sid, NULL, 0);
-        if (p == NULL || p == (void *)-1) {
-            shmctl(sid, IPC_RMID, NULL);
-            continue;
-        }
-        ewokos_addr_t pa = shm_phy_addr(sid, (ewokos_addr_t)p);
-        if (pa == 0) {
-            shmdt(p);
-            shmctl(sid, IPC_RMID, NULL);
-            continue;
-        }
-        *id = sid;
-        *va = p;
-        *phy = (uint64_t)pa;
-        return 0;
+    if (bytes == 0 || bytes > (size_t)UINT32_MAX)
+        return -1;
+    ewokos_addr_t a = gfx_cacheable_pools() ?
+        dma_alloc_cached((uint32_t)bytes) : dma_alloc((uint32_t)bytes);
+    if (a == 0)
+        return -1;
+    ewokos_addr_t pa = dma_phy_addr(a);
+    if (pa == 0) {
+        dma_free(a);
+        return -1;
     }
-    return -1;
+    *va = (void *)(uintptr_t)a;
+    *phy = (uint64_t)pa;
+    return 0;
 }
 
 static int gfx_probe(void)
@@ -225,10 +209,23 @@ CUresult kuda_sim_module_load_image(CUmodule mod, const void *image, size_t size
     return KUDA_ERROR_NOT_SUPPORTED;
 }
 
+static uint64_t gfx_total_mem(void)
+{
+    static uint64_t total = 0;
+    if (total == 0) {
+        sys_info_t info;
+        if (sys_get_sys_info(&info) == 0 && info.sys_dma.size != 0)
+            total = (uint64_t)info.sys_dma.size;
+        else
+            total = GFX_TOTAL_MEM_FALLBACK;
+    }
+    return total;
+}
+
 static CUresult gfx_device_total_mem(CUdevice dev, size_t *bytes)
 {
     (void)dev;
-    *bytes = (size_t)GFX_TOTAL_MEM;
+    *bytes = (size_t)gfx_total_mem();
     return KUDA_SUCCESS;
 }
 
@@ -258,8 +255,7 @@ static CUresult gfx_ctx_destroy(CUcontext ctx)
         while (gc->pools) {
             struct gfx_pool *p = gc->pools;
             gc->pools = p->next;
-            if (p->va) shmdt(p->va);
-            if (p->shm_id > 0) shmctl(p->shm_id, IPC_RMID, NULL);
+            if (p->va) dma_free((ewokos_addr_t)(uintptr_t)p->va);
             free(p);
         }
         prof_dump();
@@ -348,7 +344,7 @@ static CUresult gfx_mem_alloc(CUcontext ctx, CUdeviceptr *dptr, size_t bytes)
         size_t psize = aligned > GFX_POOL_BYTES ? aligned : GFX_POOL_BYTES;
         p = (struct gfx_pool *)calloc(1, sizeof(*p));
         if (!p) { free(a); return KUDA_ERROR_OUT_OF_MEMORY; }
-        if (shm_alloc_phys(psize, &p->shm_id, &p->va, &p->phy) != 0) {
+        if (dma_alloc_phys(psize, &p->va, &p->phy) != 0) {
             slog("kuda: gfx1151 pool alloc failed bytes=%zu used=%zu\n", psize, gc->used);
             free(p); free(a);
             return KUDA_ERROR_OUT_OF_MEMORY;
@@ -424,7 +420,7 @@ static CUresult gfx_mem_free(CUcontext ctx, CUdeviceptr dptr)
 static CUresult gfx_mem_info(CUcontext ctx, size_t *free_bytes, size_t *total)
 {
     struct gfx_ctx *gc = (struct gfx_ctx *)ctx->be_priv;
-    *total = (size_t)GFX_TOTAL_MEM;
+    *total = (size_t)gfx_total_mem();
     *free_bytes = *total - gc->used;
     return KUDA_SUCCESS;
 }
@@ -539,7 +535,15 @@ struct gfx_pending {
     uint8_t karg[GFX_MAX_KARG];
     uint64_t mapped[GFX1151_KUDA_MAX_PARAMS];
     uint32_t nmapped;
+    int strict;
 };
+static int _strict_order;
+static int _strict_managed;
+void kuSetStrictOrder(int on)
+{
+    _strict_order = on ? 1 : 0;
+    _strict_managed = 1;
+}
 
 static struct gfx_pending _pend[GFX_PEND_MAX];
 static uint32_t _pend_n;
@@ -551,7 +555,7 @@ static CUresult gfx_submit_batch(void)
     /* Cap the in-flight window to what fits the 32 KiB CP ring with margin
      * (each staged packet can reach ~69 words / 276 B including the initial
      * constant-state block). */
-    const uint32_t max_inflight = 96u;
+    const uint32_t max_inflight = 2048u;
     if (_inflight + _pend_n > max_inflight) {
         int32_t wrc = bsp_amdgpu_gpu_wait_staged();
         if (wrc != 0) {
@@ -562,12 +566,17 @@ static CUresult gfx_submit_batch(void)
     }
     int32_t rc = 0;
     for (uint32_t i = 0; i < _pend_n && rc == 0; i++) {
-        /* Every dispatch needs its own cache writeback/invalidate and
-         * release barrier: the CPU writes each kernarg slot while the CP is
-         * already consuming the batch, and same-queue kernels may overlap.
-         * A batch-leading flush alone leaves later slots and kernel outputs
-         * stale (prefill nondeterminism, long decode launch failures). */
-        uint32_t flags = BSP_LAUNCH_INVALIDATE | BSP_LAUNCH_WRITEBACK;
+        /* Strict launches (batch prefill) flush and wait on the previous
+         * release fence: without both, async prefill reads stale kernarg
+         * slots or overlapping kernel outputs and drifts.  Decode launches
+         * after DenseEngine clears strict order stay byte-identical while
+         * skipping the per-dispatch ACQUIRE_MEM; KLLM_DECODE_INV restores
+         * the old full-flush behavior. */
+        uint32_t flags = 0;
+        if (_pend[i].strict)
+            flags = BSP_LAUNCH_INVALIDATE | BSP_LAUNCH_WAIT_PREV;
+        else if (!_strict_managed || getenv("KLLM_DECODE_INV"))
+            flags = BSP_LAUNCH_INVALIDATE;
         rc = bsp_amdgpu_gpu_launch_staged(&_pend[i].desc, flags);
         if (rc == 0)
             rc = bsp_amdgpu_gpu_submit_staged();
@@ -812,6 +821,7 @@ static CUresult gfx_launch(CUcontext ctx, CUfunction f, const struct kuda_launch
     CUresult r = gfx_prepare(ctx, f, cfg, p);
     if (r != KUDA_SUCCESS)
         return r;
+    p->strict = _strict_order;
     _pend_n++;
     if (_pend_n >= pend_max())
         return gfx_submit_batch();
@@ -820,7 +830,8 @@ static CUresult gfx_launch(CUcontext ctx, CUfunction f, const struct kuda_launch
 
 static size_t total_mem_avail(struct gfx_ctx *gc)
 {
-    return (size_t)GFX_TOTAL_MEM > gc->used ? (size_t)GFX_TOTAL_MEM - gc->used : 0;
+    const uint64_t cap = gfx_total_mem();
+    return cap > gc->used ? (size_t)(cap - gc->used) : 0;
 }
 
 static CUresult gfx_stream_nop(CUstream s) { (void)s; return KUDA_SUCCESS; }
