@@ -72,6 +72,7 @@ basic_sys: kernel_heads ewok_heads platform_headers
 	$(MAKE) -C $(M4_SYSTEM)/drivers/wlan
 	$(MAKE) -C $(M4_SYSTEM)/drivers/m4soundd
 	$(MAKE) -C $(M4_SYSTEM)/drivers/m4avdd
+	$(MAKE) -C $(M4_DIR)/bin/dvfsprobe
 	$(MAKE) -C $(SKU_SYSTEM)/drivers/mtphid
 	$(MAKE) -C $(SKU_SYSTEM)/drivers/kbdlightd
 	$(MAKE) -C $(SYS_ROOT_DIR)/network HW=$(HW) ARCH=$(ARCH)

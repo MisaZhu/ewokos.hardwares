@@ -12,6 +12,10 @@
 # run with no one feeding WD1, so a slow monitor HPD reset the SoC back to macOS.
 @/bin/splash -m "start /dev/power0" -p 10
 @/bin/ipcserv /drivers/macmini.m4/powerd /dev/power0
+# Raise the P-cluster from the firmware default P-state (~2.1GHz) to the
+# max requested state; the DVFS hardware clamps to what thermals/power
+# allow.  Without this the whole desktop runs at half the core frequency.
+@/bin/dvfsprobe set 18
 @/bin/ipcserv /drivers/macmini.m4/wland /dev/wl0
 @/bin/ipcserv /drivers/netd /dev/net0 /dev/wl0
 
