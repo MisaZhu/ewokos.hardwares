@@ -60,6 +60,12 @@ int32_t bsp_g2d_fill(uint32_t* argb, ewokos_addr_t argb_phy, int32_t argb_w, int
 int32_t bsp_g2d_fill_alpha(uint32_t* argb, ewokos_addr_t argb_phy, int32_t argb_w, int32_t argb_h,
 			int32_t x, int32_t y, int32_t w, int32_t h, uint32_t color);
 
+/* GPU raw clear/clean: overwrite the clipped rect with color verbatim (no
+   alpha blending).  GPU-only; returns failure when the GPU path cannot run. */
+#define BSP_HAS_G2D_CLEAN 1
+int32_t bsp_g2d_clean(uint32_t* argb, ewokos_addr_t argb_phy, int32_t argb_w, int32_t argb_h,
+			int32_t x, int32_t y, int32_t w, int32_t h, uint32_t color);
+
 /* solid/alpha filled triangle (x1,y1)-(x2,y2)-(x3,y3) rasterized into the
    buffer with the same scanline fill as the software reference (sort-by-Y,
    two-slope edge walk), each span clipped to the buffer bounds. color

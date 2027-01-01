@@ -20,6 +20,7 @@
  *
  * DISPATCH (see adreno_2d.c and adreno_3d.c):
  *   - bsp_g2d_fill        -> A2D opaque fill; compute fractional-alpha fill
+ *   - bsp_g2d_clean       -> compute raw fill (arbitrary packed widths)
  *   - bsp_g2d_blt         -> A2D copy / exact nearest compute scale
  *   - bsp_g2d_blt_alpha   -> exact straight-alpha compute blend
  *   - bsp_g2d_scale_to    -> exact Q15 nearest compute scale
@@ -187,6 +188,21 @@ int32_t bsp_g2d_fill_alpha(uint32_t* argb, ewokos_addr_t argb_phy, int32_t argb_
 	return bsp_g2d_fill(argb, argb_phy, argb_w, argb_h, x, y, w, h, color);
 }
 
+/* Raw clean: overwrite the rect verbatim, no blending. The compute raster
+   kernel stores the color as-is when a==0xff and indexes packed rows, so
+   unlike the A2D fill it works at arbitrary widths (drag-resized windows).
+   A fractional alpha would blend in that kernel: decline so the client
+   replays an exact CPU clean. */
+int32_t bsp_g2d_clean(uint32_t* argb, ewokos_addr_t argb_phy, int32_t argb_w, int32_t argb_h,
+			int32_t x, int32_t y, int32_t w, int32_t h, uint32_t color) {
+	(void)argb;
+	if (!adreno_2d_available())
+		return G2D_ERR_NOT_SUPPORTED;
+	if (!gpu_buf_ok(argb_phy) || ((color >> 24) & 0xffu) != 0xffu)
+		return G2D_ERR_FAILED;
+	return a2d_result(adreno_compute_fill_alpha(argb_phy, argb_w, argb_h, x, y, w, h, color));
+}
+
 int32_t bsp_g2d_fill_triangle(uint32_t* argb, ewokos_addr_t argb_phy, int32_t argb_w, int32_t argb_h,
 			int32_t x1, int32_t y1, int32_t x2, int32_t y2, int32_t x3, int32_t y3, uint32_t color) {
 	(void)argb; (void)argb_phy;(void)argb_w; (void)argb_h;
@@ -206,7 +222,11 @@ int32_t bsp_g2d_blt(uint32_t* argb_src, ewokos_addr_t src_phy, int32_t src_w, in
 		return G2D_ERR_NOT_SUPPORTED;
 	if (!gpu_buf_ok(src_phy) || !gpu_buf_ok(dst_phy))
 		return G2D_ERR_FAILED;
-	if (sw != dw || sh != dh)
+	/* The A2D copy needs a %64 pitch on both surfaces; an equal-size copy
+	   at a packed unaligned width (drag-resized window) takes the compute
+	   kernel (arbitrary packed widths) instead of declining to a CPU copy
+	   over NOCACHE shm. */
+	if (sw != dw || sh != dh || (src_w & 15) || (dst_w & 15))
 		return a2d_result(adreno_compute_scale(src_phy, src_w, src_h,
 			sx, sy, sw, sh, dst_phy, dst_w, dst_h, dx, dy, dw, dh, 0));
 	return a2d_result(adreno_2d_copy(src_phy, src_w, src_h, (uint32_t)src_w * 4u,
