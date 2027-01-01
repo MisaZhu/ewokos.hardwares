@@ -12,6 +12,7 @@
  */
 #include <usb/bsp_usb.h>
 #include <arch/bcm283x/dwc2.h>
+#include <ewoksys/usbnet.h>
 #include <stdlib.h>
 #include <stdint.h>
 #include <stdbool.h>
@@ -84,6 +85,32 @@ static bool _fs_only_sticky = false;
 #define BSP_USB_HS_TXERR_LATCH 3u
 static uint32_t _hs_txerr_streak = 0;
 
+/* CDC-ECM network state (see the net section at the bottom): declared here
+   because the re-init / fs-only teardown paths above must drop it too */
+#define NET_FRAME_MAX 1514u
+#define NET_RX_SLOTS 4
+
+typedef struct {
+    bool claimed;
+    bsp_usb_dev_t* dev;
+    uint8_t ep_in;   /* endpoint addresses (with USB_ENDPOINT_IN on ep_in) */
+    uint8_t ep_out;
+    uint16_t mps_in;
+    uint16_t mps_out;
+    uint8_t toggle_in;
+    uint8_t toggle_out;
+    uint8_t mac[6];
+    uint16_t mtu;
+    /* small RX ring: POLL/RX drain the bulk-IN endpoint into it so the
+       IPC worker never waits on the wire longer than one short try */
+    uint8_t rx_buf[NET_RX_SLOTS][NET_FRAME_MAX];
+    uint16_t rx_len[NET_RX_SLOTS];
+    int rx_head;   /* next slot to pop */
+    int rx_count;
+} usb_net_t;
+
+static usb_net_t _net;
+
 static const char* _xfer_stage_name(uint32_t stage) {
     switch (stage) {
     case DWC2_XFER_STAGE_SETUP:  return "setup";
@@ -128,6 +155,7 @@ int bsp_usb_reinit(void) {
     /* a re-init drops every device: the controller forgets all addresses,
        so the policy layer must re-enumerate the tree from scratch */
     memset(_devs, 0, sizeof(_devs));
+    memset(&_net, 0, sizeof(_net));
     _next_address = 2;
     _prev_connected = false;
     _reset_fail_streak = 0;
@@ -258,6 +286,7 @@ bsp_usb_dev_t* bsp_usb_device_attach(int root_port, int speed,
            The policy layer sees this as an unreachable hub, drops its tree
            and re-walks from the root, which now comes up at full speed. */
         memset(_devs, 0, sizeof(_devs));
+        memset(&_net, 0, sizeof(_net));
         _next_address = 2;
         _reset_fail_streak = 0;
         _pending_hs = false;
@@ -968,4 +997,339 @@ int bsp_usb_bt_cntl(vdevice_t* vdev, int from_pid, int cmd,
     (void)in;
     (void)out;
     return -1;
+}
+
+/* ---------------- CDC Ethernet (ECM) network ----------------
+ * Claims the first CDC-ECM function (QEMU usb-net on the raspi machines;
+ * real boards could hang the same class of adapter off the root port).
+ * The notification interrupt endpoint is deliberately not served: the
+ * link is treated as always-up while claimed, frames move over the bulk
+ * pair, and a board net driver (usbnetd) re-publishes them on /dev/eth0
+ * through USBNET_CMD_* dev_cntl. */
+
+/* a full frame is up to 24 bulk packets and the dwc2 core schedules them
+   across USB frames (~1ms each), so a short try times out mid-frame and
+   leaves the endpoint desynced. Empty endpoints NAK on the first poll,
+   so a generous ceiling costs nothing when there is no data. */
+#define NET_RX_TRY_TIMEOUT_MS 100u
+#define NET_TX_TIMEOUT_MS 100u
+
+#define CDC_CLASS_COMM 0x02u
+#define CDC_SUBCLASS_ECM 0x06u
+#define CDC_CLASS_DATA 0x0Au
+#define CDC_FUNC_UNION 0x06u
+#define CDC_FUNC_ETHERNET 0x0Fu
+#define CDC_REQ_SET_ETHERNET_PACKET_FILTER 0x43u
+#define USB_DESC_STRING 0x03u
+
+static void net_rx_push(const uint8_t* frame, uint32_t len) {
+    int slot = (_net.rx_head + _net.rx_count) % NET_RX_SLOTS;
+    memcpy(_net.rx_buf[slot], frame, len);
+    _net.rx_len[slot] = (uint16_t)len;
+    _net.rx_count++;
+}
+
+/* try to land up to `tries` frames; a NAK (no data) ends the drain */
+static void net_rx_drain(int tries) {
+    uint8_t frame[NET_FRAME_MAX];
+    while (_net.rx_count < NET_RX_SLOTS && tries-- > 0) {
+        int ret = dwc2_bulk_xfer(true, _net.dev->addr, _net.dev->low_speed,
+                _net.ep_in & 0x0Fu, _net.mps_in, &_net.toggle_in,
+                frame, NET_FRAME_MAX, NET_RX_TRY_TIMEOUT_MS);
+        if (ret <= 0) {
+            break;
+        }
+        net_rx_push(frame, (uint32_t)ret);
+    }
+}
+
+static int net_tx(const uint8_t* frame, uint32_t len) {
+    int ret = dwc2_bulk_xfer(false, _net.dev->addr, _net.dev->low_speed,
+            _net.ep_out & 0x0Fu, _net.mps_out, &_net.toggle_out,
+            (void*)frame, len, NET_TX_TIMEOUT_MS);
+    if (ret != (int)len) {
+        return -1;
+    }
+    /* a frame that is an exact multiple of the packet size needs a ZLP
+       to tell the device the transfer is over (QEMU usb-net flushes the
+       frame on the short packet or the ZLP, never on the full one) */
+    if (_net.mps_out != 0 && (len % _net.mps_out) == 0) {
+        ret = dwc2_bulk_xfer(false, _net.dev->addr, _net.dev->low_speed,
+                _net.ep_out & 0x0Fu, _net.mps_out, &_net.toggle_out,
+                (void*)frame, 0, NET_TX_TIMEOUT_MS);
+        if (ret < 0) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static int net_hexval(uint8_t c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+/* the ECM iMACAddress string is 12 hex digits (UTF-16LE in the descriptor) */
+static int net_read_mac(bsp_usb_dev_t* dev, uint8_t str_idx, uint8_t* mac) {
+    uint8_t buf[64];
+    usb_setup_pkt_t setup;
+    int ret;
+
+    if (str_idx == 0) {
+        return -1;
+    }
+    memset(&setup, 0, sizeof(setup));
+    setup.bmRequestType = USB_REQTYPE_STD_IN;
+    setup.bRequest = USB_REQ_GET_DESCRIPTOR;
+    setup.wValue = (uint16_t)((USB_DESC_STRING << 8) | str_idx);
+    setup.wIndex = 0x0409; /* US English */
+    setup.wLength = sizeof(buf);
+    memset(buf, 0, sizeof(buf));
+    ret = bsp_usb_control_xfer(dev, &setup, buf, true);
+    if (ret < 4 || buf[1] != USB_DESC_STRING) {
+        return -1;
+    }
+    for (int i = 0; i < 6; ++i) {
+        int hi = net_hexval(buf[2 + i * 4]);
+        int lo = net_hexval(buf[4 + i * 4]);
+        if (hi < 0 || lo < 0) {
+            return -1;
+        }
+        mac[i] = (uint8_t)((hi << 4) | lo);
+    }
+    return 0;
+}
+
+/* pass 1: the ECM control interface and its functional descriptors
+   (union -> data interface, ethernet -> MAC string index + MTU) */
+static int net_find_ecm(const uint8_t* cfg, int cfg_len, uint8_t* ctrl_iface,
+        uint8_t* data_iface, uint8_t* mac_str_idx, uint16_t* mtu) {
+    const usb_iface_desc_t* cur_iface = NULL;
+
+    *ctrl_iface = 0xFFu;
+    *data_iface = 0xFFu;
+    *mac_str_idx = 0;
+    *mtu = 1500;
+    for (int off = 0; off + 2 <= cfg_len; ) {
+        uint8_t len = cfg[off];
+        uint8_t type = cfg[off + 1];
+        if (len < 2 || off + len > cfg_len) {
+            break;
+        }
+        if (type == USB_DESC_INTERFACE && len >= sizeof(usb_iface_desc_t)) {
+            cur_iface = (const usb_iface_desc_t*)(cfg + off);
+            if (cur_iface->bInterfaceClass == CDC_CLASS_COMM &&
+                    cur_iface->bInterfaceSubClass == CDC_SUBCLASS_ECM) {
+                *ctrl_iface = cur_iface->bInterfaceNumber;
+            }
+        }
+        else if (type == USB_DESC_CS_INTERFACE && cur_iface != NULL &&
+                *ctrl_iface != 0xFFu &&
+                cur_iface->bInterfaceNumber == *ctrl_iface && len >= 3) {
+            uint8_t sub = cfg[off + 2];
+            if (sub == CDC_FUNC_UNION && len >= 5) {
+                *data_iface = cfg[off + 4]; /* first slave interface */
+            }
+            else if (sub == CDC_FUNC_ETHERNET && len >= 13) {
+                *mac_str_idx = cfg[off + 3];
+                *mtu = (uint16_t)(cfg[off + 8] | (cfg[off + 9] << 8));
+            }
+        }
+        off += len;
+    }
+    return (*ctrl_iface != 0xFFu && *data_iface != 0xFFu) ? 0 : -1;
+}
+
+int bsp_usb_net_probe(bsp_usb_dev_t* dev, const uint8_t* cfg, int cfg_len) {
+    uint8_t ctrl_iface, data_iface, mac_str_idx;
+    uint16_t mtu;
+    uint8_t data_alt = 0, ep_in = 0, ep_out = 0;
+    uint16_t mps_in = 0, mps_out = 0;
+    const usb_iface_desc_t* cur_iface = NULL;
+    usb_setup_pkt_t setup;
+    uint8_t mac[6];
+    uint8_t alt_cfg[256];
+
+    if (dev == NULL || cfg == NULL || _net.claimed) {
+        return -1;
+    }
+
+    if (net_find_ecm(cfg, cfg_len, &ctrl_iface, &data_iface,
+            &mac_str_idx, &mtu) != 0) {
+        /* QEMU usb-net lists RNDIS first (config value 2) and CDC-ECM
+           second (config value 1); usbhostd selected the first descriptor.
+           Fetch config index 1 and switch the device over if it is ECM. */
+        uint8_t head[9];
+        memset(&setup, 0, sizeof(setup));
+        setup.bmRequestType = USB_REQTYPE_STD_IN;
+        setup.bRequest = USB_REQ_GET_DESCRIPTOR;
+        setup.wValue = (uint16_t)((USB_DESC_CONFIG << 8) | 1);
+        setup.wLength = sizeof(head);
+        if (bsp_usb_control_xfer(dev, &setup, head, true) < (int)sizeof(head) ||
+                head[1] != USB_DESC_CONFIG) {
+            return -1;
+        }
+        uint16_t total = (uint16_t)(head[2] | (head[3] << 8));
+        if (total < 9 || total > sizeof(alt_cfg)) {
+            return -1;
+        }
+        setup.wLength = total;
+        if (bsp_usb_control_xfer(dev, &setup, alt_cfg, true) < (int)total ||
+                net_find_ecm(alt_cfg, total, &ctrl_iface, &data_iface,
+                    &mac_str_idx, &mtu) != 0) {
+            return -1;
+        }
+        memset(&setup, 0, sizeof(setup));
+        setup.bmRequestType = USB_REQTYPE_STD_OUT;
+        setup.bRequest = USB_REQ_SET_CONFIGURATION;
+        setup.wValue = alt_cfg[5];
+        if (bsp_usb_control_xfer(dev, &setup, NULL, false) < 0) {
+            slog("bsp_usb: net set_configuration(%u) failed addr=%u\n",
+                    alt_cfg[5], dev->addr);
+            return -1;
+        }
+        slog("bsp_usb: net switched to ECM config %u addr=%u\n",
+                alt_cfg[5], dev->addr);
+        cfg = alt_cfg;
+        cfg_len = total;
+    }
+
+    /* pass 2: the data-interface alt setting that carries the bulk pair
+       (alt 0 has no endpoints; endpoints belong to the interface
+       descriptor immediately preceding them) */
+    cur_iface = NULL;
+    for (int off = 0; off + 2 <= cfg_len; ) {
+        uint8_t len = cfg[off];
+        uint8_t type = cfg[off + 1];
+        if (len < 2 || off + len > cfg_len) {
+            break;
+        }
+        if (type == USB_DESC_INTERFACE && len >= sizeof(usb_iface_desc_t)) {
+            cur_iface = (const usb_iface_desc_t*)(cfg + off);
+            ep_in = 0;
+            ep_out = 0;
+            if (cur_iface->bInterfaceClass == CDC_CLASS_DATA &&
+                    cur_iface->bInterfaceNumber == data_iface &&
+                    cur_iface->bAlternateSetting != 0) {
+                data_alt = cur_iface->bAlternateSetting;
+            }
+        }
+        else if (type == USB_DESC_ENDPOINT && cur_iface != NULL &&
+                len >= sizeof(usb_ep_desc_t) &&
+                cur_iface->bInterfaceClass == CDC_CLASS_DATA &&
+                cur_iface->bInterfaceNumber == data_iface &&
+                cur_iface->bAlternateSetting == data_alt && data_alt != 0) {
+            const usb_ep_desc_t* ep = (const usb_ep_desc_t*)(cfg + off);
+            if ((ep->bmAttributes & 0x3u) == USB_ENDPOINT_XFER_BULK) {
+                if ((ep->bEndpointAddress & USB_ENDPOINT_IN) != 0) {
+                    ep_in = ep->bEndpointAddress;
+                    mps_in = (uint16_t)(ep->wMaxPacketSize & 0x07FFu);
+                }
+                else {
+                    ep_out = ep->bEndpointAddress;
+                    mps_out = (uint16_t)(ep->wMaxPacketSize & 0x07FFu);
+                }
+            }
+        }
+        off += len;
+    }
+    if (data_alt == 0 || ep_in == 0 || ep_out == 0) {
+        return -1;
+    }
+
+    /* select the data alt setting, then read the MAC and open the filter */
+    memset(&setup, 0, sizeof(setup));
+    setup.bmRequestType = USB_REQTYPE_STD_IFACE_OUT;
+    setup.bRequest = USB_REQ_SET_INTERFACE;
+    setup.wValue = data_alt;
+    setup.wIndex = data_iface;
+    if (bsp_usb_control_xfer(dev, &setup, NULL, false) < 0) {
+        slog("bsp_usb: net set_interface failed addr=%u\n", dev->addr);
+        return -1;
+    }
+    if (net_read_mac(dev, mac_str_idx, mac) != 0) {
+        slog("bsp_usb: net mac string read failed addr=%u\n", dev->addr);
+        return -1;
+    }
+    memset(&setup, 0, sizeof(setup));
+    setup.bmRequestType = USB_REQTYPE_CLASS_IFACE_OUT;
+    setup.bRequest = CDC_REQ_SET_ETHERNET_PACKET_FILTER;
+    /* promiscuous | all-multicast | directed | broadcast */
+    setup.wValue = 0x0Fu;
+    setup.wIndex = ctrl_iface;
+    if (bsp_usb_control_xfer(dev, &setup, NULL, false) < 0) {
+        slog("bsp_usb: net packet filter failed addr=%u\n", dev->addr);
+        return -1;
+    }
+
+    memset(&_net, 0, sizeof(_net));
+    _net.claimed = true;
+    _net.dev = dev;
+    _net.ep_in = ep_in;
+    _net.ep_out = ep_out;
+    _net.mps_in = mps_in == 0 ? 64 : mps_in;
+    _net.mps_out = mps_out == 0 ? 64 : mps_out;
+    memcpy(_net.mac, mac, 6);
+    _net.mtu = mtu == 0 ? 1500 : mtu;
+    slog("bsp_usb: net attached addr=%u mac=%02x:%02x:%02x:%02x:%02x:%02x "
+            "ep_in=%02x ep_out=%02x mtu=%u\n", dev->addr,
+            mac[0], mac[1], mac[2], mac[3], mac[4], mac[5],
+            ep_in, ep_out, _net.mtu);
+    return 0;
+}
+
+void bsp_usb_net_detach(bsp_usb_dev_t* dev) {
+    if (!_net.claimed || _net.dev != dev) {
+        return;
+    }
+    slog("bsp_usb: net detached addr=%u\n", _net.dev->addr);
+    memset(&_net, 0, sizeof(_net));
+}
+
+int bsp_usb_net_cntl(vdevice_t* vdev, int from_pid, int cmd,
+        proto_t* in, proto_t* out) {
+    (void)vdev;
+    (void)from_pid;
+
+    switch (cmd) {
+    case USBNET_CMD_INFO:
+        PF->addi(out, _net.claimed ? 1 : 0);
+        PF->add(out, _net.mac, sizeof(_net.mac));
+        PF->addi(out, _net.mtu);
+        return 0;
+    case USBNET_CMD_POLL:
+        if (_net.claimed) {
+            net_rx_drain(2);
+        }
+        PF->addi(out, _net.rx_count);
+        PF->addi(out, _net.claimed ? 1 : 0);
+        return 0;
+    case USBNET_CMD_RX:
+        if (!_net.claimed) {
+            return 0;
+        }
+        if (_net.rx_count == 0) {
+            net_rx_drain(1);
+        }
+        if (_net.rx_count == 0) {
+            return 0; /* empty blob: no frame pending */
+        }
+        PF->add(out, _net.rx_buf[_net.rx_head], _net.rx_len[_net.rx_head]);
+        _net.rx_head = (_net.rx_head + 1) % NET_RX_SLOTS;
+        _net.rx_count--;
+        return 0;
+    case USBNET_CMD_TX: {
+        int32_t sz = 0;
+        void* data = proto_read(in, &sz);
+        if (!_net.claimed || data == NULL || sz < 14 ||
+                (uint32_t)sz > NET_FRAME_MAX) {
+            return -1;
+        }
+        return net_tx((const uint8_t*)data, (uint32_t)sz);
+    }
+    default:
+        return -1;
+    }
 }

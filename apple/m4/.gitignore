@@ -1,7 +1,13 @@
-# Build outputs for the Apple M4 family: everything lands in the per-SKU
-# build trees (kernel/efi objects, initramfs staging, final rootfs).
+# Build outputs for the Apple M4 family: kernel/efi images land in kernel/
+# and efi/ themselves (kernel*.bin/elf/asm are covered by hardwares/.gitignore);
+# per-SKU build trees keep the system module objects and final rootfs.
 /skus/*/build/
 /skus/*/build_aarch64/
+/efi/BOOTAA64.EFI
+/efi/KERNEL.BIN
+/efi/INITRAMFS.IMG
+/efi/obj/
+/efi/initramfs/
 /firmware/
 __pycache__/
 *.pyc

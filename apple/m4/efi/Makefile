@@ -1,7 +1,9 @@
 # Apple M4 family UEFI loader / bootstrap initramfs build, shared by both
 # SKUs.  Select the board with SKU=macmini|macbookpro (or HW=macmini.m4|
 # macbookpro.m4); main.c carries the board differences behind
-# APPLE_M4_MACBOOKPRO.  Outputs land in skus/<sku>/build/efi/.
+# APPLE_M4_MACBOOKPRO.  Outputs land right here in efi/ (loader objects stay
+# SKU-keyed in obj/$(SKU)); the bundle reflects the last-built SKU, so build
+# kernel and efi back-to-back with the same SKU.
 #
 # Toolchain: aarch64-none-elf-gcc in PATH.
 #   loader    -> BOOTAA64.EFI (reads \EFI\EWOKOS\KERNEL.BIN + INITRAMFS.IMG)
@@ -18,10 +20,15 @@ LOADER_CFLAGS = -ffreestanding -fno-stack-protector -fno-stack-check \
 	-O2 -Wall -Wextra -I. -I$(SKU_INC_DIR) $(SKU_CFLAGS)
 LOADER_LDFLAGS = -T linker.ld -e efi_main
 
-KERNEL_INPUT ?= $(SKU_BUILD)/kernel/kernel.bin
-SYSTEM_ROOT = $(SKU_DIR)/build_$(ARCH)
-EFI_OUT = $(SKU_BUILD)/efi
-OBJDIR = $(SKU_OBJ_ROOT)/efi
+KERNEL_INPUT ?= ../kernel/kernel.bin
+# System rootfs: the SKU `final` staging dir when present, otherwise the
+# direct basic_sys/desktop_sys output under system/build_aarch64/$(HW)/rootfs.
+# Keep the nested $(if)/$(firstword) on one line: macOS make 3.81 misparses
+# backslash continuations inside nested function calls.
+SYSTEM_ROOT_CANDIDATES = $(wildcard $(SKU_DIR)/build_$(ARCH)) $(wildcard $(SYS_ROOT_DIR)/build_$(ARCH)/$(HW)/rootfs)
+SYSTEM_ROOT ?= $(if $(firstword $(SYSTEM_ROOT_CANDIDATES)),$(firstword $(SYSTEM_ROOT_CANDIDATES)),$(SKU_DIR)/build_$(ARCH))
+EFI_OUT = .
+OBJDIR = obj/$(SKU)
 RAMFS_STAGING = $(EFI_OUT)/initramfs
 INITRAMFS_MB ?= 16
 INITRAMFS_IMAGE = $(EFI_OUT)/INITRAMFS.IMG
@@ -55,7 +62,6 @@ kernel: $(KERNEL_BIN)
 initramfs: $(INITRAMFS_IMAGE)
 
 $(BOOTAA64): $(OBJDIR)/loader.elf mkpefi.py
-	@mkdir -p $(dir $@)
 	python3 mkpefi.py $< $@ 10
 
 $(OBJDIR)/loader.elf: $(OBJDIR)/main.o linker.ld
@@ -68,14 +74,12 @@ $(OBJDIR)/main.o: main.c efi.h \
 	$(CC) $(LOADER_CFLAGS) -c $< -o $@
 
 $(KERNEL_BIN): FORCE
-	@mkdir -p $(dir $@)
 	@if [ ! -f "$(KERNEL_INPUT)" ]; then \
 		echo "ERROR: missing $(KERNEL_INPUT) (build kernel first)"; exit 1; \
 	fi
 	cp -p "$(KERNEL_INPUT)" "$@"
 
 $(INITRAMFS_IMAGE): FORCE
-	@mkdir -p $(dir $@)
 	@missing=0; for f in $(BOOTSTRAP_FILES); do \
 		if [ ! -f "$$f" ]; then echo "ERROR: missing system output $$f"; missing=1; fi; \
 	done; if [ $$missing -ne 0 ]; then \
@@ -106,6 +110,7 @@ $(INITRAMFS_IMAGE): FORCE
 	@echo "==== $(INITRAMFS_IMAGE) created from prebuilt kernel/system outputs (bootstrap) ===="
 
 clean:
-	rm -rf $(EFI_OUT) $(OBJDIR)
+	rm -f $(BOOTAA64) $(KERNEL_BIN) $(INITRAMFS_IMAGE)
+	rm -rf obj $(RAMFS_STAGING)
 
 FORCE:

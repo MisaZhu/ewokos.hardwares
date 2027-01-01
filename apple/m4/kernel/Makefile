@@ -1,7 +1,8 @@
 # Apple M4 family kernel build, shared by both SKUs.
 # Select the board with SKU=macmini|macbookpro (or HW=macmini.m4|macbookpro.m4);
 # objects are keyed by MACHINE ($(HW) + variant) so the two boards never
-# share a .o, and the images land in skus/<sku>/build/kernel/.
+# share a .o, and the images land right here in kernel/ (the last-built SKU
+# owns kernel.bin; build kernel and efi back-to-back with the same SKU).
 include ../skus/sku.mk
 # The kernel is freestanding: drop the userspace SDK flags that the SKU
 # make.inc appends for system modules.  config.mk, make.bsp and the platform
@@ -17,7 +18,7 @@ LDS = mkos.lds.S
 
 CFLAGS += -I$(SKU_INC_DIR) $(SKU_CFLAGS)
 
-KERNEL_OUT = ../skus/$(SKU)/build/kernel
+KERNEL_OUT = .
 OS_IMG = $(KERNEL_OUT)/kernel$(KERNEL_VARIANT).bin
 OS_ELF = $(KERNEL_OUT)/kernel$(KERNEL_VARIANT).elf
 
@@ -44,10 +45,6 @@ include make.bsp
 include $(EWOKOS_ROOT_DIR)/kernel/platform/${ARCH}/make.rule
 
 ARCH_LD_FLAGS += --defsym=phys_base=$(RAM_BASE)
-
-$(OS_IMG): | $(KERNEL_OUT)
-$(KERNEL_OUT):
-	mkdir -p $@
 
 .PHONY: all asm run clean
 
