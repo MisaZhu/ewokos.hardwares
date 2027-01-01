@@ -95,6 +95,9 @@ void sys_info_init_arch(void) {
 
 #ifdef KERNEL_SMP
     _sys_info.cores = APPLE_M4_CORES;
+    /* big.LITTLE: let the scheduler prefer the P-cores for new tasks;
+       E-cores (logical 1..6) take over once every P-core has runnable work. */
+    _sys_info.core_perf_mask = APPLE_M4_PERF_CORE_MASK;
 #else
     _sys_info.cores = 1;
 #endif

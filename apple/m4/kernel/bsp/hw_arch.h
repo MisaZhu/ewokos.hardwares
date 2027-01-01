@@ -28,6 +28,8 @@
  * CPU1..6 = E0..E5 (MPIDR 0..5), CPU7..9 = P1..P3 (MPIDR 0x10101..3).
  * MPIDR Aff2/Aff1 are both 1 on the P cluster, 0 on the E cluster.
  */
+#define APPLE_M4_PERF_CORE_MASK   ((1u << 0) | (1u << 7) | (1u << 8) | (1u << 9))
+
 static inline uint32_t apple_m4_mpidr_to_core(uint64_t mpidr) {
     uint32_t aff0 = (uint32_t)(mpidr & 0xffu);
     uint32_t aff1 = (uint32_t)((mpidr >> 8) & 0xffu);
