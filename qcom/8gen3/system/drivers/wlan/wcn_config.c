@@ -20,6 +20,10 @@
 
 static json_node_t *network_config;
 static json_var_t *network_root;
+/* In-memory tree differs from the file on disk (e.g. a previous save failed):
+ * a same-SSID reconnect must still attempt the write instead of returning
+ * early on "unchanged", or the disk stays stale until reboot. */
+static bool config_dirty;
 
 static void config_log_missing(const char *path) {
     /* vfs_readfile() returns NULL both when the lookup misses and when the
@@ -102,6 +106,7 @@ void wcn_config_init(const char *path) {
         network_root = NULL;
     }
     network_config = NULL;
+    config_dirty = false;
 
     for (int attempt = 0; attempt < CONFIG_OPEN_RETRIES; attempt++) {
         str = (char *)vfs_readfile(path, &sz);
@@ -275,6 +280,7 @@ int wcn_config_save(const char *ssid, const char *credential) {
                 json_var_new_array());
         if (network_config == NULL)
             return -1;
+        config_dirty = true;
     }
 
     if (network_config->var->json_is_array == 0)
@@ -312,8 +318,8 @@ int wcn_config_save(const char *ssid, const char *credential) {
             }
         }
 
-        if (!changed)
-            return 0; /* nothing to rewrite */
+        if (!changed && !config_dirty)
+            return 0; /* file already matches the tree */
     } else {
         json_var_t *entry = json_var_new_obj(NULL, NULL);
         if (entry == NULL)
@@ -324,13 +330,20 @@ int wcn_config_save(const char *ssid, const char *credential) {
     }
 
     char *out = json_var_to_cstr(network_root);
-    if (out == NULL)
+    if (out == NULL) {
+        config_dirty = true;
+        wcn_log("wcn: config %s serialize failed\n", WCN_CONFIG_DEFAULT);
         return -1;
+    }
     int res = config_write_file(WCN_CONFIG_DEFAULT, out);
     free(out);
-    if (res != 0)
+    if (res != 0) {
+        config_dirty = true;
         wcn_log("wcn: config %s save failed\n", WCN_CONFIG_DEFAULT);
-    return res;
+        return res;
+    }
+    config_dirty = false;
+    return 0;
 }
 
 static int legacy_credential(const char *cred) {

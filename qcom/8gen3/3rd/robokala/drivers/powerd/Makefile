@@ -8,14 +8,14 @@ TARGET_DIR = ../../build
 LDFLAGS = -L $(BUILD_DIR)/lib
 CFLAGS += -I $(BUILD_DIR)/include -I ../../../../include
 
-OBJS = $(ARCH)/powerd.o $(ARCH)/power_cpufreq.o $(ARCH)/power_key.o $(ARCH)/power_lid.o $(ARCH)/power_pmu.o
+OBJS = $(ARCH)/powerd.o $(ARCH)/power_cpufreq.o $(ARCH)/power_key.o $(ARCH)/power_lid.o $(ARCH)/power_pmu.o $(ARCH)/power_screen.o
 TARGET = $(TARGET_DIR)/drivers/robokala/powerd
 
 $(TARGET): $(OBJS) $(SDK_DIR)/lib/libewoksys.a
 	@mkdir -p $(dir $@)
 	$(LD) -Ttext=100 $(OBJS) -o $(TARGET) $(LDFLAGS) $(EWOK_LIBC)
 
-$(ARCH)/powerd.o: powerd.c power_cpufreq.h power_key.h power_lid.h power_pmu.h
+$(ARCH)/powerd.o: powerd.c power_cpufreq.h power_key.h power_lid.h power_pmu.h power_screen.h
 	@mkdir -p $(ARCH)
 	$(CC) $(CFLAGS) -c $< -o $@
 
@@ -32,6 +32,10 @@ $(ARCH)/power_key.o: power_key.c power_key.h
 	$(CC) $(CFLAGS) -c $< -o $@
 
 $(ARCH)/power_lid.o: power_lid.c power_lid.h
+	@mkdir -p $(ARCH)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(ARCH)/power_screen.o: power_screen.c power_screen.h
 	@mkdir -p $(ARCH)
 	$(CC) $(CFLAGS) -c $< -o $@
 

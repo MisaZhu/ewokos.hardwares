@@ -65,6 +65,7 @@
 #include "power_key.h"
 #include "power_lid.h"
 #include "power_pmu.h"
+#include "power_screen.h"
 
 /* 50 ms gives the 3 s long-press measurement ~1.7% resolution and a
  * short press is recognized within one tick of the release. */
@@ -111,6 +112,18 @@ static bool _cpu_sleep;   /* kernel secondary-core PSCI CPU_SUSPEND gate */
  * `cpusleep off` disarms (plain WFI idle) until `cpusleep on` or the next
  * boot. */
 static bool _cpu_sleep_armed = true;
+
+/* Screen preferences (devcmd "screen"): persisted in /etc/powerd.screen and
+ * read for the auto screen-off timeout and the panel brightness.  Brightness
+ * is only deferred when set while the panel is asleep, so a statusbar or
+ * prior wake brightness is never stomped on every wake. */
+static power_screen_conf_t _screen_conf;
+static bool _brightness_pending;
+/* Wall-clock tic (ms) the screen last became awake.  Auto-off uses
+ * min(xserver input idle, now - _awake_since_ms): waking with the power key
+ * or lid does not go through the X server, so xserverd's last-input stamp
+ * can be much older than the awake episode. */
+static uint64_t _awake_since_ms;
 
 /* Sleep-leg attribution mask.  A set bit means that leg is SKIPPED
  * entirely: it is neither put to sleep nor woken, so it stays in whatever
@@ -231,6 +244,29 @@ static void power_leg_cmd_wake(unsigned bit, const char* node,
     power_send_cmd_wake(node, why);
 }
 
+/* Apply the persisted brightness to the panel.  fbdisplayd validates the
+ * reply, so a sleeping panel or a failed DCS write is reported as failure
+ * and the caller can retry on the next wake. */
+static bool power_screen_push_brightness(const char* why) {
+    char cmd[32];
+    char* ret;
+    bool ok;
+
+    if (_screen_conf.brightness < 0)
+        return true;
+    snprintf(cmd, sizeof(cmd), "brightness %d", _screen_conf.brightness);
+    ret = dev_cmd("/dev/disp0", cmd);
+    if (ret == NULL) {
+        slog("qcom8gen3 powerd: %s %s: no reply from /dev/disp0\n", why, cmd);
+        return false;
+    }
+    ok = strstr(ret, "brightness=") != NULL;
+    if (!ok)
+        slog("qcom8gen3 powerd: %s %s rejected by /dev/disp0\n", why, cmd);
+    free(ret);
+    return ok;
+}
+
 static void power_set_sleep(bool sleep, const char* why) {
     const char* cmd = sleep ? "sleep" : "wake";
     bool parked = false;
@@ -287,6 +323,10 @@ static void power_set_sleep(bool sleep, const char* why) {
         if (!(_leg_skip & LEG_CPUFREQ))
             power_cpufreq_wake();
         power_leg_cmd_wake(LEG_DISP, "/dev/disp0", why);
+        if (_brightness_pending) {
+            if (power_screen_push_brightness(why))
+                _brightness_pending = false;
+        }
         power_leg_cmd_wake(LEG_X, "/dev/x", why);
         power_leg_cmd_wake(LEG_DISK, "/", why);
         power_leg_cmd_wake(LEG_GPU, "/dev/g2d", why);
@@ -310,6 +350,8 @@ static void power_set_sleep(bool sleep, const char* why) {
      * ever changes here, so normalizing the counter at the transition makes
      * the 10 s period unconditional. */
     _tick = 0;
+    if (!sleep)
+        _awake_since_ms = kernel_tic_ms(0);
     /* The gate has been off since the first step of the wake, so a core
      * that is still inside the suspend call now did not come back on its
      * kick.  Kick again. */
@@ -322,6 +364,37 @@ static void power_set_sleep(bool sleep, const char* why) {
         }
     }
     slog("qcom8gen3 powerd: %s -> %s\n", why, cmd);
+}
+
+/* Auto screen-off: once per second while awake, ask xserverd how long ago
+ * the last real input event landed.  The value is clamped by the current
+ * awake episode so a wake that bypassed xserverd (power key/lid) still gets
+ * a full timeout instead of re-sleeping immediately. */
+static void power_screen_idle_step(void) {
+    char* rep;
+    unsigned long long idle_ms = 0;
+    uint64_t now, awake, eff, limit;
+
+    if (_sleeping || _screen_conf.autosleep_sec == 0U)
+        return;
+    rep = dev_cmd("/dev/x", "idle");
+    if (rep == NULL)
+        return;
+    if (sscanf(rep, "idle_ms=%llu", &idle_ms) != 1) {
+        free(rep);
+        return;
+    }
+    free(rep);
+    now = kernel_tic_ms(0);
+    awake = now >= _awake_since_ms ? now - _awake_since_ms : 0;
+    eff = (uint64_t)idle_ms < awake ? (uint64_t)idle_ms : awake;
+    limit = (uint64_t)_screen_conf.autosleep_sec * 1000ULL;
+    if (eff >= limit) {
+        slog("qcom8gen3 powerd: auto sleep: idle %u s >= %u s\n",
+                (unsigned)(eff / 1000ULL),
+                (unsigned)_screen_conf.autosleep_sec);
+        power_set_sleep(true, "auto idle timeout");
+    }
 }
 
 /* Short press: toggle display sleep. */
@@ -489,8 +562,6 @@ static int power_step(vdevice_t* dev, void* p) {
      * when the SPMI init failed (it still tries the ADSP battmgr door and
      * zero-fills the rest).  _tick counts 50ms units so the battery period
      * holds at either poll cadence. */
-    uint32_t poll_us = _sleeping ? KEY_POLL_SLEEP_US : KEY_POLL_US;
-    uint32_t battery_ticks = _sleeping ? BATTERY_SLEEP_TICKS : BATTERY_TICKS;
     if (_tick == 0) {
         (void)power_pmu_sample(&_sample);
         /* Same 10 s window as the gauge, so this adds no core-0 wake of its
@@ -501,7 +572,15 @@ static int power_step(vdevice_t* dev, void* p) {
             if (_batt_log)
                 batt_log_step();
         }
+        else {
+            power_screen_idle_step();
+        }
     }
+    /* Recompute the cadence AFTER the steps above: an auto-sleep triggered
+     * from the idle check (or a key/lid transition) changes _sleeping and
+     * resets _tick here, so the next increment must use the new period. */
+    uint32_t poll_us = _sleeping ? KEY_POLL_SLEEP_US : KEY_POLL_US;
+    uint32_t battery_ticks = _sleeping ? BATTERY_SLEEP_TICKS : BATTERY_TICKS;
     _tick = (_tick + poll_us / KEY_POLL_US) % battery_ticks;
     usleep(poll_us);
     return 0;
@@ -544,6 +623,10 @@ static char* power_help(void) {
         "  cpusleep on|off  arm/disarm secondary-core power-down during\n"
         "                   board sleep (root only, default on)\n"
         "  sleep|wake       manual full sleep/wake cycle (root only)\n"
+        "  screen           show autosleep/brightness/sleep state\n"
+        "  screen autosleep <sec>   idle timeout before auto screen-off\n"
+        "                   (0 = never, default 300 s)\n"
+        "  screen brightness <0-255> set and persist panel brightness\n"
         "  gpusleep|gpuwake GPU-only power hint to g2dd (root only)\n"
         "  telemetry raw ADSP battmgr BAT_STATUS/BAT_INFO fields, fresh read\n"
         "  battlog on|off    log one telemetry sample per 10 s sleep window\n"
@@ -667,13 +750,15 @@ static char* power_status(void) {
             snprintf(resumed_txt, sizeof(resumed_txt), "n/a");
         snprintf(buf + off, sizeof(buf) - (size_t)off,
                 "key=%s lid=%s sleeping=%s cpu_sleep=%s armed=%s "
-                "cpu_resumed=%s cpufreq=%s\n",
+                "cpu_resumed=%s cpufreq=%s autosleep=%u brightness=%d\n",
                 k < 0 ? "none" : (k ? "down" : "up"),
                 lid < 0 ? "none" : (lid ? "closed" : "open"),
                 _sleeping ? "yes" : "no",
                 _cpu_sleep ? "yes" : "no",
                 _cpu_sleep_armed ? "yes" : "no",
-                resumed_txt, freq_txt);
+                resumed_txt, freq_txt,
+                (unsigned)_screen_conf.autosleep_sec,
+                _screen_conf.brightness);
     }
     return dup_text(buf);
 }
@@ -788,6 +873,98 @@ static char* power_legs_report(void) {
     return dup_text(buf);
 }
 
+static int power_parse_u32(const char* s, uint32_t* out) {
+    uint32_t v = 0;
+
+    if (s == NULL || *s == '\0')
+        return -1;
+    while (*s != '\0') {
+        if (*s < '0' || *s > '9')
+            return -1;
+        if (v > 429496729U)
+            return -1;
+        v = v * 10U + (uint32_t)(*s - '0');
+        s++;
+    }
+    *out = v;
+    return 0;
+}
+
+static int power_screen_live_brightness(void) {
+    char* rep = dev_cmd("/dev/disp0", "brightness");
+    int lv = -1;
+
+    if (rep != NULL) {
+        if (sscanf(rep, "brightness=%d", &lv) != 1)
+            lv = -1;
+        free(rep);
+    }
+    return lv;
+}
+
+static char* power_screen_status(void) {
+    char buf[128];
+    int lv = power_screen_live_brightness();
+
+    if (lv < 0)
+        lv = _screen_conf.brightness;
+    snprintf(buf, sizeof(buf),
+            "autosleep=%u brightness=%d sleeping=%s\n",
+            (unsigned)_screen_conf.autosleep_sec, lv,
+            _sleeping ? "yes" : "no");
+    return dup_text(buf);
+}
+
+static char* power_screen_cmd(int argc, char** argv) {
+    if (argc < 2 || strcmp(argv[1], "status") == 0)
+        return power_screen_status();
+    if (strcmp(argv[1], "autosleep") == 0) {
+        uint32_t sec;
+        char buf[48];
+
+        if (argc < 3 || power_parse_u32(argv[2], &sec) != 0 ||
+                sec > 86400U)
+            return dup_text("usage: screen autosleep <0..86400 seconds>\n");
+        _screen_conf.autosleep_sec = sec;
+        _awake_since_ms = kernel_tic_ms(0);
+        if (power_screen_save(&_screen_conf) != 0) {
+            slog("qcom8gen3 powerd: screen config save failed\n");
+            return dup_text("autosleep: save failed\n");
+        }
+        snprintf(buf, sizeof(buf), "autosleep=%u\n", (unsigned)sec);
+        return dup_text(buf);
+    }
+    if (strcmp(argv[1], "brightness") == 0) {
+        char buf[48];
+        uint32_t lv;
+
+        if (argc < 3)
+            return power_screen_status();
+        if (power_parse_u32(argv[2], &lv) != 0 || lv > 255U)
+            return dup_text("usage: screen brightness <0..255>\n");
+        _screen_conf.brightness = (int)lv;
+        uint64_t save_failed = power_screen_save(&_screen_conf) != 0;
+        if (save_failed)
+            slog("qcom8gen3 powerd: screen config save failed\n");
+        if (_sleeping) {
+            _brightness_pending = true;
+        }
+        else if (!power_screen_push_brightness("devcmd")) {
+            _brightness_pending = true;
+            return dup_text("brightness: panel unavailable\n");
+        }
+        else {
+            _brightness_pending = false;
+        }
+        if (save_failed)
+            return dup_text("brightness: save failed\n");
+        snprintf(buf, sizeof(buf), "brightness=%u\n", (unsigned)lv);
+        return dup_text(buf);
+    }
+    return dup_text("usage: screen [status] | screen autosleep <sec> | "
+            "screen brightness <0-255>\n");
+}
+
 static char* power_dev_cmd(vdevice_t* dev, int from_pid, int argc,
         char** argv, void* p) {
     (void)dev;
@@ -801,6 +978,8 @@ static char* power_dev_cmd(vdevice_t* dev, int from_pid, int argc,
         return power_status();
     if (strcmp(argv[0], "telemetry") == 0)
         return power_telemetry();
+    if (strcmp(argv[0], "screen") == 0)
+        return power_screen_cmd(argc, argv);
     if (strcmp(argv[0], "reboot") == 0) {
         if (!power_caller_is_system(from_pid))
             return dup_text("reboot: permission denied\n");
@@ -1041,6 +1220,8 @@ int main(int argc, char** argv) {
     }
     if (argc == 2)
         mount = argv[1];
+    (void)power_screen_load(&_screen_conf);
+    _awake_since_ms = kernel_tic_ms(0);
     /* Any one source is enough to run; each step stays idle when its
      * hardware is unavailable.  Without the charger PMIC the battery
      * protocol simply reports [0,0,0] (widget hidden), and without a
@@ -1060,9 +1241,12 @@ int main(int argc, char** argv) {
      * floors them to LUT row 0 and wake votes them back here. */
     if (freq_ok && power_cpufreq_awake() != 0)
         slog("qcom8gen3 powerd: cpufreq awake vote not applied\n");
-    slog("qcom8gen3 powerd: battery=%s key=%s lid=%s cpufreq=%s\n",
+    slog("qcom8gen3 powerd: battery=%s key=%s lid=%s cpufreq=%s "
+            "autosleep=%us brightness=%d\n",
             bat_ok ? "yes" : "no", key_ok ? "yes" : "no",
-            lid_ok ? "yes" : "no", freq_ok ? "yes" : "no");
+            lid_ok ? "yes" : "no", freq_ok ? "yes" : "no",
+            (unsigned)_screen_conf.autosleep_sec,
+            _screen_conf.brightness);
 
     /* A warm reset (PSCI SYSTEM_RESET) can leave the AMOLED panel in DCS
      * sleep-in from the previous session: the screen then stays black
@@ -1075,6 +1259,7 @@ int main(int argc, char** argv) {
      * and a missing node only logs.  A lid closed at boot re-sleeps the
      * panel right after via the first lid_step. */
     power_send_cmd("/dev/disp0", "wake", "boot panel wake");
+    (void)power_screen_push_brightness("boot");
 
     memset(&dev, 0, sizeof(dev));
     strcpy(dev.desc, "powerd");

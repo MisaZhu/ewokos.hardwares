@@ -245,6 +245,43 @@ Any one source (battery, key, lid) is enough for the daemon to run; each
 step stays idle when its hardware is unavailable.  Without the charger
 PMIC the battery protocol reports [0,0,0], which hides the widget.
 
+## Auto screen-off and brightness (`screen`)
+
+Idle auto-off and panel brightness settings live in
+`/etc/powerd.screen` (persistent ext3 rootfs), separate from
+`/etc/powerd.state` so the battery bootstrap fields are never clobbered:
+
+```
+autosleep 300
+brightness 180
+```
+
+- `autosleep` is the desktop idle timeout in seconds before the normal
+  full sleep fan-out runs; `0` disables auto-off.  Missing default is
+  300 s (5 minutes).
+- `brightness` is the AMOLED level 0-255 for fbdisplayd's `brightness`
+  command; absent means the firmware default (powerd leaves it unset).
+
+Idle time comes from xserverd's `idle` dev command, which reports
+milliseconds since the last accepted input event (mouse, touchpad,
+touch, multi-touch, physical and on-screen keyboard).  powerd polls it
+once per second while awake and clamps it to the current awake episode,
+so waking with the power key or lid always gets a full timeout.  When
+the idle time reaches `autosleep`, powerd enters the same sleep path as
+the power key/lid (core 0 keeps polling power key and lid for wake).
+
+The setup app's **Display** page sets both values through `/dev/power0`
+(`screen autosleep <sec>` / `screen brightness <0-255>`); the statusbar
+quick panel's brightness slider routes through the same command when
+present, so brightness set there is persisted too.  Brightness changed
+while the panel is asleep is deferred and applied on the next wake.
+
+```
+dev.cmd /dev/power0 screen                     # autosleep/brightness/sleeping
+dev.cmd /dev/power0 screen autosleep 600       # 10 minutes, 0 = never
+dev.cmd /dev/power0 screen brightness 160      # set + persist + apply now
+```
+
 ## Commands and bring-up verification
 
 ```
@@ -256,6 +293,9 @@ dev.cmd /dev/power0 cpusleep off # root only: disarm core power-down (WFI idle) 
 dev.cmd /dev/power0 cpusleep on  # root only: re-arm (the default)
 dev.cmd /dev/power0 sleep     # root only: manual full sleep cycle (key/lid path)
 dev.cmd /dev/power0 wake      # root only: manual full wake cycle
+dev.cmd /dev/power0 screen             # show auto-off timeout + brightness
+dev.cmd /dev/power0 screen autosleep 600  # idle timeout seconds (0 = never)
+dev.cmd /dev/power0 screen brightness 160 # AMOLED level 0-255 (persisted)
 dev.cmd /dev/power0 gpusleep  # root only: GPU-only hint (no display/CPU fan-out)
 dev.cmd /dev/power0 gpuwake   # root only: GPU-only wake + selftest
 dev.cmd /dev/power0 telemetry # raw ADSP battmgr BAT_STATUS/BAT_INFO fields (fresh read)
