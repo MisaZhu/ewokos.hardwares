@@ -2046,7 +2046,7 @@ static int draw_compute_geom(const v3d_3d_prog_t *pr, uint32_t fb_iova,
                              const v3d_3d_ctex_t *vk_ctex)
 {
     v3d_g2d_csd_job_t job;
-    uint32_t ssbo[4];
+    uint32_t ssbo[8] = {0};   /* indexed by the kernel's declared SSBO binding */
     uint32_t ntris = nverts / 3u;
     uint32_t split = pr->cs2_uniform_blob_dwords;
     uint32_t xwg;
@@ -2198,8 +2198,13 @@ static int draw_compute_geom(const v3d_3d_prog_t *pr, uint32_t fb_iova,
         job.src_span = hi - lo;
     }
     job.budget_ms   = V3D_3D_COMPUTE_BUDGET_MS;
-    rc = v3d_g2d_run_csd(&job, V3D_G2D_MAINT_ALL | V3D_G2D_POLL_YIELD |
-                               V3D_G2D_POLL_IRQ);
+    /* No POLL_YIELD: the xform pass is tens of us, but the CSD_DONE irq is
+     * unreliable on this silicon and the poll fallback's usleep rounds to the
+     * ~1ms scheduler tick, taxing every draw ~1ms of pure sleep.  Spin-wait
+     * (the poll loop's short-job branch) completes at the job's real latency;
+     * the client is blocked on the IPC meanwhile so the spin costs no extra
+     * wall time.  POLL_IRQ still parks immediately whenever the irq delivers. */
+    rc = v3d_g2d_run_csd(&job, V3D_G2D_MAINT_ALL | V3D_G2D_POLL_IRQ);
     if (rc != 0) {
         v3d_g2d_op_end();
         slog("v3d_3d: geom xform rc=%d nverts %u wg=%u thr=%u unif=%u "
@@ -2214,8 +2219,15 @@ static int draw_compute_geom(const v3d_3d_prog_t *pr, uint32_t fb_iova,
     ssbo[0] = fb_iova;
     ssbo[1] = _vout_p;
     ssbo[2] = depth_iova;
-    if (tex_iova != 0u)
+    if (tex_iova != 0u) {
+        /* The textured family reads its linear image as a uint SSBO: the plain
+         * textured kernel (kind 2) declares it at binding 3, the colour-
+         * modulated texcol kernel (kind 4) at binding 4 (same contract Adreno
+         * wires).  Bind both so either kernel shape resolves; widen the table
+         * to 5 entries below to cover binding 4. */
         ssbo[3] = tex_iova;
+        ssbo[4] = tex_iova;
+    }
     /* the raster kernel's uniforms live in the SECOND region of the blob */
     if (is_vk) {
         /* kind 5 samples any FS texture through the TMU (sampler2D uniforms),
@@ -2237,7 +2249,7 @@ static int draw_compute_geom(const v3d_3d_prog_t *pr, uint32_t fb_iova,
     } else if (expand_uniforms(_ccu_unif_va, pr->cs_unif_contents, pr->cs_unif_data,
                         pr->cs_num_uniforms, unif + split, num_uniforms - split,
                         0u, NULL, 0.0f, 0.0f, 0.0f, 0.0f,
-                        ssbo, tex_iova != 0u ? 4u : 3u,
+                        ssbo, tex_iova != 0u ? 5u : 3u,
                         pr->cs_spill_iova, pr->cs_spill_size) != 0) {
         v3d_g2d_op_end();
         return decline("geom: raster uniforms");
@@ -2307,8 +2319,7 @@ static int draw_compute_geom(const v3d_3d_prog_t *pr, uint32_t fb_iova,
      * image data. */
     rc = v3d_g2d_run_csd(&job, ((tex_iova != 0u || job.src_phy != 0u)
                                     ? V3D_G2D_MAINT_PRE : 0u) |
-                               V3D_G2D_MAINT_POST | V3D_G2D_POLL_YIELD |
-                               V3D_G2D_POLL_IRQ);
+                               V3D_G2D_MAINT_POST | V3D_G2D_POLL_IRQ);
     v3d_g2d_op_end();
     if (rc != 0) {
         slog("v3d_3d: geom raster rc=%d tris %u wg=%u thr=%u unif=%u "
