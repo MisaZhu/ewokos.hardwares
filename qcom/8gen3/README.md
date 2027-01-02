@@ -69,6 +69,28 @@ kernel.conf 的 rootfs 策略改写成 self,维护模式,不跳盘)、`WIFI_TEST
 `efi build/initramfs/` 是打包暂存,可用 `e2cp`/`debugfs` 抽查内容;
 Wi-Fi 测试镜像的暂存树在 `build/initramfs-wifi/`。
 
+## gaokun3 (MateBook E Go) 背光
+
+`system/drivers/fbdisplayd` 同时服务 TW220 与 gaokun3,启动时按
+`sys_info.machine`(固件 DTB `/model` 或 SMBIOS 产品名,含 `gaokun`/`MateBook`)
+选择面板后端,TW220 仍走原来的 `dsi_panel.c`。gaokun3 后端移植自 TranquilOS
+`platform/RadxaQ8B/vendor/drivers/q8b-display/gaokun_backlight.c`
+(commit `d28d2bf1`):两条 bonded DSI link 经 DSI 控制器 TPG FIFO 发送 12-bit
+DCS `0x51` 亮度(不重建 DPU/DSI、不分配 DMA 缓冲),TLMM GPIO0 作为 BL_EN
+真正关断/恢复背光;上电默认 60%(0..255 中的 153)。
+
+```text
+devcmd /dev/disp0 brightness [0-255]   # query / set; 0 = backlight off
+devcmd /dev/disp0 sleep                # BL_EN off
+devcmd /dev/disp0 wake                 # restore saved brightness + BL_EN on
+devcmd /dev/disp0 panel                # panel/backlight/brightness status
+```
+
+`3rd/matebook/drivers/keysd` 的短按电源键在 `/dev/x sleep` 后 50 ms 发
+`/dev/disp0 sleep`,唤醒时先 `/dev/disp0 wake` 再 `/dev/x wake`(按该驱动
+README 在 `init.rd` 中启用 `keysd`)。
+接口与硬件路径详见 `system/drivers/fbdisplayd/README.md`。
+
 ## 更新步骤
 
 ### A. PXE/TFTP(日常)

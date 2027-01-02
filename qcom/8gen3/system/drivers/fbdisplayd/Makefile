@@ -8,7 +8,7 @@ TARGET_DIR = $(BUILD_DIR)/rootfs
 LDFLAGS = -L $(BUILD_DIR)/lib
 CFLAGS += -I $(BUILD_DIR)/include
 
-FBDISPLAYD_OBJS = $(ARCH)/fbdisplayd.o $(ARCH)/dsi_panel.o
+FBDISPLAYD_OBJS = $(ARCH)/fbdisplayd.o $(ARCH)/dsi_panel.o $(ARCH)/gaokun_backlight.o
 FBDISPLAYD = $(TARGET_DIR)/drivers/8gen3/fbdisplayd
 
 $(FBDISPLAYD): $(FBDISPLAYD_OBJS) \
@@ -25,3 +25,8 @@ $(FBDISPLAYD): $(FBDISPLAYD_OBJS) \
 
 clean:
 	rm -f $(FBDISPLAYD_OBJS) $(FBDISPLAYD)
+
+test:
+	sh tests/run.sh
+
+.PHONY: test

@@ -12,6 +12,7 @@
 #include <ewoksys/syscall.h>
 #include <ewoksys/klog.h>
 #include <qcom8gen3_platform.h>
+#include "gaokun_backlight.h"
 #include "dsi_panel.h"
 
 /* UEFI GOP PixelFormat 0 = RGB, 1 = BGR, 2 = BitMask.  EwokOS graph
@@ -130,6 +131,7 @@ static int32_t init(uint32_t w, uint32_t h, uint32_t dep) {
     const qcom8gen3_platform_data_t* pd =
         (const qcom8gen3_platform_data_t*)sysinfo.platform_data;
     _swap_rb = (pd->fb.format == 0);   /* PixelRedGreenBlue... */
+    (void)gaokun_backlight_boot();
     return 0;
 }
 
@@ -168,9 +170,11 @@ int main(int argc, char** argv) {
     fbdisplayd.flush = flush;
     fbdisplayd.init = init;
     fbdisplayd.get_info = get_info;
-    /* Panel-side power knobs (DCS sleep-in/out over the DSI command DMA
-       engine) ride dev.cmd; powerd drives them on the TW220. */
-    fbdisplayd_set_dev_cmd(dsi_panel_dev_cmd);
+    /* Panel-side power knobs ride dev.cmd.  The TW220 AMOLED path lives in
+       dsi_panel.c; gaokun3's HX83121A backlight is a separate module and the
+       firmware board model selects it, since one binary serves both boards. */
+    fbdisplayd_set_dev_cmd(gaokun_backlight_is_board() ? gaokun_backlight_dev_cmd
+                                                       : dsi_panel_dev_cmd);
     /* No CPU flush-rect hook: partial dirty-rect pushes by the CPU into
        the UC-mapped scan-out leave stale pixels (bottom-anchored regions
        like the statusbar). Partial updates instead ride the library's g2d

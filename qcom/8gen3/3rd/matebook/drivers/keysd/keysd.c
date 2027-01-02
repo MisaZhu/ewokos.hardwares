@@ -9,7 +9,8 @@
  * mmimgr policy did:
  *
  *   volume up/down   /dev/sound0 volume +-5% (CTRL_SND_SET_VOLUME)
- *   power short      toggle display sleep/wake (xserverd sleep / wake)
+ *   power short      toggle display sleep/wake (xserverd sleep / wake and
+ *                    /dev/disp0 backlight sleep / wake on gaokun3)
  *   power 3 s hold   /dev/power0 shutdown (PSCI SYSTEM_OFF)
  *
  * /dev/keys0 also carries a small event queue for diagnostics and for any
@@ -142,15 +143,39 @@ static void volume_step(int delta) {
 }
 
 static void power_sleep_toggle(void) {
-    const char* cmd = _keys.sleeping ? "wake" : "sleep";
-    char* ret = dev_cmd("/dev/x", cmd);
+    char* ret;
 
-    if (ret == NULL) {
-        slog("gaokun3 keysd: /dev/x %s: no reply\n", cmd);
-        return;
+    if (!_keys.sleeping) {
+        ret = dev_cmd("/dev/x", "sleep");
+        if (ret == NULL) {
+            slog("gaokun3 keysd: /dev/x sleep: no reply\n");
+            return;
+        }
+        free(ret);
+        /* xserverd flushes the black frame from its step loop; give it a
+           moment to reach the panel before gating BL_EN. */
+        usleep(50000);
+        ret = dev_cmd("/dev/disp0", "sleep");
+        if (ret == NULL)
+            slog("gaokun3 keysd: /dev/disp0 sleep: no reply\n");
+        else
+            free(ret);
+        _keys.sleeping = true;
+    } else {
+        ret = dev_cmd("/dev/disp0", "wake");
+        if (ret == NULL)
+            slog("gaokun3 keysd: /dev/disp0 wake: no reply\n");
+        else
+            free(ret);
+        ret = dev_cmd("/dev/x", "wake");
+        if (ret == NULL) {
+            slog("gaokun3 keysd: /dev/x wake: no reply\n");
+            return;
+        }
+        free(ret);
+        _keys.sleeping = false;
     }
-    free(ret);
-    _keys.sleeping = !_keys.sleeping;
+
     _keys.actions++;
     slog("gaokun3 keysd: display %s\n", _keys.sleeping ? "sleep" : "wake");
 }
