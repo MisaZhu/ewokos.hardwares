@@ -26,6 +26,7 @@
    exp/sqrt/fabsf; without this they are implicitly declared int-returning
    and the reported error is meaningless. */
 #include <math.h>
+#include <bsp/bsp_g3d.h>
 #include "bsp_m4_gpu.h"
 
 static int32_t g2d_sin_fp(int32_t degree);
@@ -1521,6 +1522,7 @@ static int32_t g2d_fill_solid(uint32_t* argb, ewokos_addr_t argb_phy,
 int32_t bsp_g2d_fill(uint32_t* argb, ewokos_addr_t argb_phy,
 		int32_t argb_w, int32_t argb_h,
 		int32_t x, int32_t y, int32_t w, int32_t h, uint32_t color) {
+	(void)bsp_g3d_flush_target(argb_phy, 0);   /* fence only if 2D touches a queued surface */
 	if(((color >> 24) & 0xffu) == 0xffu)
 		return g2d_fill_raw(argb, argb_phy, argb_w, argb_h, x, y, w, h,
 				color, AGX_SHADER_FILL_ALPHA);
@@ -1530,12 +1532,14 @@ int32_t bsp_g2d_fill(uint32_t* argb, ewokos_addr_t argb_phy,
 int32_t bsp_g2d_clean(uint32_t* argb, ewokos_addr_t argb_phy,
 		int32_t argb_w, int32_t argb_h,
 		int32_t x, int32_t y, int32_t w, int32_t h, uint32_t color) {
+	(void)bsp_g3d_flush_target(argb_phy, 0);
 	return g2d_fill_solid(argb, argb_phy, argb_w, argb_h, x, y, w, h, color);
 }
 
 int32_t bsp_g2d_fill_alpha(uint32_t* argb, ewokos_addr_t argb_phy,
 		int32_t argb_w, int32_t argb_h,
 		int32_t x, int32_t y, int32_t w, int32_t h, uint32_t color) {
+	(void)bsp_g3d_flush_target(argb_phy, 0);
 	if(((color >> 24) & 0xffu) == 0)
 		return G2D_OK;
 	return g2d_fill_raw(argb, argb_phy, argb_w, argb_h, x, y, w, h,
@@ -1553,6 +1557,7 @@ int32_t bsp_g2d_fill_triangle(uint32_t* argb, ewokos_addr_t argb_phy,
 	int base, rc;
 	struct agx_triangle_params p;
 
+	(void)bsp_g3d_flush_target(argb_phy, 0);
 	if(argb == NULL || argb_w <= 0 || argb_h <= 0)
 		return G2D_ERR_FAILED;
 	if(((color >> 24) & 0xffu) == 0)
@@ -1712,6 +1717,7 @@ int32_t bsp_g2d_blt(uint32_t* argb_src, ewokos_addr_t src_phy,
 		uint32_t* argb_dst, ewokos_addr_t dst_phy,
 		int32_t dst_w, int32_t dst_h,
 		int32_t dx, int32_t dy, int32_t dw, int32_t dh) {
+	(void)bsp_g3d_flush_target(src_phy, dst_phy);   /* present blit: land the frame's 3D draws */
 	return g2d_blt_common(argb_src, src_phy, src_w, src_h,
 			sx, sy, sw, sh, argb_dst, dst_phy, dst_w, dst_h,
 			dx, dy, dw, dh, 0xff, 0);
@@ -1723,6 +1729,7 @@ int32_t bsp_g2d_blt_alpha(uint32_t* argb_src, ewokos_addr_t src_phy,
 		uint32_t* argb_dst, ewokos_addr_t dst_phy,
 		int32_t dst_w, int32_t dst_h,
 		int32_t dx, int32_t dy, int32_t dw, int32_t dh, uint8_t alpha) {
+	(void)bsp_g3d_flush_target(src_phy, dst_phy);
 	return g2d_blt_common(argb_src, src_phy, src_w, src_h,
 			sx, sy, sw, sh, argb_dst, dst_phy, dst_w, dst_h,
 			dx, dy, dw, dh, alpha, 1);
@@ -1738,6 +1745,7 @@ int32_t bsp_g2d_blt_phy(uint32_t* argb_src, ewokos_addr_t src_phy,
 	uint64_t dst_need;
 	int sb, db, rc;
 
+	(void)bsp_g3d_flush_target(src_phy, dst_phy);
 	if(argb_src == NULL || src_w <= 0 || src_h <= 0 ||
 			dst_w <= 0 || dst_h <= 0 || sw <= 0 || sh <= 0 ||
 			dw <= 0 || dh <= 0)
@@ -1796,6 +1804,7 @@ int32_t bsp_g2d_rotate_phy(uint32_t* argb_src, ewokos_addr_t src_phy,
 	int rw = 0, rh = 0, sb, db, rc;
 	struct agx_rotate_params p;
 
+	(void)bsp_g3d_flush_target(src_phy, dst_phy);
 	if(argb_src == NULL || src_w <= 0 || src_h <= 0 ||
 			sw <= 0 || sh <= 0 || dst_w <= 0 || dst_h <= 0 ||
 			dst_phy == 0 || dst_size == 0 || dst_pitch < (uint32_t)dst_w * 4u ||
@@ -1856,6 +1865,7 @@ int32_t bsp_g2d_scale_to(uint32_t* argb_src, ewokos_addr_t src_phy,
 	uint32_t pu, pv;
 	int sb, db, rc;
 
+	(void)bsp_g3d_flush_target(src_phy, dst_phy);
 	if(argb_src == NULL || argb_dst == NULL ||
 			src_w <= 0 || src_h <= 0 || dst_w <= 0 || dst_h <= 0)
 		return G2D_ERR_FAILED;
@@ -1912,6 +1922,7 @@ int32_t bsp_g2d_rotate(uint32_t* argb_src, ewokos_addr_t src_phy,
 	int rw = 0, rh = 0, sb, db, rc;
 	struct agx_rotate_params p;
 
+	(void)bsp_g3d_flush_target(src_phy, dst_phy);
 	if(argb_src == NULL || argb_dst == NULL ||
 			src_w <= 0 || src_h <= 0 || dst_w <= 0 || dst_h <= 0)
 		return G2D_ERR_FAILED;

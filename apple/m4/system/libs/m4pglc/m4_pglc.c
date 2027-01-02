@@ -694,7 +694,7 @@ uint32_t pglc_program_serialize(const struct pglc_program *main_prog,
 		return total;
 	}
 	if (opts->geom_kind == 5 || opts->geom_kind == 6 ||
-	    opts->geom_kind == 7) {
+	    opts->geom_kind == 7 || opts->geom_kind == 8) {
 		/* Vulkan user-shader geom pair: BOTH stages must be real
 		 * compiles (the fixed lookup kernels cannot express the
 		 * per-pipeline varying layout). */
@@ -753,9 +753,12 @@ uint32_t pglc_program_serialize(const struct pglc_program *main_prog,
 			}
 			if (reserved >= r->sh.uniform_blob_dwords)
 				return 0;
-		} else {
+		} else if (opts->geom_kind == 7u) {
 			/* kind 7 (pixel-ordered, two-pass tiled binning): raster
-			 * is 16x16; geom_tpw 0 marks the pixel-grid colour pass.
+			 * is 16x16; geom_tpw 0 marks the pixel-grid colour pass,
+			 * tpw 2/4 the block-per-lane pass (each lane owns a
+			 * tpw x tpw pixel block; the daemon derives its tile grid
+			 * from the same field).
 			 * Record the uPass dword offset so the daemon can dispatch
 			 * the bin pass (0) and the colour pass (1) separately.  The
 			 * GLES scatter kernel carries a uScatter marker right after
@@ -764,7 +767,8 @@ uint32_t pglc_program_serialize(const struct pglc_program *main_prog,
 			 * Older gather-only builds (uPass last) and the Vulkan kernel
 			 * (uDispatchOffset after uPass) keep the legacy pixel-grid
 			 * bin pass. */
-			if (opts->geom_tpw != 0u ||
+			if ((opts->geom_tpw != 0u && opts->geom_tpw != 2u &&
+			     opts->geom_tpw != 4u) ||
 			    r->sh.profile.local_size[0] != 16 ||
 			    r->sh.profile.local_size[1] != 16 ||
 			    r->sh.profile.local_size[2] != 1)
@@ -780,6 +784,29 @@ uint32_t pglc_program_serialize(const struct pglc_program *main_prog,
 				return 0;
 			if (scatter_off != 0xffffffffu &&
 			    scatter_off != reserved + 1u)
+				return 0;
+		} else {
+			/* kind 8 (race-free two-pass colour tile): raster is the
+			 * cooperative 8x8 one-workgroup-per-triangle shape (tpw 0).
+			 * Record uPass so the daemon dispatches the packed-key pass
+			 * (0) and the unique-winner colour pass (1); require uBands
+			 * immediately after uPass (reserved+1) so the daemon can
+			 * patch the row-band count it derives from gy. */
+			if (opts->geom_tpw != 0u ||
+			    r->sh.profile.local_size[0] != 8 ||
+			    r->sh.profile.local_size[1] != 8 ||
+			    r->sh.profile.local_size[2] != 1)
+				return 0;
+			uint32_t bands_off = 0xffffffffu;
+			for (uint32_t i = 0; i < r->sh.num_uniforms; i++) {
+				if (strcmp(r->sh.uniforms[i].name, "uPass") == 0)
+					reserved = r->sh.uniforms[i].dword_offset;
+				else if (strcmp(r->sh.uniforms[i].name, "uBands") == 0)
+					bands_off = r->sh.uniforms[i].dword_offset;
+			}
+			if (reserved >= r->sh.uniform_blob_dwords)
+				return 0;
+			if (bands_off != reserved + 1u)
 				return 0;
 		}
 		if (!m4_v2_ssbo_set(x, 2) || !m4_v2_ssbo_set(r, 3))

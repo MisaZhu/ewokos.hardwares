@@ -3,6 +3,7 @@
 #include <unistd.h>
 #include <ewoksys/syscall.h>
 #include <ewoksys/klog.h>
+#include <ewoksys/kernel_tic.h>
 #include <ewoksys/dma.h>
 #include <apple_m4_platform.h>
 #include <agx/agx.h>
@@ -2313,6 +2314,11 @@ int agx_dispatch_kllm(const struct agx_kjob* jobs, uint32_t count) {
         g_stamp_reg = (volatile uint32_t*)(void*)(g_fw_stamp_p + 0x80U);
     int done = 0;
     uint32_t cur = 0;
+    /* Park on scheduler ticks between stamp polls: the M4 tick runs at
+     * 8192Hz, so a 1us request costs zero CPU and wakes within ~122us.
+     * Busy-spinning the whole firmware wait burned a core (device-verified:
+     * a spin-first window never caught completion, the wait is real GPU
+     * work plus the fixed per-Work firmware latency). */
     for (int i = 0; i < 60000; i++) {
         if (i == 0 || (i & 3) == 0) {
             agx_mbox_service(g_asc_reg);

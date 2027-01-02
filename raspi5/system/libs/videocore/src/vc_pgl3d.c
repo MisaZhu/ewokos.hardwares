@@ -93,7 +93,12 @@ int vc_pgl3d_draw(const vc_pgl3d_draw_req_t *req)
 
     if (req->w == 0 || req->h == 0 || req->stride < req->w * 4u)
         return decline(compiled, "w/h/stride");
-    if (req->nverts == 0 || req->nverts > VC_PGL3D_MAX_VERTS)
+    /* Compiled draws carry their own per-kind vout gates in v3d_3d_draw: the
+     * binned kind-8 colour route accepts up to 81920 records (real verts +
+     * CPU bin table tail, 32B each in the 2.6MB vout).  The fixed-function
+     * front end keeps the conservative 20480 cap. */
+    if (req->nverts == 0 ||
+        req->nverts > (compiled ? 81920u : (uint32_t)VC_PGL3D_MAX_VERTS))
         return decline(compiled, "nverts");
     if (req->fmt != VC_PGL3D_FMT_RGBA8 && req->fmt != VC_PGL3D_FMT_BGR565)
         return decline(compiled, "fmt");

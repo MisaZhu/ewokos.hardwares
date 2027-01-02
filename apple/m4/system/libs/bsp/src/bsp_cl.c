@@ -12,6 +12,7 @@
  */
 
 #include <bsp/bsp_cl.h>
+#include <bsp/bsp_g3d.h>
 #include <g2dclient/g2dclient.h>
 #include <agx/agx.h>
 #include <m4_pgl.h>
@@ -99,6 +100,12 @@ int32_t bsp_cl_dispatch(int32_t handle, const bsp_cl_dispatch_t* d)
 		return G2D_ERR_NOT_SUPPORTED;
 	if(!bsp_m4_gpu_lock())
 		return G2D_ERR_NOT_SUPPORTED;
+	/* CL arg binds remap the shared CL VA slots: land any pending g3d
+	   draws holding those VAs first */
+	if(bsp_g3d_flush_locked() != G2D_OK) {
+		bsp_m4_gpu_unlock();
+		return G2D_ERR_FAILED;
+	}
 	struct agx_kjob job;
 	memset(&job, 0, sizeof(job));
 	job.shader_id = p->sid;

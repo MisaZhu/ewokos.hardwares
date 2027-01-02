@@ -10,6 +10,7 @@ KUDA_LIB = $(BUILD_DIR)/lib/libkuda.a
 BSP_LIB = $(BUILD_DIR)/lib/libkudabsp.a
 TEST = $(BUILD_DIR)/rootfs/bin/kuda_vec_add
 GRAPH_TEST = $(BUILD_DIR)/rootfs/bin/kuda_graph
+APROBE_TEST = $(BUILD_DIR)/rootfs/bin/kuda_atomic_probe
 
 OBJDIR = $(SKU_OBJ_ROOT)/libs/kuda
 VPATH = $(SKU_SYSTEM)/libs/kuda:$(M4_SYSTEM)/libs/kuda
@@ -40,6 +41,8 @@ all: $(BSP_LIB)
 # nothing here compiles projects sources.
 test: $(TEST) $(GRAPH_TEST)
 
+atomic_probe: $(APROBE_TEST)
+
 $(BSP_LIB): $(BSP_OBJS) $(call m4src,system/libs/kuda/include/m4_kuda_image.h)
 	@mkdir -p $(dir $@)
 	rm -f $@
@@ -63,6 +66,12 @@ $(GRAPH_TEST): $(OBJDIR)/test/graph.o $(KUDA_LIB) $(BSP_LIB)
 		--start-group $(BSP_LIB) $(KUDA_LIB) --end-group \
 		-L$(BUILD_DIR)/lib $(TEST_GPU_LIB) $(EWOK_LIBC) -o $@
 
+$(APROBE_TEST): $(OBJDIR)/test/atomic_probe.o $(KUDA_LIB) $(BSP_LIB)
+	@mkdir -p $(dir $@)
+	$(LD) -Ttext=100 $< -u kuda_backend_bsp -u kuda_sim_module_ops \
+		--start-group $(BSP_LIB) $(KUDA_LIB) --end-group \
+		-L$(BUILD_DIR)/lib $(TEST_GPU_LIB) $(EWOK_LIBC) -o $@
+
 $(OBJDIR)/test/%.o: test/%.c
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c $< -o $@
@@ -71,4 +80,4 @@ clean:
 	rm -rf $(OBJDIR)
 	rm -f $(BSP_LIB) $(TEST) $(GRAPH_TEST)
 
-.PHONY: all test clean
+.PHONY: all test atomic_probe clean

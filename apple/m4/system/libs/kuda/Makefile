@@ -4,6 +4,6 @@
 # here from HW (macmini.m4 -> macmini, macbookpro.m4 -> macbookpro).
 include ../../../skus/sku.mk
 
-.PHONY: all test jobcost clean
-all test jobcost clean:
+.PHONY: all test jobcost atomic_probe clean
+all test jobcost atomic_probe clean:
 	$(MAKE) -C $(SKU_SYSTEM)/libs/kuda $@

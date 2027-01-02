@@ -2065,7 +2065,11 @@ static int draw_compute_geom(const v3d_3d_prog_t *pr, uint32_t fb_iova,
         return decline("geom: depth stride");
     if (ntris == 0 || ntris >= (1u << 16))
         return decline("geom: triangle count");
-    if (nverts > V3D_3D_MAX_VERTS)
+    /* kind 8 (binned pixel-owned raster) packs 8-float vout records and its
+     * vertex stream carries the CPU-built bin table as a tail, so it accepts
+     * up to 81920 records (the full 2.6MB vout at 32B/record).  Every other
+     * kind keeps the conservative widest-record cap. */
+    if (nverts > (pr->cs_is_geom == 8u ? 81920u : (uint32_t)V3D_3D_MAX_VERTS))
         return decline("geom: nverts > vout");
     if (pr->cs_local_size[0] == 0 || pr->cs_local_size[1] == 0 ||
         pr->cs_local_size[2] != 1u)
@@ -2159,6 +2163,11 @@ static int draw_compute_geom(const v3d_3d_prog_t *pr, uint32_t fb_iova,
     job.code_iova   = pr->cs2_qpu_iova;
     job.unif_iova   = _ccu_unif_p;
     job.wg_count[0] = (nverts + xwg - 1u) / xwg;   /* one invocation per vertex */
+    /* kind 8 (binned) pass 1 is a pure record copy whose kernel runs in a
+     * grid-stride loop; the CSD charges ~1-3us per launched workgroup, so a
+     * wide grid spent more time in dispatch prologue than copying.  Cap it. */
+    if (pr->cs_is_geom == 8u && job.wg_count[0] > 64u)
+        job.wg_count[0] = 64u;
     job.wg_count[1] = 1u;
     job.wg_count[2] = 1u;
     job.wg_size     = xwg;
@@ -2181,7 +2190,15 @@ static int draw_compute_geom(const v3d_3d_prog_t *pr, uint32_t fb_iova,
 
         if (!is_vk && tex_iova == 0u && nrm_iova != 0u) {
             uint32_t nlo = nrm_iova;
-            uint32_t nhi = nrm_iova + nverts * 12u;
+            /* Attribute 1 is 12B/vertex for the float3 normal kinds but
+             * 16B/vertex wherever the xform reads a 4-component colour:
+             * kind 8's binned record copy loads vcol[v*4+0..3] (the stride-7
+             * stream's words 3..6) and the per-vertex-alpha route sets
+             * uColAlpha=1 (float4 rgba).  The staging shm is sized for the
+             * widest case, so covering 16B/vertex always stays in range;
+             * covering only 12B left the last quarter of the binned bin
+             * table (entry words + upper tri blocks) reading stale L2. */
+            uint32_t nhi = nrm_iova + nverts * 16u;
 
             if (nlo < lo) lo = nlo;
             if (nhi > hi) hi = nhi;
@@ -2268,7 +2285,14 @@ static int draw_compute_geom(const v3d_3d_prog_t *pr, uint32_t fb_iova,
      * does), so ntris/256 workgroups is what makes the compute rasterizer
      * fast.  An over-dispatching peer (tpw mismatch) still renders
      * correctly through the kernel's uTriCount guard, just slowly. */
-    {
+    if (pr->cs_is_geom == 8u) {
+        /* binned pixel-owned raster: ONE workgroup per 16x16 screen tile.
+         * The tile count is the FIRST raster uniform (uTileCount, raster
+         * region dword 0); 0 selects the kernel's legacy one-workgroup-per-
+         * triangle path, so the grid falls back to ntris. */
+        uint32_t tiles = (split < num_uniforms) ? unif[split] : 0u;
+        job.wg_count[0] = tiles ? tiles : ntris;
+    } else {
         uint32_t tpw = pr->cs_geom_tpw;
         if (tpw == 0u)
             tpw = 1u;
@@ -2500,7 +2524,11 @@ int v3d_3d_draw(uint32_t fb_iova, uint32_t stride_bytes, uint32_t fmt,
                                    : (gtc ? 40u : (gtex ? 24u : (ginst ? 16u : 12u)));
             if (mode != V3D_3D_MODE_TRIANGLES)
                 return decline("geom: mode not triangles");
-            if (nverts == 0 || (nverts % 3u) != 0)
+            /* kind 8 (binned raster) passes the CPU-built record stream
+             * (tile headers + 4-record tri blocks + entry words), not a
+             * vertex array, so its length is arbitrary. */
+            if (nverts == 0 ||
+                ((nverts % 3u) != 0 && _progs[prog_handle].cs_is_geom != 8u))
                 return decline("geom: nverts not multiple of 3");
             if (!v3d_g2d_phy_valid(pos_iova, (size_t)nverts * pstride))
                 return decline("geom: pos iova");

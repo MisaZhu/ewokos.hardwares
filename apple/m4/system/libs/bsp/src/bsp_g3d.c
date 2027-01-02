@@ -15,6 +15,7 @@
 #include <agx/agx.h>
 #include <m4_pgl.h>
 #include <ewoksys/klog.h>
+#include <ewoksys/kernel_tic.h>
 #include <ewoksys/dma.h>
 #include <ewoksys/sys.h>
 #include <ewoksys/syscall.h>
@@ -47,6 +48,9 @@
 #define M4_G3D_SUB_PAGE 16384ULL
 #define M4_G3D_SUB_POS_VA 0x78000000ULL
 #define M4_G3D_SUB_COL_VA 0x78200000ULL
+/* queue attr-snapshot window: separate from the legacy sub-split maps so
+   the two NOCACHE caches never unmap each other's live mapping */
+#define M4_G3D_Q_POS_VA 0x78400000ULL
 
 /* Daemon-owned candidate-bin buffer for the GLES scatter pixord kernel
    (kind 7, uPass last uniform).  The client depth slot only fits 4 chunks
@@ -57,6 +61,16 @@
 static uint8_t* g_bin_cpu;
 static ewokos_addr_t g_bin_phy;
 static uint32_t g_bin_cap;
+
+/* Daemon-owned CACHED packed-key canvas for the race-free two-pass colour
+   tile kernel (kind 8).  pass 0 atomicMin's (depth16<<16|tri16) per covered
+   pixel; pass 1 writes fb only for the unique winning workgroup.  CACHED so
+   the per-draw FAR (0xFFFFFFFF) memset + clean is cheap and the atomics hit
+   cache; grows on demand like the bin buffer.  w*h words, 4-byte pitch. */
+#define M4_G3D_KEY_MAX (32u * 1024u * 1024u)
+static uint8_t* g_key_cpu;
+static ewokos_addr_t g_key_phy;
+static uint32_t g_key_cap;
 
 typedef struct {
 	int used;
@@ -96,7 +110,16 @@ static int g3d_ensure_buffers(void)
 {
 	if(g_bufs_ready)
 		return 1;
-	ewokos_addr_t va = dma_alloc(M4_G3D_VOUT_BYTES);
+	/* vout is pure GPU producer/consumer: the xform kernel (jobs[0]) writes
+	   every transformed vertex and the raster kernel (jobs[2]) reads them
+	   back in the SAME agx_dispatch_kllm batch; the CPU never touches it
+	   (g_vout_cpu is mapped but unused).  That is exactly the bin buffer's
+	   access pattern (scatter writes -> walk reads, dma_alloc_cached), so
+	   vout lives in the same CACHED L2 coherence domain: the per-pixel
+	   candidate walk hits L2 instead of paying a NOCACHE DRAM round-trip
+	   per vertex float (the mesh draw's dominant cost).  No clean/inval is
+	   needed - no CPU writes, and xform rewrites all entries each draw. */
+	ewokos_addr_t va = dma_alloc_cached(M4_G3D_VOUT_BYTES);
 	if(!va)
 		return 0;
 	ewokos_addr_t phy = dma_phy_addr(va);
@@ -177,6 +200,128 @@ static int32_t g3d_result(int rc)
 	return G2D_ERR_FAILED;
 }
 
+/* ---- deferred dispatch queue (frame aggregation) -------------------------
+   Every kllm Work pays a fixed ~2.2ms firmware completion latency, so a
+   4-draw frame burned ~9ms in per-draw waits.  Queue the frame's v2 draws
+   and dispatch them as ONE Work at the next sync point (present blit, 2D
+   op, frame clear, target change or queue full).  The client reuses its
+   pos/unif staging canvases every draw, so their contents are snapshotted
+   into daemon-owned storage at queue time; the key/bin scratch arenas give
+   each pending draw its own region so queued draws never clobber each
+   other.  All queue state lives under bsp_m4_gpu_lock(). */
+#define M4_G3D_QMAX 4
+typedef struct {
+	struct agx_kjob jobs[3];
+	uint32_t njobs;
+	uint32_t ublob[128];   /* xform+raster uniform snapshot (<=64+64 dw) */
+	uint32_t p0[64], p1[64];
+} g3d_qentry_t;
+static g3d_qentry_t g_q[M4_G3D_QMAX];
+static uint32_t g_qn;
+static ewokos_addr_t g_qfb, g_qz;
+/* frame-boundary CLEAR2 staged as job 0 of the batch: a separate legacy
+   Work would pay its own ~340us dispatch latency every frame.  first_frame
+   flushes the pending queue at entry, so the clear always leads the batch. */
+static struct agx_kjob g_qclear;
+static int g_qclear_on;
+/* CL-slot texture phys held by pending jobs: a rebind to a different base
+   would remap the slot VA out from under them, so it flushes first */
+static ewokos_addr_t g_qtex[4];
+/* attr snapshot arena (client pos staging copied per queued draw) */
+static uint8_t* g_attr_cpu;
+static ewokos_addr_t g_attr_phy;
+static uint32_t g_attr_cap, g_attr_used;
+static m4_sub_map_t g_q_map;
+/* per-draw regions inside the shared key/bin arenas */
+static uint32_t g_key_used, g_bin_used;
+
+/* Land every pending draw as one kllm Work.  Caller holds the GPU lock. */
+static int32_t g3d_q_flush_locked(void)
+{
+	if(g_qn == 0)
+		return G2D_OK;
+	struct agx_kjob jobs[M4_G3D_QMAX * 3 + 1];
+	uint32_t n = 0;
+	if(g_qclear_on) {
+		jobs[n++] = g_qclear;
+		g_qclear_on = 0;
+	}
+	for(uint32_t i = 0; i < g_qn; i++)
+		for(uint32_t j = 0; j < g_q[i].njobs; j++)
+			jobs[n++] = g_q[i].jobs[j];
+	int rc = agx_dispatch_kllm(jobs, n);
+	g_qn = 0;
+	g_qfb = g_qz = 0;
+	memset(g_qtex, 0, sizeof(g_qtex));
+	g_attr_used = g_key_used = g_bin_used = 0;
+	if(rc != AGX_OK) {
+		klog("m4 g3d: queue flush fail jobs=%u rc=%d\n", n, rc);
+		return g3d_result(rc);
+	}
+	return G2D_OK;
+}
+
+int32_t bsp_g3d_flush_locked(void)
+{
+	return g3d_q_flush_locked();
+}
+
+int32_t bsp_g3d_flush(void)
+{
+	if(!bsp_m4_gpu_lock())
+		return G2D_ERR_NOT_SUPPORTED;
+	int32_t r = g3d_q_flush_locked();
+	bsp_m4_gpu_unlock();
+	return r;
+}
+
+int32_t bsp_g3d_flush_target(ewokos_addr_t a, ewokos_addr_t b)
+{
+	if(!bsp_m4_gpu_lock())
+		return G2D_ERR_NOT_SUPPORTED;
+	int hit = 0;
+	if(g_qn != 0) {
+		if(a == 0 && b == 0)
+			hit = 1;   /* no target info: stay conservative */
+		else if(a == g_qfb || a == g_qz || b == g_qfb || b == g_qz)
+			hit = 1;
+		for(uint32_t i = 0; i < 4u && !hit; i++)
+			if(g_qtex[i] != 0 &&
+					(a == g_qtex[i] || b == g_qtex[i]))
+				hit = 1;
+	}
+	int32_t r = G2D_OK;
+	if(hit)
+		r = g3d_q_flush_locked();
+	bsp_m4_gpu_unlock();
+	return r;
+}
+
+/* Grow a daemon scratch arena.  Pending jobs reference the old mapping, so
+   the caller must have drained the queue first when g_qn != 0. */
+static int g3d_arena_grow(uint8_t** cpu, ewokos_addr_t* phy, uint32_t* cap,
+		uint32_t need)
+{
+	if(*cap >= need)
+		return 1;
+	if(g_qn != 0)
+		return 0;
+	if(*cpu != NULL) {
+		dma_free((ewokos_addr_t)(uintptr_t)*cpu);
+		*cpu = NULL;
+		*phy = 0;
+		*cap = 0;
+	}
+	uint32_t want = (need + 0x1fffffu) & ~0x1fffffu;
+	ewokos_addr_t va = dma_alloc_cached(want);
+	if(!va)
+		return 0;
+	*cpu = (uint8_t*)(uintptr_t)va;
+	*phy = dma_phy_addr(va);
+	*cap = want;
+	return *phy != 0;
+}
+
 int32_t bsp_g3d_init(void)
 {
 	if(bsp_m4_gpu_lock()) {
@@ -206,6 +351,11 @@ int32_t bsp_g3d_clear(uint32_t *fb, ewokos_addr_t fb_phy, int32_t w,
 		return G2D_ERR_FAILED;
 	if(!bsp_m4_gpu_lock())
 		return G2D_ERR_NOT_SUPPORTED;
+	/* legacy fill writes the target directly: land pending v2 draws first */
+	if(g3d_q_flush_locked() != G2D_OK) {
+		bsp_m4_gpu_unlock();
+		return G2D_ERR_FAILED;
+	}
 	base = agx_buf_map(AGX_BUF_DST, fb_phy, (uint32_t)bytes, 1);
 	if(base != 0) {
 		bsp_m4_gpu_unlock();
@@ -261,7 +411,8 @@ static int32_t g3d_program_v2(const void *blob, uint32_t size)
 	m4_pgl_blob2_t b;
 	memcpy(&b, blob, sizeof(b));
 	if((b.hdr.geom_kind != 5u && b.hdr.geom_kind != 6u &&
-			b.hdr.geom_kind != 7u) || b.nkernels != 2 ||
+			b.hdr.geom_kind != 7u && b.hdr.geom_kind != 8u) ||
+			b.nkernels != 2 ||
 			b.vout_stride < 8u || b.vout_stride > 32u ||
 			b.attr_stride == 0 || b.attr_stride > 64u ||
 			b.hdr.xform_unif_dwords != b.kern[0].unif_dwords ||
@@ -285,10 +436,24 @@ static int32_t g3d_program_v2(const void *blob, uint32_t size)
 			r->local[2] == 1u &&
 			b.reserved < b.hdr.raster_unif_dwords;
 	} else if(b.hdr.geom_kind == 7u) {
-		shape_ok = b.hdr.geom_tpw == 0u &&
+		/* tpw 0 = one lane per pixel (16x16 pixel tiles); tpw 2/4 =
+		   block-per-lane: each lane owns a tpw x tpw pixel block, so a
+		   16x16-lane workgroup covers (16*tpw)^2 pixels and bins into
+		   (16*tpw)-sized tiles. */
+		shape_ok = (b.hdr.geom_tpw == 0u || b.hdr.geom_tpw == 2u ||
+			b.hdr.geom_tpw == 4u) &&
 			r->local[0] == 16u && r->local[1] == 16u &&
 			r->local[2] == 1u &&
 			b.reserved < b.hdr.raster_unif_dwords;
+	} else if(b.hdr.geom_kind == 8u) {
+		/* race-free two-pass colour tile: cooperative 8x8 one-workgroup-
+		   per-triangle (tpw 0); the daemon patches uPass at reserved and
+		   uBands at reserved+1, so BOTH dwords must fit the raster
+		   uniform region. */
+		shape_ok = b.hdr.geom_tpw == 0u &&
+			r->local[0] == 8u && r->local[1] == 8u &&
+			r->local[2] == 1u &&
+			b.reserved + 1u < b.hdr.raster_unif_dwords;
 	} else {
 		shape_ok = (b.hdr.geom_tpw == 256u && r->local[0] == 16u &&
 			r->local[1] == 16u && r->local[2] == 1u) ||
@@ -509,6 +674,11 @@ static int32_t bsp_g3d_draw_fs(const m4_pgl_blob_t *bp,
 		bsp_m4_gpu_unlock();
 		return G2D_ERR_NOT_SUPPORTED;
 	}
+	/* fullscreen fixed-shader pass: land pending v2 draws first */
+	if(g3d_q_flush_locked() != G2D_OK) {
+		bsp_m4_gpu_unlock();
+		return G2D_ERR_FAILED;
+	}
 	memset(g_runif_cpu, 0, M4_G3D_UNIF_BYTES);
 	uint32_t copy = num_uniforms;
 	if(copy > M4_G3D_UNIF_BYTES / 4u)
@@ -578,6 +748,7 @@ static int32_t bsp_g3d_draw_fs(const m4_pgl_blob_t *bp,
    triangle); the uniform blob splits at xform_unif_dwords.  first_frame
    clears fb + depth through the fixed-slot CLEAR2 kernel, then both passes
    ride one kllm batch over the fixed-role VA bindings. */
+
 static int32_t bsp_g3d_draw_v2(int32_t prog_handle, ewokos_addr_t fb_phy,
 		int32_t w, int32_t h, uint32_t stride, uint32_t fmt, uint32_t mode,
 		uint32_t nverts, ewokos_addr_t pos_phy, ewokos_addr_t z_phy,
@@ -614,10 +785,67 @@ static int32_t bsp_g3d_draw_v2(int32_t prog_handle, ewokos_addr_t fb_phy,
 		return G2D_ERR_NOT_SUPPORTED;
 	}
 	int32_t result = G2D_ERR_NOT_SUPPORTED;
+	/* sync fences: a frame-boundary clear, a different target or a full
+	   queue must land the pending draws before this one is built */
+	if(g_qn != 0 && (first_frame || fb_phy != g_qfb || z_phy != g_qz ||
+			g_qn >= M4_G3D_QMAX)) {
+		int32_t fr = g3d_q_flush_locked();
+		if(fr != G2D_OK) {
+			bsp_m4_gpu_unlock();
+			return fr;
+		}
+	}
 	uint64_t vout_va = m4_kllm_bind(M4_KLLM_VA_VOUT,
 			(uint64_t)g_vout_phy, (uint32_t)vout_bytes);
-	uint64_t attr_va = m4_kllm_bind(M4_KLLM_VA_ATTR,
-			(uint64_t)pos_phy, (uint32_t)attr_bytes);
+	/* the client reuses its pos staging canvas every draw: snapshot the
+	   attributes into the daemon arena so pending draws keep their own
+	   copy.  Oversized/unmappable staging falls back to a synchronous
+	   direct bind (immediate). */
+	uint64_t attr_va = 0;
+	uint32_t attr_off = 0;
+	int immediate = 0;
+	if(attr_bytes <= 0x200000u - M4_G3D_SUB_PAGE) {
+		if(g_qn != 0 &&
+				g_attr_used + (uint32_t)attr_bytes > g_attr_cap) {
+			int32_t fr = g3d_q_flush_locked();
+			if(fr != G2D_OK) {
+				result = fr;
+				goto done;
+			}
+		}
+		if(g3d_arena_grow(&g_attr_cpu, &g_attr_phy, &g_attr_cap,
+				g_attr_used + (uint32_t)attr_bytes)) {
+			uint32_t msz = 0;
+			void* src = m4_g3d_map_phy_cached(&g_q_map,
+					M4_G3D_Q_POS_VA, pos_phy,
+					(uint32_t)attr_bytes, &msz);
+			if(src != NULL) {
+				memcpy(g_attr_cpu + g_attr_used, src,
+						(size_t)attr_bytes);
+				(void)sys_cache_op(g_attr_cpu + g_attr_used,
+						(uint32_t)attr_bytes, SYS_CACHE_OP_CLEAN);
+				__asm__ volatile("dsb sy" ::: "memory");
+				uint64_t base = m4_kllm_bind(M4_KLLM_VA_ATTR,
+						(uint64_t)g_attr_phy, g_attr_cap);
+				if(base != 0) {
+					attr_off = g_attr_used;
+					attr_va = base + attr_off;
+				}
+			}
+		}
+	}
+	if(attr_va == 0) {
+		if(g_qn != 0) {
+			int32_t fr = g3d_q_flush_locked();
+			if(fr != G2D_OK) {
+				result = fr;
+				goto done;
+			}
+		}
+		immediate = 1;
+		attr_va = m4_kllm_bind(M4_KLLM_VA_ATTR,
+				(uint64_t)pos_phy, (uint32_t)attr_bytes);
+	}
 	uint64_t fb_va = m4_kllm_bind(M4_KLLM_VA_FB,
 			(uint64_t)fb_phy, (uint32_t)fb_bytes);
 	uint64_t z_va = m4_kllm_bind(M4_KLLM_VA_DEPTH,
@@ -628,6 +856,8 @@ static int32_t bsp_g3d_draw_v2(int32_t prog_handle, ewokos_addr_t fb_phy,
 	/* soft-texture raster: the raster kernel reads RGBA8 texels from SSBOs at
 	   bindings 4+unit; bind each referenced unit into its CL VA slot. */
 	uint64_t tex_va[4] = {0, 0, 0, 0};
+	uint32_t key_off = 0, bin_off = 0;
+	uint32_t key_resv = 0, bin_resv = 0;
 	const m4_pgl_kernel2_t *rk = &b->kern[1];
 	const g2d_pgl_ctex_t *c = (const g2d_pgl_ctex_t *)ctex;
 	for(uint32_t i = 0; i < rk->resource_count; i++) {
@@ -646,12 +876,31 @@ static int32_t bsp_g3d_draw_v2(int32_t prog_handle, ewokos_addr_t fb_phy,
 		uint64_t bytes = (uint64_t)sw * c->ctex_h[unit];
 		if(bytes == 0 || bytes > 0xffffffffULL)
 			goto done;
+		if(g_qn != 0 && g_qtex[unit] != 0 &&
+				g_qtex[unit] != c->ctex_phy[unit]) {
+			/* pending jobs hold this slot's old VA: land them before
+			   the remap; this draw then runs synchronously because
+			   its arena regions were reserved pre-flush */
+			int32_t fr = g3d_q_flush_locked();
+			if(fr != G2D_OK) {
+				result = fr;
+				goto done;
+			}
+			immediate = 1;
+		}
 		tex_va[unit] = m4_kllm_bind(M4_KLLM_VA_CL0 + unit,
 				(uint64_t)c->ctex_phy[unit], (uint32_t)bytes);
 		if(!tex_va[unit])
 			goto done;
+		if(!immediate)
+			g_qtex[unit] = c->ctex_phy[unit];
 	}
-
+	/* frame-boundary clear rides the batch as job 0 (CLEAR2's bindings are
+	   1=fb 2=depth 0=clear-uniform buffer, so the params struct stays in
+	   g_cunif and only its VA is bound; CL0+10 is free of g3d's tex/key/bin
+	   slots).  Staged here, attached at enqueue/dispatch below. */
+	struct agx_kjob cj;
+	int hasclear = 0;
 	if(first_frame) {
 		uint32_t c = clear_rgba;
 		uint32_t px = (c & 0xff000000u) | ((c & 0x000000ffu) << 16) |
@@ -665,25 +914,20 @@ static int32_t bsp_g3d_draw_v2(int32_t prog_handle, ewokos_addr_t fb_phy,
 		};
 		memset(g_cunif_cpu, 0, M4_G3D_UNIF_BYTES);
 		memcpy(g_cunif_cpu, &cp, sizeof(cp));
-		if(!bind_buf(AGX_BUF_FB, (uint64_t)fb_phy, (uint32_t)fb_bytes) ||
-				!bind_buf(AGX_BUF_DEPTH, (uint64_t)z_phy,
-					(uint32_t)z_bytes) ||
-				!bind_buf(AGX_BUF_UNIFORM_C, (uint64_t)g_cunif_phy,
-					M4_G3D_UNIF_BYTES))
-			goto done;
 		g3d_unif_publish(g_cunif_cpu);
-		struct agx_job cj;
+		uint64_t cu_va = m4_kllm_bind(M4_KLLM_VA_CL0 + 10,
+				(uint64_t)g_cunif_phy, M4_G3D_UNIF_BYTES);
+		if(!cu_va)
+			goto done;
 		memset(&cj, 0, sizeof(cj));
 		cj.shader_id = AGX_SHADER_CLEAR2;
-		cj.gx = (uint32_t)w;
-		cj.gy = (uint32_t)h;
+		cj.gx = ((uint32_t)w + 7u) / 8u;
+		cj.gy = ((uint32_t)h + 7u) / 8u;
 		cj.gz = 1;
-		int rc = agx_dispatch_batch(&cj, 1);
-		if(rc != AGX_OK) {
-			klog("m4 g3d: v2 clear fail rc=%d\n", rc);
-			result = g3d_result(rc);
-			goto done;
-		}
+		cj.res_va[0] = cu_va;
+		cj.res_va[1] = fb_va;
+		cj.res_va[2] = z_va;
+		hasclear = 1;
 	}
 
 	struct agx_kjob jobs[3];
@@ -702,8 +946,10 @@ static int32_t bsp_g3d_draw_v2(int32_t prog_handle, ewokos_addr_t fb_phy,
 	uint32_t kind = b->hdr.geom_kind;
 	jobs[1].shader_id = p->sid[1];
 	if(kind == 7u) {
-		/* pixel-ordered: one lane per pixel; when the client supplies a
-		   valid dispatch window the grid covers only that sub-rectangle
+		/* pixel-ordered: one lane per pixel (tpw 0) or per tpw x tpw
+		   pixel block (tpw 2/4); a 16x16-lane workgroup covers a
+		   (16*tpw)-sized tile.  When the client supplies a valid
+		   dispatch window the grid covers only that sub-rectangle
 		   (the kernel maps window coordinates back via uDispatchOffset). */
 		uint32_t dw = (uint32_t)w, dh = (uint32_t)h;
 		if(ext != NULL) {
@@ -717,8 +963,10 @@ static int32_t bsp_g3d_draw_v2(int32_t prog_handle, ewokos_addr_t fb_phy,
 				dh = (uint32_t)e->dispatch_h;
 			}
 		}
-		jobs[1].gx = (dw + 15u) / 16u;
-		jobs[1].gy = (dh + 15u) / 16u;
+		uint32_t blk = b->hdr.geom_tpw ? b->hdr.geom_tpw : 1u;
+		uint32_t span = 16u * blk;
+		jobs[1].gx = (dw + span - 1u) / span;
+		jobs[1].gy = (dh + span - 1u) / span;
 	} else {
 		uint32_t tpw = b->hdr.geom_tpw ? b->hdr.geom_tpw : 1u;
 		jobs[1].gx = (ntris + tpw - 1u) / tpw;
@@ -745,7 +993,7 @@ static int32_t bsp_g3d_draw_v2(int32_t prog_handle, ewokos_addr_t fb_phy,
 	   after uPass, runif == reserved+3) does too — a depth-tested Vulkan draw
 	   must NOT lose its depth. */
 	int scatter = (kind == 7u && runif == b->reserved + 2u);
-	if(kind == 6u || kind == 7u) {
+	if(kind == 6u || kind == 7u || kind == 8u) {
 		if(runif == 0 || b->reserved >= runif)
 			goto done;
 		memset(p0, 0, sizeof(p0));
@@ -755,6 +1003,55 @@ static int32_t bsp_g3d_draw_v2(int32_t prog_handle, ewokos_addr_t fb_phy,
 		if(kind == 6u) {
 			p0[b->reserved] = 0u;
 			p1[b->reserved] = 1u;
+			dual = 1;
+		} else if(kind == 8u) {
+			/* Race-free two-pass colour tile: a daemon-owned CACHED key
+			   canvas cleared to FAR (0xFFFFFFFF) each draw; pass 0
+			   atomicMin's packed (depth16|tri16) keys, pass 1 writes fb
+			   only for the unique winning workgroup.  Few-triangle draws
+			   get gy row bands (uBands) so a screen-filling triangle
+			   keeps full pixel parallelism instead of serialising across
+			   64 lanes in ntris workgroups. */
+			uint64_t key_bytes = (uint64_t)w * (uint64_t)h * 4u;
+			uint32_t bands = (ntris < 64u) ?
+				(uint32_t)((h + 7) / 8) : 1u;
+			if(key_bytes > M4_G3D_KEY_MAX) {
+				result = G2D_ERR_FAILED;
+				goto done;
+			}
+			/* per-draw region in the shared key arena: a grow must land
+			   pending draws first, and this draw then runs synchronously
+			   (its attr region was reserved pre-flush) */
+			if(g_qn != 0 &&
+					g_key_used + (uint32_t)key_bytes > g_key_cap) {
+				int32_t fr = g3d_q_flush_locked();
+				if(fr != G2D_OK) {
+					result = fr;
+					goto done;
+				}
+				immediate = 1;
+			}
+			/* pre-reserve a whole queue's worth of regions on the first
+			   grow so a mid-batch grow never breaks frame aggregation */
+			if(!g3d_arena_grow(&g_key_cpu, &g_key_phy, &g_key_cap,
+					g_key_used == 0 ?
+					(uint32_t)key_bytes * M4_G3D_QMAX :
+					g_key_used + (uint32_t)key_bytes) ||
+					g_key_cpu == NULL) {
+				result = G2D_ERR_FAILED;
+				goto done;
+			}
+			key_off = g_key_used;
+			key_resv = (uint32_t)key_bytes;
+			memset(g_key_cpu + key_off, 0xFF, (size_t)key_bytes);
+			(void)sys_cache_op(g_key_cpu + key_off, (uint32_t)key_bytes,
+					SYS_CACHE_OP_CLEAN);
+			__asm__ volatile("dsb sy" ::: "memory");
+			jobs[1].gy = bands;
+			p0[b->reserved] = 0u;
+			p1[b->reserved] = 1u;
+			p0[b->reserved + 1u] = bands;
+			p1[b->reserved + 1u] = bands;
 			dual = 1;
 		} else {
 			uint64_t tiles = (uint64_t)((w + 15) / 16) *
@@ -772,25 +1069,27 @@ static int32_t bsp_g3d_draw_v2(int32_t prog_handle, ewokos_addr_t fb_phy,
 				if(chunks <= 32u) {
 					uint64_t bin_bytes = tiles * (64u * chunks + 1u) * 4u;
 					if(bin_bytes <= M4_G3D_BIN_MAX) {
-						if(bin_bytes > g_bin_cap) {
-							if(g_bin_cpu != NULL) {
-								dma_free((ewokos_addr_t)(uintptr_t)g_bin_cpu);
-								g_bin_cpu = NULL;
-								g_bin_phy = 0;
-								g_bin_cap = 0;
+						if(g_qn != 0 &&
+								g_bin_used + (uint32_t)bin_bytes > g_bin_cap) {
+							int32_t fr = g3d_q_flush_locked();
+							if(fr != G2D_OK) {
+								result = fr;
+								goto done;
 							}
-							uint32_t want = (uint32_t)((bin_bytes +
-										0x1fffffu) & ~0x1fffffu);
-							ewokos_addr_t va = dma_alloc_cached(want);
-							if(va) {
-								g_bin_cpu = (uint8_t*)(uintptr_t)va;
-								g_bin_phy = dma_phy_addr(va);
-								g_bin_cap = want;
-							}
+							immediate = 1;
 						}
-						if(g_bin_cpu != NULL) {
-							memset(g_bin_cpu, 0, (size_t)bin_bytes);
-							(void)sys_cache_op(g_bin_cpu,
+						/* pre-reserve a whole queue's worth of regions on
+						   the first grow: a mid-batch grow would land the
+						   pending draws and break frame aggregation */
+						if(g3d_arena_grow(&g_bin_cpu, &g_bin_phy, &g_bin_cap,
+								g_bin_used == 0 ?
+								(uint32_t)bin_bytes * M4_G3D_QMAX :
+								g_bin_used + (uint32_t)bin_bytes) &&
+								g_bin_cpu != NULL) {
+							bin_off = g_bin_used;
+							bin_resv = (uint32_t)bin_bytes;
+							memset(g_bin_cpu + bin_off, 0, (size_t)bin_bytes);
+							(void)sys_cache_op(g_bin_cpu + bin_off,
 									(uint32_t)bin_bytes, SYS_CACHE_OP_CLEAN);
 							__asm__ volatile("dsb sy" ::: "memory");
 							bin_ready = 1;
@@ -825,14 +1124,29 @@ static int32_t bsp_g3d_draw_v2(int32_t prog_handle, ewokos_addr_t fb_phy,
 	jobs[1].res_va[0] = fb_va;
 	jobs[1].res_va[1] = vout_va;
 	jobs[1].res_va[2] = z_va;
+	if(dual && kind == 8u) {
+		/* The two-pass tile resolves into this draw's region of the
+		   daemon-owned CACHED key arena, not the client depth slot;
+		   jobs[2] inherits the binding through the copy below. */
+		uint64_t key_va = m4_kllm_bind(M4_KLLM_VA_BIN, g_key_phy, g_key_cap);
+		if(!key_va) {
+			result = G2D_ERR_FAILED;
+			goto done;
+		}
+		jobs[1].res_va[2] = key_va + key_off;
+	}
 	if(dual && scatter) {
-		/* The scatter kernel bins into the daemon-owned buffer, not
-		   the client depth slot (too small for large draws); jobs[2]
-		   inherits the binding through the copy below. */
-		uint64_t bin_va = m4_kllm_bind(M4_KLLM_VA_BIN, g_bin_phy, g_bin_cap);
+		/* The scatter kernel bins into this draw's region of the daemon
+		   bin arena, not the client depth slot (too small for large
+		   draws).  CL0+9 keeps it distinct from the key arena's BIN slot
+		   so a mixed queued frame can hold both mappings at once; g3d
+		   textures only use CL0..CL0+3 and bsp_cl flushes before binding
+		   CL slots.  jobs[2] inherits the binding through the copy. */
+		uint64_t bin_va = m4_kllm_bind(M4_KLLM_VA_CL0 + 9,
+				g_bin_phy, g_bin_cap);
 		if(!bin_va)
 			goto done;
-		jobs[1].res_va[2] = bin_va;
+		jobs[1].res_va[2] = bin_va + bin_off;
 	}
 	for(uint32_t i = 0; i < rk->resource_count; i++) {
 		uint32_t rb = rk->resource_binding[i];
@@ -852,11 +1166,50 @@ static int32_t bsp_g3d_draw_v2(int32_t prog_handle, ewokos_addr_t fb_phy,
 			jobs[1].gy = 1;
 		}
 	}
-	int rc = agx_dispatch_kllm(jobs, njobs);
-	if(rc != AGX_OK) {
-		klog("m4 g3d: v2 batch fail n=%u rc=%d\n", nverts, rc);
-		result = g3d_result(rc);
-		goto done;
+	if(!immediate) {
+		/* Queue the draw for the frame's single Work.  The client reuses
+		   its uniform canvas next draw, so snapshot the blob and repoint
+		   the jobs at the entry-owned copies (the arena VAs baked above
+		   stay mapped until flush). */
+		g3d_qentry_t* e = &g_q[g_qn];
+		memcpy(e->ublob, unif, (size_t)(split + runif) * 4u);
+		memcpy(e->p0, p0, sizeof(p0));
+		memcpy(e->p1, p1, sizeof(p1));
+		e->jobs[0] = jobs[0];
+		e->jobs[0].params = e->ublob;
+		e->jobs[1] = jobs[1];
+		e->jobs[1].params = dual ? (const void*)e->p0 :
+				(const void*)(e->ublob + split);
+		e->njobs = 2;
+		if(dual) {
+			e->jobs[2] = jobs[2];
+			e->jobs[2].params = e->p1;
+			e->njobs = 3;
+		}
+		g_qn++;
+		g_qfb = fb_phy;
+		g_qz = z_phy;
+		if(hasclear) {
+			g_qclear = cj;
+			g_qclear_on = 1;
+		}
+		g_attr_used += (uint32_t)attr_bytes;
+		g_key_used += key_resv;
+		g_bin_used += bin_resv;
+	} else {
+		struct agx_kjob ij[4];
+		uint32_t in = 0;
+		if(hasclear)
+			ij[in++] = cj;
+		for(uint32_t j = 0; j < njobs; j++)
+			ij[in++] = jobs[j];
+		int rc = agx_dispatch_kllm(ij, in);
+		g_attr_used = g_key_used = g_bin_used = 0;
+		if(rc != AGX_OK) {
+			klog("m4 g3d: v2 batch fail n=%u rc=%d\n", nverts, rc);
+			result = g3d_result(rc);
+			goto done;
+		}
 	}
 	result = G2D_OK;
 done:
@@ -973,6 +1326,12 @@ int32_t bsp_g3d_draw(ewokos_addr_t fb_phy, int32_t w, int32_t h,
 		return G2D_ERR_NOT_SUPPORTED;
 	}
 
+	/* v1/fused dispatches run synchronously on the legacy slots: land
+	   pending v2 draws first so the target ordering stays intact */
+	if(g3d_q_flush_locked() != G2D_OK) {
+		bsp_m4_gpu_unlock();
+		return G2D_ERR_FAILED;
+	}
 	int32_t result = G2D_ERR_NOT_SUPPORTED;
 	uint32_t split = b.xform_unif_dwords;
 	uint32_t xunif = b.xform_unif_dwords;

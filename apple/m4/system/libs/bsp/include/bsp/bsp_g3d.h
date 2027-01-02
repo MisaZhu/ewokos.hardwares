@@ -83,4 +83,18 @@ int32_t bsp_g3d_program_free(int32_t handle);
    the other machines' bsp_g3d need not provide it. */
 int32_t bsp_g3d_sleep(int32_t sleep);
 
+/* M4 deferred-dispatch fence: v2 draws queue into one kllm Work per frame;
+   flush lands every pending draw (GPU completion included) before any
+   CPU/2D/legacy access to the render targets.  Returns G2D_OK when the
+   queue is empty or drained.  bsp_g3d_flush takes the GPU lock itself;
+   bsp_g3d_flush_locked is for callers already holding it. */
+int32_t bsp_g3d_flush(void);
+int32_t bsp_g3d_flush_locked(void);
+/* Target-aware fence for 2D entries: land the pending draws ONLY when the
+   2D op's src/dst physical base is a surface the queued draws touch (fb,
+   depth or a bound texture).  Unrelated 2D work (desktop compositing, HUD
+   canvases) must not break the frame's single-Work aggregation.  A zero
+   pair means "no target info" and flushes conservatively. */
+int32_t bsp_g3d_flush_target(ewokos_addr_t a, ewokos_addr_t b);
+
 #endif
