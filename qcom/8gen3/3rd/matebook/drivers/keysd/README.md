@@ -36,7 +36,7 @@ reference input.drv Windowmgr/mmimgr actions itself:
 | Input | Action |
 | --- | --- |
 | volume up / down | `/dev/sound0` volume +-5% through `CTRL_SND_GET_VOLUME` / `CTRL_SND_SET_VOLUME` (clamped to 0..100) |
-| power, 100 ms .. 3 s | toggle display sleep/wake: `devcmd /dev/x sleep` / `wake` (xserverd) |
+| power, 100 ms .. 3 s | toggle display sleep/wake: `devcmd /dev/x sleep` / `wake` (xserverd); also `devcmd /dev/disp0 sleep` / `wake` to gate/restore the gaokun3 backlight (50 ms after the black frame on sleep, before xserverd on wake) |
 | power, held 3 s | `devcmd /dev/power0 shutdown` (PSCI SYSTEM_OFF) |
 
 The reference toggled its lock screen on a short power press; ewokos has no
@@ -44,6 +44,13 @@ lock screen, so the same short press toggles display sleep through xserverd
 (the policy the TW220 `3rd/robokala` powerd already uses).  Long press
 shutdown is also from that daemon.  Volume keys act on every debounced press
 (no auto-repeat).
+
+On gaokun3 the `/dev/x` blank is followed by `/dev/disp0 sleep`, which turns
+the backlight off through TLMM GPIO0 (the gaokun3 backlight driver in
+`system/drivers/fbdisplayd/gaokun_backlight.c`; see the fbdisplayd README).
+Wake restores the same brightness and enables BL_EN before xserverd resumes
+compositing.  Both `/dev/disp0` calls are best-effort: a missing or older
+display daemon only logs, the key still toggles xserverd sleep/wake.
 
 ## Client contract: `/dev/keys0`
 

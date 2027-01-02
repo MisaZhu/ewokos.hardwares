@@ -2,7 +2,8 @@
 #define DSI_PANEL_H
 
 /* TW220 AMOLED panel power control over the DSI controller's command DMA
- * engine (see dsi_panel.c).  Registered as fbdisplayd's dev.cmd handler;
+ * engine (see dsi_panel.c).  Registered as fbdisplayd's dev.cmd handler on
+ * TW220 (gaokun3 selects gaokun_backlight_dev_cmd instead);
  * "sleep"/"wake" send the DCS sleep-in/sleep-out sequence to both pipes of
  * the bonded panel, "brightness [0-255]" sets (or queries, without an
  * argument) the 11-bit DCS WRDISBV emission level, "panel" reports state,
